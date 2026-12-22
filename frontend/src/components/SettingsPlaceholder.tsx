@@ -1,0 +1,77 @@
+import { useEffect, useState } from "react";
+import type { OverlayBridge, OverlayStatus } from "../lib/bridge";
+
+interface Props {
+  bridge: OverlayBridge;
+}
+
+export function SettingsPlaceholder({ bridge }: Props) {
+  const [status, setStatus] = useState<OverlayStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    bridge
+      .getStatus()
+      .then((next) => {
+        if (active) setStatus(next);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : "Failed to load status");
+        }
+      });
+
+    const offStatus = bridge.onStatusUpdate((next) => {
+      if (active) {
+        setError(null);
+        setStatus(next);
+      }
+    });
+
+    return () => {
+      active = false;
+      offStatus();
+    };
+  }, [bridge]);
+
+  return (
+    <main className="flex h-full w-full flex-col gap-4 bg-zinc-950 p-5 text-zinc-100 select-text">
+      <header>
+        <h1 className="text-base font-semibold text-amber-300">
+          Lưu Vong Đạo Overlay
+        </h1>
+        <p className="mt-0.5 text-xs text-zinc-400">
+          Overlay skeleton is active in the Windows System Tray.
+        </p>
+      </header>
+
+      {error && (
+        <div role="alert" className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+          {error}
+        </div>
+      )}
+
+      {status && (
+        <dl className="grid grid-cols-[120px_1fr] gap-y-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5 text-xs">
+          <dt className="text-zinc-400">State</dt>
+          <dd className={status.paused ? "font-medium text-amber-400" : "font-medium text-emerald-400"}>
+            {status.paused ? "Paused" : "Active"}
+          </dd>
+
+          <dt className="text-zinc-400">Unified Hotkey</dt>
+          <dd className="font-mono text-zinc-200">{status.unifiedHotkey}</dd>
+
+          <dt className="text-zinc-400">Config File</dt>
+          <dd className="truncate font-mono text-zinc-400" title={status.configPath}>
+            {status.configPath}
+          </dd>
+        </dl>
+      )}
+
+      <p className="text-xs text-zinc-500">
+        Full hotkey, League, Mod Roll Tolerance, and Display Currency controls will be unlocked in the Settings ticket.
+      </p>
+    </main>
+  );
+}

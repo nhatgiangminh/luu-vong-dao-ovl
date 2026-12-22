@@ -1,0 +1,18 @@
+# Go binaries & build artifacts
+/build/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Frontend
+/frontend/node_modules/
+/frontend/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
