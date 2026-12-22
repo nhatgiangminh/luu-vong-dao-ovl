@@ -3,6 +3,10 @@ import { Call, Events } from "@wailsio/runtime";
 export interface TooltipPayload {
   title: string;
   subtitle: string;
+  pricePrimary?: string;
+  priceSecondary?: string;
+  currency?: string;
+  note?: string;
   snapshot: string;
   capturedAt: string;
 }
@@ -10,6 +14,10 @@ export interface TooltipPayload {
 export interface OverlayStatus {
   paused: boolean;
   unifiedHotkey: string;
+  league: string;
+  displayCurrency: string;
+  catalogEntries: number;
+  catalogUpdatedAt?: string;
   configPath: string;
 }
 

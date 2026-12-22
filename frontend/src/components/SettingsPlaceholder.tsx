@@ -42,12 +42,15 @@ export function SettingsPlaceholder({ bridge }: Props) {
           Lưu Vong Đạo Overlay
         </h1>
         <p className="mt-0.5 text-xs text-zinc-400">
-          Overlay skeleton is active in the Windows System Tray.
+          Quick Check is active in the Windows System Tray.
         </p>
       </header>
 
       {error && (
-        <div role="alert" className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+        <div
+          role="alert"
+          className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200"
+        >
           {error}
         </div>
       )}
@@ -55,12 +58,40 @@ export function SettingsPlaceholder({ bridge }: Props) {
       {status && (
         <dl className="grid grid-cols-[120px_1fr] gap-y-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5 text-xs">
           <dt className="text-zinc-400">State</dt>
-          <dd className={status.paused ? "font-medium text-amber-400" : "font-medium text-emerald-400"}>
+          <dd
+            className={
+              status.paused
+                ? "font-medium text-amber-400"
+                : "font-medium text-emerald-400"
+            }
+          >
             {status.paused ? "Paused" : "Active"}
           </dd>
 
           <dt className="text-zinc-400">Unified Hotkey</dt>
           <dd className="font-mono text-zinc-200">{status.unifiedHotkey}</dd>
+
+          <dt className="text-zinc-400">League</dt>
+          <dd className="text-zinc-200">{status.league}</dd>
+
+          <dt className="text-zinc-400">Display Currency</dt>
+          <dd className="capitalize text-zinc-200">{status.displayCurrency}</dd>
+
+          <dt className="text-zinc-400">Price Catalog</dt>
+          <dd className="text-zinc-200">
+            {status.catalogEntries > 0 ? (
+              <span>
+                {status.catalogEntries} items indexed
+                {status.catalogUpdatedAt && (
+                  <span className="ml-1.5 text-zinc-400">
+                    (updated {status.catalogUpdatedAt})
+                  </span>
+                )}
+              </span>
+            ) : (
+              "Not synced yet"
+            )}
+          </dd>
 
           <dt className="text-zinc-400">Config File</dt>
           <dd className="truncate font-mono text-zinc-400" title={status.configPath}>
