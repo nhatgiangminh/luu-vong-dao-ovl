@@ -79,9 +79,18 @@ export function SettingsPlaceholder({ bridge }: Props) {
 
           <dt className="text-zinc-400">Price Catalog</dt>
           <dd className="text-zinc-200">
-            {status.catalogEntries > 0
-              ? `${status.catalogEntries} items indexed`
-              : "Not synced yet"}
+            {status.catalogEntries > 0 ? (
+              <span>
+                {status.catalogEntries} items indexed
+                {status.catalogUpdatedAt && (
+                  <span className="ml-1.5 text-zinc-400">
+                    (updated {status.catalogUpdatedAt})
+                  </span>
+                )}
+              </span>
+            ) : (
+              "Not synced yet"
+            )}
           </dd>
 
           <dt className="text-zinc-400">Config File</dt>

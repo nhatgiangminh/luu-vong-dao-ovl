@@ -1117,3 +1117,188 @@ func TestHighDPIScalesTooltipSizeOffsetAndDismissRadius(t *testing.T) {
 	ticker.tick(clk.Now())
 	waitHide(t, desktop)
 }
+
+func TestPoeNinjaDivinePrimaryNormalizesFollowUpOverviews(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/poe2/api/economy/exchange/current/overview" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"lines": []any{}})
+			return
+		}
+		switch r.URL.Query().Get("type") {
+		case "Currency":
+			// Primary is Divine; 1 Divine = 120 Exalted = 240 Chaos -> 1 Chaos = 0.5 Exalted.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core": map[string]any{
+					"primary": "divine",
+					"rates": map[string]float64{
+						"exalted": 120.0,
+						"chaos":   240.0,
+					},
+				},
+				"items": []map[string]string{
+					{"id": "exalted", "name": "Exalted Orb"},
+					{"id": "chaos", "name": "Chaos Orb"},
+				},
+				"lines": []map[string]any{
+					{"id": "exalted", "primaryValue": 1.0 / 120.0},
+					{"id": "chaos", "primaryValue": 1.0 / 240.0},
+				},
+			})
+		case "Fragments":
+			// Follow-up overview uses primary: "divine" WITHOUT repeating core.rates.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core":  map[string]any{"primary": "divine"},
+				"items": []map[string]string{{"id": "breachstone", "name": "Breachstone"}},
+				"lines": []map[string]any{{"id": "breachstone", "primaryValue": 0.5}}, // 0.5 div = 60 ex
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	cb := &fakeClipboard{captureText: breachstoneSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog: %v", err)
+	}
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey: %v", err)
+	}
+
+	got := desktop.lastShow().payload
+	if got.PricePrimary != "60 ex" || got.PriceSecondary != "≈ 120 chaos" {
+		t.Fatalf("expected 60 ex (≈ 120 chaos) from primary=divine follow-up overview, got primary=%q secondary=%q", got.PricePrimary, got.PriceSecondary)
+	}
+}
+
+func TestPartialOutageRefreshKeepsExistingCachedCatalogIntact(t *testing.T) {
+	var failCurrency atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			if failCurrency.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core":  map[string]any{"primary": "exalted", "rates": map[string]float64{"divine": 1.0 / 120}},
+				"items": []map[string]string{{"id": "divine", "name": "Divine Orb"}},
+				"lines": []map[string]any{{"id": "divine", "primaryValue": 120.0}},
+			})
+			return
+		}
+		// Stash endpoints return empty 200 OK even during the Currency outage.
+		_ = json.NewEncoder(w).Encode(map[string]any{"lines": []any{}})
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Initial sync succeeds and caches Divine Orb = 120 ex.
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("initial RefreshCatalog: %v", err)
+	}
+
+	// Simulate partial outage where Currency returns 503 while stash returns empty 200 OK.
+	failCurrency.Store(true)
+	if _, err := svc.RefreshCatalog(context.Background()); err == nil {
+		t.Fatal("expected RefreshCatalog to fail when Currency overview fails")
+	}
+
+	// Working in-memory and persisted catalog must remain intact.
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey after failed refresh: %v", err)
+	}
+	if got := desktop.lastShow().payload.PricePrimary; got != "1 div" {
+		t.Fatalf("expected existing catalog valuation '1 div' preserved, got %q", got)
+	}
+
+	// Confirm disk cache was not wiped either by loading into a fresh catalog instance.
+	reloaded := catalog.NewService(dataDir, nil)
+	if err := reloaded.LoadCached("Standard"); err != nil {
+		t.Fatalf("LoadCached after failed refresh: %v", err)
+	}
+	if reloaded.EntryCount() < 2 {
+		t.Fatalf("expected persisted catalog preserved on disk, got %d entries", reloaded.EntryCount())
+	}
+}
+
+func TestParserEdgeCasesRequirementsLevelAndRareNameCollisions(t *testing.T) {
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	srv := newMockPoeNinjaServer(t, nil)
+	defer srv.Close()
+
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	cb := &fakeClipboard{captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog: %v", err)
+	}
+
+	// Case A: Uncut Skill Gem with Requirements: Level: 72 after gem Level: 20 must keep GemLevel=20.
+	cb.captureText = `Item Class: Uncut Skill Gems
+Rarity: Currency
+Uncut Skill Gem
+--------
+Level: 20
+--------
+Requirements:
+Level: 72
+--------
+Right click to engrave a Skill Gem
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey uncut gem with requirements: %v", err)
+	}
+	gotGem := desktop.lastShow().payload
+	if gotGem.PricePrimary != "1.5 div" || gotGem.Subtitle != "Uncut Gem · Level 20" {
+		t.Fatalf("Requirements Level overwrote GemLevel: got subtitle=%q price=%q", gotGem.Subtitle, gotGem.PricePrimary)
+	}
+
+	// Case B: Identified Rare ring named "Rune Band" must route as Gear, not Rune.
+	cb.captureText = `Item Class: Rings
+Rarity: Rare
+Rune Band
+Iron Ring
+--------
+Item Level: 78
+--------
++40 to Maximum Life
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Rune Band: %v", err)
+	}
+	gotRare := desktop.lastShow().payload
+	if gotRare.Subtitle != "Gear" || gotRare.PricePrimary != "" {
+		t.Fatalf("Rare Rune Band misclassified: got subtitle=%q price=%q note=%q", gotRare.Subtitle, gotRare.PricePrimary, gotRare.Note)
+	}
+}

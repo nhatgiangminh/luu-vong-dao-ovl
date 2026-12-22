@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,6 +16,8 @@ const (
 	defaultPoeNinjaBaseURL = "https://poe.ninja"
 	defaultUserAgent       = "luu-vong-dao-ovl/0.1 (+https://github.com/nhatgiangminh/luu-vong-dao-ovl)"
 	maxOverviewBodyBytes   = 16 << 20 // 16 MiB defensive cap per overview response
+	perRequestTimeout      = 8 * time.Second
+	maxConcurrentFetches   = 4
 )
 
 // Provider fetches a normalized Price Catalog snapshot from an upstream market source.
@@ -24,8 +27,7 @@ type Provider interface {
 }
 
 var (
-	poeNinjaExchangeTypes = []string{
-		"Currency",
+	secondaryExchangeTypes = []string{
 		"Fragments",
 		"Runes",
 		"SoulCores",
@@ -55,7 +57,7 @@ type PoeNinjaClient struct {
 // NewPoeNinjaClient constructs a poe.ninja provider with safe HTTP defaults.
 func NewPoeNinjaClient(httpClient *http.Client, baseURL string) *PoeNinjaClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = &http.Client{Timeout: perRequestTimeout}
 	}
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultPoeNinjaBaseURL
@@ -102,103 +104,125 @@ type stashLine struct {
 	PrimaryValue float64 `json:"primaryValue"`
 }
 
-// Fetch downloads all configured PoE2 exchange and stash overviews for league and
-// normalizes every item valuation into Exalted Orbs.
+// Fetch downloads the core Currency overview first to establish conversion rates, then
+// fetches the remaining exchange and stash overviews concurrently with bounded parallelism.
+// Fails if Currency fails or zero real entries are returned so a partial outage never wipes
+// an existing local Price Catalog.
 func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, error) {
 	if strings.TrimSpace(league) == "" {
 		return Snapshot{}, fmt.Errorf("league is required")
 	}
 
-	var (
-		entries       []Entry
-		rates         Rates
-		primaryUnit   string
-		successCount  int
-		lastErr       error
-	)
-
-	// Step 1: Fetch exchange overviews (Currency first so cross-currency rates are known early).
-	for _, overviewType := range poeNinjaExchangeTypes {
-		if ctx.Err() != nil {
-			return Snapshot{}, ctx.Err()
-		}
-		endpoint := fmt.Sprintf(
-			"%s/poe2/api/economy/exchange/current/overview?league=%s&type=%s",
-			c.baseURL, url.QueryEscape(league), url.QueryEscape(overviewType),
-		)
-
-		var payload exchangeOverviewResp
-		if err := c.getJSON(ctx, endpoint, &payload); err != nil {
-			lastErr = err
-			continue
-		}
-		successCount++
-
-		// Resolve cross-currency conversion ratios from the Currency core block.
-		itemNames := decodeExchangeItemNames(payload.Items)
-		exPerPrimary := extractRatesFromExchange(payload, itemNames, &rates)
-		if overviewType == "Currency" && payload.Core.Primary != "" {
-			primaryUnit = strings.ToLower(payload.Core.Primary)
-		}
-
-		for _, line := range payload.Lines {
-			name := resolveExchangeLineName(line, itemNames)
-			if name == "" || line.PrimaryValue <= 0 {
-				continue
-			}
-			entries = append(entries, Entry{
-				Name:         name,
-				Category:     overviewType,
-				ExaltedValue: line.PrimaryValue * exPerPrimary,
-			})
-		}
+	// Step 1: Fetch core Currency overview first — it is mandatory because it provides
+	// the Exalted/Divine/Chaos cross-rates needed to normalize every other category.
+	currencyEndpoint := c.exchangeURL(league, "Currency")
+	var currencyPayload exchangeOverviewResp
+	if err := c.getJSON(ctx, currencyEndpoint, &currencyPayload); err != nil {
+		return Snapshot{}, fmt.Errorf("fetch poe.ninja Currency overview for %q: %w", league, err)
 	}
 
-	// Ensure core benchmark currencies always resolve cleanly even when poe.ninja omits the
-	// primary reference currency from its own lines array.
+	var rates Rates
+	currencyNames := decodeExchangeItemNames(currencyPayload.Items)
+	currencyExPerPrimary := extractRatesFromExchange(currencyPayload, currencyNames, &rates)
+	primaryUnit := strings.ToLower(strings.TrimSpace(currencyPayload.Core.Primary))
+
+	var entries []Entry
+	if currencyExPerPrimary > 0 {
+		entries = appendExchangeEntries(entries, "Currency", currencyPayload.Lines, currencyNames, currencyExPerPrimary)
+	}
+	if len(entries) == 0 {
+		return Snapshot{}, fmt.Errorf("poe.ninja Currency overview for %q returned no usable price lines", league)
+	}
+
+	// Step 2: Fetch remaining exchange and stash overviews concurrently (bounded to 4 workers)
+	// with per-request timeouts so 1-2 slow categories cannot stall or abort the entire sync.
+	type fetchResult struct {
+		entries []Entry
+	}
+	totalSecondary := len(secondaryExchangeTypes) + len(poeNinjaStashTypes)
+	results := make([]fetchResult, totalSecondary)
+	sem := make(chan struct{}, maxConcurrentFetches)
+	var wg sync.WaitGroup
+
+	// Dispatch secondary exchange categories.
+	for i, overviewType := range secondaryExchangeTypes {
+		idx, cat := i, overviewType
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			var payload exchangeOverviewResp
+			if err := c.getJSON(ctx, c.exchangeURL(league, cat), &payload); err != nil {
+				return
+			}
+			itemNames := decodeExchangeItemNames(payload.Items)
+			// Work on a local copy of rates to stay lock-free; Currency already populated cross-rates.
+			localRates := rates
+			exPerPrimary := extractRatesFromExchange(payload, itemNames, &localRates)
+			if exPerPrimary <= 0 {
+				return
+			}
+			results[idx].entries = appendExchangeEntries(nil, cat, payload.Lines, itemNames, exPerPrimary)
+		}()
+	}
+
+	// Dispatch stash categories (Uniques, Jewels, Charms, Tablets).
+	offset := len(secondaryExchangeTypes)
+	for i, overviewType := range poeNinjaStashTypes {
+		idx, cat := offset+i, overviewType
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			var payload stashOverviewResp
+			if err := c.getJSON(ctx, c.stashURL(league, cat), &payload); err != nil {
+				return
+			}
+			var out []Entry
+			for _, line := range payload.Lines {
+				name := strings.TrimSpace(line.Name)
+				if name == "" {
+					continue
+				}
+				exVal := resolveStashExaltedValue(line, rates, primaryUnit)
+				if exVal <= 0 {
+					continue
+				}
+				out = append(out, Entry{
+					Name:         name,
+					BaseType:     strings.TrimSpace(line.BaseType),
+					Category:     cat,
+					ExaltedValue: exVal,
+				})
+			}
+			results[idx].entries = out
+		}()
+	}
+
+	wg.Wait()
+	if ctx.Err() != nil {
+		return Snapshot{}, ctx.Err()
+	}
+
+	// Merge worker results in deterministic category order.
+	for _, r := range results {
+		entries = append(entries, r.entries...)
+	}
+
+	// Ensure benchmark currencies exist in the index after verifying real entries were fetched.
 	entries = ensureBenchmarkCurrencies(entries, rates)
-
-	// Step 2: Fetch stash overviews for Unique equipment, jewels, charms, and tablets.
-	for _, overviewType := range poeNinjaStashTypes {
-		if ctx.Err() != nil {
-			return Snapshot{}, ctx.Err()
-		}
-		endpoint := fmt.Sprintf(
-			"%s/poe2/api/economy/stash/current/item/overview?league=%s&type=%s",
-			c.baseURL, url.QueryEscape(league), url.QueryEscape(overviewType),
-		)
-
-		var payload stashOverviewResp
-		if err := c.getJSON(ctx, endpoint, &payload); err != nil {
-			lastErr = err
-			continue
-		}
-		successCount++
-
-		for _, line := range payload.Lines {
-			name := strings.TrimSpace(line.Name)
-			if name == "" {
-				continue
-			}
-			exVal := resolveStashExaltedValue(line, rates, primaryUnit)
-			if exVal <= 0 {
-				continue
-			}
-			entries = append(entries, Entry{
-				Name:         name,
-				BaseType:     strings.TrimSpace(line.BaseType),
-				Category:     overviewType,
-				ExaltedValue: exVal,
-			})
-		}
-	}
-
-	if successCount == 0 {
-		if lastErr == nil {
-			lastErr = fmt.Errorf("no overviews returned")
-		}
-		return Snapshot{}, fmt.Errorf("fetch poe.ninja catalog for %q: %w", league, lastErr)
-	}
 
 	return Snapshot{
 		League:    league,
@@ -209,8 +233,25 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 	}, nil
 }
 
+func (c *PoeNinjaClient) exchangeURL(league, overviewType string) string {
+	return fmt.Sprintf(
+		"%s/poe2/api/economy/exchange/current/overview?league=%s&type=%s",
+		c.baseURL, url.QueryEscape(league), url.QueryEscape(overviewType),
+	)
+}
+
+func (c *PoeNinjaClient) stashURL(league, overviewType string) string {
+	return fmt.Sprintf(
+		"%s/poe2/api/economy/stash/current/item/overview?league=%s&type=%s",
+		c.baseURL, url.QueryEscape(league), url.QueryEscape(overviewType),
+	)
+}
+
 func (c *PoeNinjaClient) getJSON(ctx context.Context, endpoint string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
@@ -232,6 +273,21 @@ func (c *PoeNinjaClient) getJSON(ctx context.Context, endpoint string, out any) 
 		return fmt.Errorf("decode %s: %w", endpoint, err)
 	}
 	return nil
+}
+
+func appendExchangeEntries(dst []Entry, category string, lines []exchangeLine, itemNames map[string]string, exPerPrimary float64) []Entry {
+	for _, line := range lines {
+		name := resolveExchangeLineName(line, itemNames)
+		if name == "" || line.PrimaryValue <= 0 {
+			continue
+		}
+		dst = append(dst, Entry{
+			Name:         name,
+			Category:     category,
+			ExaltedValue: line.PrimaryValue * exPerPrimary,
+		})
+	}
+	return dst
 }
 
 // decodeExchangeItemNames defensively supports both array and map encodings of poe.ninja's "items" field.
@@ -278,11 +334,11 @@ func resolveExchangeLineName(line exchangeLine, itemNames map[string]string) str
 }
 
 // extractRatesFromExchange updates cross-currency rates and returns how many Exalted Orbs
-// equal 1 unit of payload.Core.Primary (defaulting to 1.0 when primary is Exalted or unknown).
+// equal 1 unit of payload.Core.Primary (returning 0 if a non-Exalted primary cannot be converted).
 func extractRatesFromExchange(payload exchangeOverviewResp, itemNames map[string]string, rates *Rates) float64 {
 	primary := strings.ToLower(strings.TrimSpace(payload.Core.Primary))
 
-	// Read direct values from core.rates if present (poe.ninja expresses rates relative to primary).
+	// Read direct rates from core.rates (expressed as units of target currency per 1 primary currency).
 	exRate := lookupRate(payload.Core.Rates, "exalted")
 	divRate := lookupRate(payload.Core.Rates, "divine")
 	chaosRate := lookupRate(payload.Core.Rates, "chaos")
@@ -303,14 +359,17 @@ func extractRatesFromExchange(payload exchangeOverviewResp, itemNames map[string
 		}
 	}
 
-	// Determine how many Exalted Orbs equal 1 primary currency unit.
-	exPerPrimary := 1.0
+	// Step 1: Resolve how many Exalted Orbs equal 1 unit of this overview's primary currency.
+	var exPerPrimary float64
 	switch primary {
 	case "divine":
 		if exRate > 0 {
 			exPerPrimary = exRate
 		} else if exaltedInPrimary > 0 {
 			exPerPrimary = 1.0 / exaltedInPrimary
+		} else if rates.ExaltedPerDivine > 0 {
+			// Follow-up overview omitted core.rates; reuse rate learned from Currency overview.
+			exPerPrimary = rates.ExaltedPerDivine
 		}
 		if exPerPrimary > 0 && rates.ExaltedPerDivine == 0 {
 			rates.ExaltedPerDivine = exPerPrimary
@@ -320,6 +379,8 @@ func extractRatesFromExchange(payload exchangeOverviewResp, itemNames map[string
 			exPerPrimary = exRate
 		} else if exaltedInPrimary > 0 {
 			exPerPrimary = 1.0 / exaltedInPrimary
+		} else if rates.ExaltedPerChaos > 0 {
+			exPerPrimary = rates.ExaltedPerChaos
 		}
 		if exPerPrimary > 0 && rates.ExaltedPerChaos == 0 {
 			rates.ExaltedPerChaos = exPerPrimary
@@ -328,20 +389,23 @@ func extractRatesFromExchange(payload exchangeOverviewResp, itemNames map[string
 		exPerPrimary = 1.0
 	}
 
-	// Populate missing Divine and Chaos ratios expressed in Exalted Orbs.
+	if exPerPrimary <= 0 {
+		return 0
+	}
+
+	// Step 2: Populate any missing Divine/Chaos rates in Exalted Orbs regardless of primary currency.
 	if rates.ExaltedPerDivine == 0 {
 		if divineInPrimary > 0 {
 			rates.ExaltedPerDivine = divineInPrimary * exPerPrimary
-		} else if divRate > 0 && primary == "exalted" {
-			// core.rates["divine"] is how many divines equal 1 primary (exalted), so invert it.
-			rates.ExaltedPerDivine = 1.0 / divRate
+		} else if divRate > 0 {
+			rates.ExaltedPerDivine = exPerPrimary / divRate
 		}
 	}
 	if rates.ExaltedPerChaos == 0 {
 		if chaosInPrimary > 0 {
 			rates.ExaltedPerChaos = chaosInPrimary * exPerPrimary
-		} else if chaosRate > 0 && primary == "exalted" {
-			rates.ExaltedPerChaos = 1.0 / chaosRate
+		} else if chaosRate > 0 {
+			rates.ExaltedPerChaos = exPerPrimary / chaosRate
 		}
 	}
 	return exPerPrimary

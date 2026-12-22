@@ -45,9 +45,7 @@ type Snapshot struct {
 	Category     Category
 	StackSize    int
 	GemLevel     int
-	ItemLevel    int
 	Unidentified bool
-	Corrupted    bool
 }
 
 // IsStandardized reports whether this item should route to Quick Check (local Price Catalog)
@@ -85,12 +83,12 @@ func Parse(raw string) Snapshot {
 	// Parse header section (Item Class, Rarity, Name, and optional BaseType).
 	parseHeader(sections[0], &snap)
 
-	// Scan remaining sections for stack size, gem/item level, Unidentified, and Corrupted markers.
+	// Scan remaining sections for stack size, gem level, and Unidentified marker.
 	for _, sec := range sections[1:] {
 		parseBodySection(sec, &snap)
 	}
 
-	// Determine high-level item category after all flags (especially Unidentified and Rarity) are known.
+	// Classify item category after all header and body markers are collected.
 	snap.Category = classifyCategory(snap)
 	return snap
 }
@@ -172,12 +170,14 @@ func parseRarity(val string) Rarity {
 }
 
 func parseBodySection(lines []string, snap *Snapshot) {
+	// Skip Requirements sections so character "Level: N" requirements never overwrite GemLevel.
+	if len(lines) > 0 && lines[0] == "Requirements:" {
+		return
+	}
 	for _, line := range lines {
 		switch {
 		case line == "Unidentified":
 			snap.Unidentified = true
-		case line == "Corrupted":
-			snap.Corrupted = true
 		case strings.HasPrefix(line, "Stack Size:"):
 			if n := parseLeadingInt(strings.TrimPrefix(line, "Stack Size:")); n > 0 {
 				snap.StackSize = n
@@ -185,10 +185,6 @@ func parseBodySection(lines []string, snap *Snapshot) {
 		case strings.HasPrefix(line, "Level:"):
 			if n := parseLeadingInt(strings.TrimPrefix(line, "Level:")); n > 0 {
 				snap.GemLevel = n
-			}
-		case strings.HasPrefix(line, "Item Level:"):
-			if n := parseLeadingInt(strings.TrimPrefix(line, "Item Level:")); n > 0 {
-				snap.ItemLevel = n
 			}
 		}
 	}
@@ -221,48 +217,67 @@ func classifyCategory(snap Snapshot) Category {
 	cls := strings.ToLower(snap.ItemClass)
 	name := strings.ToLower(snap.Name)
 
-	// Uncut Skill/Support/Spirit Gems can appear with Rarity: Currency or Rarity: Gem in PoE2.
+	// Step 1: Uncut Gems and Uniques take precedence over equipment item classes.
 	if strings.Contains(cls, "uncut") || strings.HasPrefix(name, "uncut ") {
 		return CategoryUncutGem
 	}
-
-	// Unique rarity takes precedence over equipment item classes (Weapons, Armour, Jewellery, etc.).
 	if snap.Rarity == RarityUnique {
 		return CategoryUnique
 	}
 
-	// Socketable items (Runes and Soul Cores).
-	if strings.Contains(name, "soul core") || strings.Contains(cls, "soul core") {
+	// Step 2: Explicit non-equipment Item Classes (fragments, omens, socketables) win even on Rare/Magic items
+	// such as Expedition Logbooks or Inscribed Ultimatums.
+	if strings.Contains(cls, "fragment") || strings.Contains(cls, "pinnacle key") ||
+		strings.Contains(cls, "breachstone") || strings.Contains(cls, "logbook") ||
+		strings.Contains(cls, "inscribed ultimatum") {
+		return CategoryFragment
+	}
+	if strings.Contains(cls, "omen") {
+		return CategoryOmen
+	}
+	if strings.Contains(cls, "soul core") {
 		return CategorySoulCore
 	}
-	if strings.Contains(name, "rune") || strings.Contains(cls, "rune") {
+	if strings.Contains(cls, "rune") {
 		return CategoryRune
 	}
 
-	// Omens, Essences, Catalysts, and Fragments often share the Stackable Currency rarity/class.
-	if strings.Contains(cls, "omen") || strings.HasPrefix(name, "omen of ") {
+	// Step 3: Rare/Magic/Normal gear must be classified BEFORE currency/socketable name substring
+	// checks so random item names like "Rune Band" or bases like "Rune Dagger" never misroute.
+	if snap.Rarity == RarityRare || snap.Rarity == RarityMagic {
+		return CategoryGear
+	}
+	if snap.Rarity == RarityNormal && !strings.Contains(cls, "currency") && !strings.Contains(cls, "socketable") {
+		// Normal-rarity fragments without a fragment Item Class still match known fragment names.
+		if strings.Contains(name, "splinter") || strings.Contains(name, "simulacrum") || strings.Contains(name, "crisis fragment") {
+			return CategoryFragment
+		}
+		return CategoryGear
+	}
+
+	// Step 4: Sub-classify currency and socketable drops by item name.
+	if strings.Contains(name, "soul core") {
+		return CategorySoulCore
+	}
+	if strings.Contains(name, "rune") {
+		return CategoryRune
+	}
+	if strings.HasPrefix(name, "omen of ") {
 		return CategoryOmen
 	}
-	if strings.Contains(name, "essence of ") || strings.HasPrefix(name, "greater essence") || strings.HasPrefix(name, "lesser essence") || strings.HasPrefix(name, "perfect essence") {
+	if strings.Contains(name, "essence of ") || strings.HasPrefix(name, "greater essence") ||
+		strings.HasPrefix(name, "lesser essence") || strings.HasPrefix(name, "perfect essence") {
 		return CategoryEssence
 	}
 	if strings.Contains(name, "catalyst") {
 		return CategoryCatalyst
 	}
-	if strings.Contains(cls, "fragment") || strings.Contains(cls, "pinnacle key") ||
-		strings.Contains(cls, "breachstone") || strings.Contains(cls, "logbook") ||
-		strings.Contains(cls, "inscribed ultimatum") || strings.Contains(name, "splinter") ||
-		strings.Contains(name, "simulacrum") || strings.Contains(name, "crisis fragment") {
+	if strings.Contains(name, "splinter") || strings.Contains(name, "simulacrum") || strings.Contains(name, "crisis fragment") {
 		return CategoryFragment
 	}
 
-	if snap.Rarity == RarityCurrency || strings.Contains(cls, "currency") {
+	if snap.Rarity == RarityCurrency || strings.Contains(cls, "currency") || strings.Contains(cls, "socketable") {
 		return CategoryCurrency
-	}
-
-	// Identified or unidentified equipment / waystones / tablets / jewels / charms / flasks.
-	if snap.Rarity == RarityRare || snap.Rarity == RarityMagic || snap.Rarity == RarityNormal {
-		return CategoryGear
 	}
 	return CategoryUnknown
 }

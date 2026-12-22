@@ -61,6 +61,7 @@ describe("SettingsPlaceholder", () => {
     });
 
     expect(screen.getByText("Paused")).toBeInTheDocument();
-    expect(screen.getByText("412 items indexed")).toBeInTheDocument();
+    expect(screen.getByText(/412 items indexed/)).toBeInTheDocument();
+    expect(screen.getByText(/2026-12-22T16:30:00Z/)).toBeInTheDocument();
   });
 });
