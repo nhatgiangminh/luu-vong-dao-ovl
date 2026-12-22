@@ -75,14 +75,25 @@ func (d *wailsDesktop) ShowTooltip(pos overlay.Point, size overlay.Size, payload
 		return fmt.Errorf("tooltip window not initialized")
 	}
 
-	win.EmitEvent(eventTooltipUpdate, payload)
-	if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
-		return win32.ShowNoActivate(hwnd, pos.X, pos.Y, size.Width, size.Height)
-	}
-	// Fallback only if native HWND is not yet attached.
-	win.SetSize(size.Width, size.Height)
-	win.SetPosition(pos.X, pos.Y)
-	win.Show()
+	// Marshal Win32 and Wails window mutations onto the UI thread asynchronously so
+	// background goroutines never block waiting on the UI thread while holding displayMu.
+	application.InvokeAsync(func() {
+		win.EmitEvent(eventTooltipUpdate, payload)
+		win.SetPhysicalBounds(application.Rect{
+			X:      pos.X,
+			Y:      pos.Y,
+			Width:  size.Width,
+			Height: size.Height,
+		})
+		if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
+			if err := win32.ShowNoActivate(hwnd); err != nil {
+				log.Printf("show tooltip: %v", err)
+			}
+			return
+		}
+		// Fallback only if native HWND is not yet attached.
+		win.Show()
+	})
 	return nil
 }
 
@@ -93,11 +104,14 @@ func (d *wailsDesktop) HideTooltip() error {
 	if win == nil {
 		return nil
 	}
-	win.EmitEvent(eventTooltipHide)
-	if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
-		return win32.HideWindow(hwnd)
-	}
-	win.Hide()
+	application.InvokeAsync(func() {
+		win.EmitEvent(eventTooltipHide)
+		if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
+			_ = win32.HideWindow(hwnd)
+			return
+		}
+		win.Hide()
+	})
 	return nil
 }
 

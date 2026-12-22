@@ -75,15 +75,19 @@ const (
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
 
-	inputKeyboard = 1
-	keyeventfUp   = 0x0002
+	inputKeyboard        = 1
+	keyeventfExtendedKey = 0x0001
+	keyeventfUp          = 0x0002
 
-	vkShift   = 0x10
-	vkControl = 0x11
-	vkMenu    = 0x12 // Alt
-	vkLWin    = 0x5B
-	vkRWin    = 0x5C
-	vkC       = 0x43
+	vkLShift   = 0xA0
+	vkRShift   = 0xA1
+	vkLControl = 0xA2
+	vkRControl = 0xA3
+	vkLMenu    = 0xA4 // Left Alt
+	vkRMenu    = 0xA5 // Right Alt (extended)
+	vkLWin     = 0x5B // extended
+	vkRWin     = 0x5C // extended
+	vkC        = 0x43
 )
 
 type point struct {
@@ -155,19 +159,18 @@ func ApplyTooltipStyles(hwnd uintptr) error {
 	return nil
 }
 
-// ShowNoActivate positions and reveals hwnd topmost without activating it.
-func ShowNoActivate(hwnd uintptr, x, y, width, height int) error {
+// ShowNoActivate enforces tooltip extended styles and reveals hwnd topmost without
+// activating it or modifying bounds (caller sets physical bounds via Wails first so
+// WM_DPICHANGED respects ignoreDPIChangeResizing).
+func ShowNoActivate(hwnd uintptr) error {
 	if err := ApplyTooltipStyles(hwnd); err != nil {
 		return err
 	}
 	r, _, callErr := procSetWindowPos.Call(
 		hwnd,
 		hwndTopmost,
-		uintptr(x),
-		uintptr(y),
-		uintptr(width),
-		uintptr(height),
-		swpNoActivate|swpShowWindow|swpNoOwnerZ,
+		0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoActivate|swpShowWindow|swpNoOwnerZ,
 	)
 	if r == 0 {
 		return fmt.Errorf("SetWindowPos(show): %w", callErr)
@@ -324,11 +327,11 @@ func (c ClipboardAdapter) CaptureItemSnapshot(ctx context.Context) (string, bool
 	if !changed {
 		return "", false, nil
 	}
-	text, ok, err := c.ReadText()
+	text, _, err := c.ReadText()
 	if err != nil {
 		return "", true, err
 	}
-	return text, ok, nil
+	return text, true, nil
 }
 
 func openClipboardWithRetry() error {
@@ -372,16 +375,26 @@ func isKeyDown(vk uint16) bool {
 }
 
 func sendCopyCombo(withAlt bool) error {
-	ctrlHeld := isKeyDown(vkControl)
-	altHeld := isKeyDown(vkMenu)
-	shiftHeld := isKeyDown(vkShift)
+	lctrlHeld := isKeyDown(vkLControl)
+	rctrlHeld := isKeyDown(vkRControl)
+	laltHeld := isKeyDown(vkLMenu)
+	raltHeld := isKeyDown(vkRMenu)
+	lshiftHeld := isKeyDown(vkLShift)
+	rshiftHeld := isKeyDown(vkRShift)
 	lwinHeld := isKeyDown(vkLWin)
 	rwinHeld := isKeyDown(vkRWin)
 
+	ctrlHeld := lctrlHeld || rctrlHeld
+	altHeld := laltHeld || raltHeld
+
 	var inputs []keyboardInput
-	// Temporarily clear modifiers that would turn Ctrl(+Alt)+C into a different chord.
-	if shiftHeld {
-		inputs = append(inputs, keyEvent(vkShift, true))
+	// Release only conflicting held physical modifiers (left/right separately) and
+	// never inject unmatched key-down events so no modifier can get stuck down.
+	if lshiftHeld {
+		inputs = append(inputs, keyEvent(vkLShift, true))
+	}
+	if rshiftHeld {
+		inputs = append(inputs, keyEvent(vkRShift, true))
 	}
 	if lwinHeld {
 		inputs = append(inputs, keyEvent(vkLWin, true))
@@ -389,32 +402,32 @@ func sendCopyCombo(withAlt bool) error {
 	if rwinHeld {
 		inputs = append(inputs, keyEvent(vkRWin, true))
 	}
-	if !withAlt && altHeld {
-		inputs = append(inputs, keyEvent(vkMenu, true))
+	if !withAlt {
+		if laltHeld {
+			inputs = append(inputs, keyEvent(vkLMenu, true))
+		}
+		if raltHeld {
+			inputs = append(inputs, keyEvent(vkRMenu, true))
+		}
 	}
 
-	if !ctrlHeld {
-		inputs = append(inputs, keyEvent(vkControl, false))
+	pressedCtrl := !ctrlHeld
+	pressedAlt := withAlt && !altHeld
+	if pressedCtrl {
+		inputs = append(inputs, keyEvent(vkLControl, false))
 	}
-	if withAlt && !altHeld {
-		inputs = append(inputs, keyEvent(vkMenu, false))
+	if pressedAlt {
+		inputs = append(inputs, keyEvent(vkLMenu, false))
 	}
 
 	inputs = append(inputs, keyEvent(vkC, false))
 	inputs = append(inputs, keyEvent(vkC, true))
 
-	// Only release modifiers we pressed so held hotkey modifiers keep working on repeat taps.
-	if withAlt && !altHeld {
-		inputs = append(inputs, keyEvent(vkMenu, true))
+	if pressedAlt {
+		inputs = append(inputs, keyEvent(vkLMenu, true))
 	}
-	if !ctrlHeld {
-		inputs = append(inputs, keyEvent(vkControl, true))
-	}
-	if !withAlt && altHeld {
-		inputs = append(inputs, keyEvent(vkMenu, false))
-	}
-	if shiftHeld {
-		inputs = append(inputs, keyEvent(vkShift, false))
+	if pressedCtrl {
+		inputs = append(inputs, keyEvent(vkLControl, true))
 	}
 
 	sent, _, err := procSendInput.Call(
@@ -429,9 +442,13 @@ func sendCopyCombo(withAlt bool) error {
 }
 
 func keyEvent(vk uint16, up bool) keyboardInput {
-	flags := uint32(0)
+	var flags uint32
+	switch vk {
+	case vkRControl, vkRMenu, vkLWin, vkRWin:
+		flags |= keyeventfExtendedKey
+	}
 	if up {
-		flags = keyeventfUp
+		flags |= keyeventfUp
 	}
 	return keyboardInput{
 		Type:    inputKeyboard,
