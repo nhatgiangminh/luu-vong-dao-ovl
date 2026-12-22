@@ -275,24 +275,30 @@ func main() {
 
 	refreshItem := trayMenu.Add("Refresh Price Catalog")
 	var refreshing atomic.Bool
+	// Re-read refreshing inside the UI-thread callback so earlyDispatch ordering on startup
+	// can never leave the menu item stuck disabled after a fast failure.
+	syncRefreshMenuItem := func() {
+		application.InvokeAsync(func() {
+			if refreshing.Load() {
+				refreshItem.SetLabel("Refreshing Price Catalog...")
+				refreshItem.SetEnabled(false)
+			} else {
+				refreshItem.SetLabel("Refresh Price Catalog")
+				refreshItem.SetEnabled(true)
+			}
+			trayMenu.Update()
+		})
+	}
 	triggerCatalogRefresh := func() {
 		if !refreshing.CompareAndSwap(false, true) {
 			return
 		}
-		application.InvokeAsync(func() {
-			refreshItem.SetLabel("Refreshing Price Catalog...")
-			refreshItem.SetEnabled(false)
-			trayMenu.Update()
-		})
+		syncRefreshMenuItem()
 
 		go func() {
 			defer func() {
 				refreshing.Store(false)
-				application.InvokeAsync(func() {
-					refreshItem.SetLabel("Refresh Price Catalog")
-					refreshItem.SetEnabled(true)
-					trayMenu.Update()
-				})
+				syncRefreshMenuItem()
 			}()
 
 			ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)

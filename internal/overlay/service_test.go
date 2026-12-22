@@ -485,7 +485,20 @@ func newMockPoeNinjaServer(t *testing.T, hitCounter *atomic.Int32) *httptest.Ser
 					"lines": []map[string]any{
 						{"name": "Astramentis", "baseType": "Stellar Amulet", "divineValue": 85.0, "exaltedValue": 10200.0},
 						{"name": "Fixation of Yix", "baseType": "Stellar Amulet", "exaltedValue": 5.0},
-						{"name": "Ingenuity", "baseType": "Utility Belt", "divineValue": 12.0, "exaltedValue": 1440.0},
+						// Omit exaltedValue to exercise divineValue -> Exalted fallback.
+						{"name": "Ingenuity", "baseType": "Utility Belt", "divineValue": 12.0},
+						// Exercise chaosValue -> Exalted fallback (40 chaos * 0.5 ex/chaos = 20 ex).
+						{"name": "Thief's Torment", "baseType": "Emerald Ring", "chaosValue": 40.0},
+						// Exercise primaryValue -> Exalted fallback (primary is exalted = 35 ex).
+						{"name": "Ming's Heart", "baseType": "Amethyst Ring", "primaryValue": 35.0},
+					},
+				})
+			case "UniqueJewels":
+				// Multi-variant rows sharing the exact same Unique name and BaseType.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"lines": []map[string]any{
+						{"name": "Against the Darkness", "baseType": "Time-Lost Diamond", "divineValue": 2.0},
+						{"name": "Against the Darkness", "baseType": "Time-Lost Diamond", "divineValue": 15.0},
 					},
 				})
 			default:
@@ -692,6 +705,40 @@ func TestQuickCheckEndToEndStandardizedDropsViaPoeNinja(t *testing.T) {
 			wantPriceSecond:  "≈ 1440 ex",
 		},
 		{
+			name: "Stash chaosValue fallback resolves identified Unique",
+			snapshot: `Item Class: Rings
+Rarity: Unique
+Thief's Torment
+Emerald Ring
+`,
+			wantTitle:        "Thief's Torment",
+			wantPricePrimary: "20 ex",
+			wantPriceSecond:  "≈ 40 chaos",
+		},
+		{
+			name: "Stash primaryValue fallback resolves identified Unique",
+			snapshot: `Item Class: Rings
+Rarity: Unique
+Ming's Heart
+Amethyst Ring
+`,
+			wantTitle:        "Ming's Heart",
+			wantPricePrimary: "35 ex",
+			wantPriceSecond:  "≈ 70 chaos",
+		},
+		{
+			name: "Unidentified Unique with multiple variants keeps exact Unique name and shows variant band",
+			snapshot: `Item Class: Jewels
+Rarity: Unique
+Time-Lost Diamond
+--------
+Unidentified
+`,
+			wantTitle:        "Against the Darkness",
+			wantPricePrimary: "2 div – 15 div",
+			wantPriceSecond:  "Multiple variants",
+		},
+		{
 			name:             "Unidentified Rare drop routes to Quick Check with not-found note",
 			snapshot:         unidentifiedRareSnapshot,
 			wantTitle:        "Breach Ring",
@@ -759,6 +806,16 @@ func TestDisplayCurrencyOverrides(t *testing.T) {
 	gotExalted := catalog.FormatPrice(240, rates, "exalted")
 	if gotExalted.Primary != "240 ex" || gotExalted.Secondary != "2 div" {
 		t.Fatalf("exalted override: got %+v", gotExalted)
+	}
+
+	// Tiny positive values must render as "<0.01" rather than misleading "0".
+	gotTinyDiv := catalog.FormatPrice(0.5, rates, "divine")
+	if gotTinyDiv.Primary != "<0.01 div" {
+		t.Fatalf("tiny divine value: got %+v, want Primary='<0.01 div'", gotTinyDiv)
+	}
+	gotTinyEx := catalog.FormatPrice(0.004, rates, "auto")
+	if gotTinyEx.Primary != "<0.01 ex" {
+		t.Fatalf("tiny exalted value: got %+v, want Primary='<0.01 ex'", gotTinyEx)
 	}
 }
 

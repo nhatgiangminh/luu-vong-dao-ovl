@@ -528,10 +528,18 @@ func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, no
 		return payload
 	}
 
-	// Unidentified Unique with a single matching Unique resolves directly to that Unique's name.
+	// Unidentified Unique with a single distinct Unique resolves directly to that Unique's name;
+	// if multiple variants exist for that Unique, render its variant price band.
 	if res.MatchedByBase && res.BaseCandidates == 1 {
 		payload.Title = res.Name
 		payload.Subtitle = fmt.Sprintf("Unidentified Unique · %s", parsed.BaseType)
+		if res.BaseMaxExalted > res.BaseMinExalted {
+			band := catalog.FormatRange(res.BaseMinExalted, res.BaseMaxExalted, rates, cfg.DisplayCurrency)
+			payload.PricePrimary = band.Primary
+			payload.PriceSecondary = "Multiple variants"
+			payload.Currency = band.Currency
+			return payload
+		}
 	}
 
 	totalFmt := catalog.FormatPrice(res.TotalExalted, rates, cfg.DisplayCurrency)

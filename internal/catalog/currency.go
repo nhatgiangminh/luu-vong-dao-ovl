@@ -115,9 +115,11 @@ func FormatRange(minExalted, maxExalted float64, rates Rates, preference string)
 	}
 }
 
-// formatAmount trims unnecessary trailing decimals while keeping small prices readable.
+// formatAmount trims unnecessary trailing decimals while keeping tiny positive prices visible.
 func formatAmount(v float64) string {
 	switch {
+	case v > 0 && v < 0.01:
+		return "<0.01"
 	case v >= 100:
 		return fmt.Sprintf("%.0f", math.Round(v))
 	case v >= 10:

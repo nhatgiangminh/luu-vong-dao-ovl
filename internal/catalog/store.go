@@ -134,25 +134,12 @@ func (s *Service) lookupUnidentifiedUniqueLocked(baseType string, stack int) Loo
 		return LookupResult{Found: false, Name: baseType, StackSize: stack}
 	}
 
-	// Single unique on this base type resolves directly to that unique's exact valuation.
-	if len(candidates) == 1 {
-		only := candidates[0]
-		return LookupResult{
-			Found:          true,
-			Name:           only.Name,
-			UnitExalted:    only.ExaltedValue,
-			TotalExalted:   only.ExaltedValue * float64(stack),
-			StackSize:      stack,
-			MatchedByBase:  true,
-			BaseMinExalted: only.ExaltedValue,
-			BaseMaxExalted: only.ExaltedValue,
-			BaseCandidates: 1,
-		}
-	}
-
-	// Multiple uniques share this base type: report the min–max valuation band.
+	// Count distinct Unique names on this base (poe.ninja can emit multiple variant rows for
+	// the same Unique, e.g., jewel/relic variants) while tracking the full min–max price band.
+	distinct := make(map[string]struct{}, len(candidates))
 	minVal, maxVal := candidates[0].ExaltedValue, candidates[0].ExaltedValue
-	for _, c := range candidates[1:] {
+	for _, c := range candidates {
+		distinct[normalizeKey(c.Name)] = struct{}{}
 		if c.ExaltedValue < minVal {
 			minVal = c.ExaltedValue
 		}
@@ -160,16 +147,22 @@ func (s *Service) lookupUnidentifiedUniqueLocked(baseType string, stack int) Loo
 			maxVal = c.ExaltedValue
 		}
 	}
+
+	name := baseType
+	if len(distinct) == 1 {
+		name = candidates[0].Name
+	}
+
 	return LookupResult{
 		Found:          true,
-		Name:           baseType,
+		Name:           name,
 		UnitExalted:    minVal,
 		TotalExalted:   minVal * float64(stack),
 		StackSize:      stack,
 		MatchedByBase:  true,
 		BaseMinExalted: minVal,
 		BaseMaxExalted: maxVal,
-		BaseCandidates: len(candidates),
+		BaseCandidates: len(distinct),
 	}
 }
 
