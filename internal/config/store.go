@@ -93,11 +93,6 @@ func NewStore(dir string) (*Store, error) {
 	return &Store{dir: dir}, nil
 }
 
-// Dir returns the directory containing config.json.
-func (s *Store) Dir() string {
-	return s.dir
-}
-
 // Path returns the full path to config.json.
 func (s *Store) Path() string {
 	return filepath.Join(s.dir, fileName)

@@ -59,9 +59,12 @@ func (d *wailsDesktop) CursorPos() (overlay.Point, error) {
 	return overlay.Point{X: x, Y: y}, err
 }
 
-func (d *wailsDesktop) WorkAreaAt(pt overlay.Point) (overlay.Rect, error) {
-	l, t, r, b, err := win32.WorkAreaAt(pt.X, pt.Y)
-	return overlay.Rect{Left: l, Top: t, Right: r, Bottom: b}, err
+func (d *wailsDesktop) MonitorAt(pt overlay.Point) (overlay.MonitorInfo, error) {
+	l, t, r, b, scale, err := win32.MonitorAt(pt.X, pt.Y)
+	return overlay.MonitorInfo{
+		WorkArea: overlay.Rect{Left: l, Top: t, Right: r, Bottom: b},
+		DPIScale: scale,
+	}, err
 }
 
 func (d *wailsDesktop) ShowTooltip(pos overlay.Point, size overlay.Size, payload overlay.TooltipPayload) error {
@@ -137,14 +140,19 @@ func main() {
 
 	cfg := svc.Config()
 
+	// Start visible off-screen so WebView2 keeps its surface active (Hidden: true calls chromium.Hide()),
+	// then hide only the HWND once navigation finishes.
 	tooltipWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:              "quick-check-tooltip",
 		Title:             "Quick Check Tooltip",
+		InitialPosition:   application.WindowXY,
+		X:                 -32000,
+		Y:                 -32000,
 		Width:             cfg.TooltipWidth,
 		Height:            cfg.TooltipHeight,
 		Frameless:         true,
 		AlwaysOnTop:       true,
-		Hidden:            true,
+		Hidden:            false,
 		IgnoreMouseEvents: true,
 		DisableResize:     true,
 		BackgroundType:    application.BackgroundTypeTransparent,
@@ -155,6 +163,14 @@ func main() {
 			DisableFramelessWindowDecorations: true,
 			ExStyle:                           win32.TooltipExStyle(),
 		},
+	})
+	tooltipWin.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
+		if hwnd := uintptr(tooltipWin.NativeWindow()); hwnd != 0 {
+			_ = win32.ApplyTooltipStyles(hwnd)
+			if !svc.IsTooltipVisible() {
+				_ = win32.HideWindow(hwnd)
+			}
+		}
 	})
 	desktop.mu.Lock()
 	desktop.tooltipWindow = tooltipWin
@@ -173,6 +189,20 @@ func main() {
 		settingsWin.Hide()
 	})
 
+	registerUnifiedHotkey := func() {
+		if err := app.GlobalShortcut.Register(cfg.UnifiedHotkey, func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+				defer cancel()
+				if err := svc.HandleUnifiedHotkey(ctx); err != nil {
+					log.Printf("unified hotkey error: %v", err)
+				}
+			}()
+		}); err != nil {
+			log.Printf("register unified hotkey %q: %v", cfg.UnifiedHotkey, err)
+		}
+	}
+
 	tray := app.SystemTray.New()
 	tray.SetIcon(assets.TrayIconPNG())
 	tray.SetTooltip("Lưu Vong Đạo Overlay")
@@ -185,9 +215,13 @@ func main() {
 			log.Printf("toggle pause: %v", err)
 		}
 		if paused {
+			if err := app.GlobalShortcut.Unregister(cfg.UnifiedHotkey); err != nil {
+				log.Printf("unregister unified hotkey %q: %v", cfg.UnifiedHotkey, err)
+			}
 			pauseItem.SetLabel("Resume Hotkeys")
 			tray.SetTooltip("Lưu Vong Đạo Overlay (Paused)")
 		} else {
+			registerUnifiedHotkey()
 			pauseItem.SetLabel("Pause Hotkeys")
 			tray.SetTooltip("Lưu Vong Đạo Overlay")
 		}
@@ -206,17 +240,7 @@ func main() {
 	})
 	tray.SetMenu(trayMenu)
 
-	if err := app.GlobalShortcut.Register(cfg.UnifiedHotkey, func() {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-			defer cancel()
-			if err := svc.HandleUnifiedHotkey(ctx); err != nil {
-				log.Printf("unified hotkey error: %v", err)
-			}
-		}()
-	}); err != nil {
-		log.Printf("register unified hotkey %q: %v", cfg.UnifiedHotkey, err)
-	}
+	registerUnifiedHotkey()
 
 	if err := app.Run(); err != nil {
 		log.Fatalf("run app: %v", err)

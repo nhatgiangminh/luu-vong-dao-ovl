@@ -3,6 +3,7 @@ package overlay
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -51,10 +52,16 @@ type Clipboard interface {
 	CaptureItemSnapshot(ctx context.Context) (snapshot string, changed bool, err error)
 }
 
+// MonitorInfo describes a monitor's usable work area in physical pixels and its DPI scale.
+type MonitorInfo struct {
+	WorkArea Rect    `json:"workArea"`
+	DPIScale float64 `json:"dpiScale"`
+}
+
 // Desktop abstracts cursor/monitor queries and Quick Check Tooltip display.
 type Desktop interface {
 	CursorPos() (Point, error)
-	WorkAreaAt(pt Point) (Rect, error)
+	MonitorAt(pt Point) (MonitorInfo, error)
 	ShowTooltip(pos Point, size Size, payload TooltipPayload) error
 	HideTooltip() error
 }
@@ -106,6 +113,7 @@ type Service struct {
 	clock     Clock
 
 	captureMu sync.Mutex
+	displayMu sync.Mutex // always acquired before mu to serialize ShowTooltip and HideTooltip
 
 	mu          sync.Mutex
 	cfg         config.Config
@@ -212,8 +220,11 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		return nil
 	}
 
-	// shortcut: v1 restores text clipboard only; non-text clipboard formats (images/files) are skipped
-	prevText, hadPrev, _ := s.clipboard.ReadText()
+	// shortcut: v1 restores text clipboard only; non-text clipboard formats (images/files) return ok=false, err=nil
+	prevText, hadPrev, readErr := s.clipboard.ReadText()
+	if readErr != nil {
+		return fmt.Errorf("backup clipboard: %w", readErr)
+	}
 
 	snapshot, changed, captureErr := s.clipboard.CaptureItemSnapshot(ctx)
 	var restoreErr error
@@ -231,18 +242,32 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read cursor position: %w", err)
 	}
-	workArea, err := s.desktop.WorkAreaAt(cursor)
+	mon, err := s.desktop.MonitorAt(cursor)
 	if err != nil {
-		return fmt.Errorf("read monitor work area: %w", err)
+		return fmt.Errorf("read monitor info: %w", err)
 	}
 
-	tooltipSize := Size{Width: cfg.TooltipWidth, Height: cfg.TooltipHeight}
-	pos := ClampTooltipPosition(cursor, tooltipSize, workArea, Point{X: defaultCursorOffsetX, Y: defaultCursorOffsetY})
+	scale := mon.DPIScale
+	if scale <= 0 {
+		scale = 1.0
+	}
+	tooltipSize := Size{
+		Width:  scalePx(cfg.TooltipWidth, scale),
+		Height: scalePx(cfg.TooltipHeight, scale),
+	}
+	offset := Point{
+		X: scalePx(defaultCursorOffsetX, scale),
+		Y: scalePx(defaultCursorOffsetY, scale),
+	}
+	dismissRadius := scalePx(cfg.TooltipDismissRadiusPx, scale)
+	pos := ClampTooltipPosition(cursor, tooltipSize, mon.WorkArea, offset)
 	payload := buildTooltipPayload(snapshot, s.clock.Now())
 
+	s.displayMu.Lock()
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.paused {
 		s.mu.Unlock()
+		s.displayMu.Unlock()
 		return restoreErr
 	}
 	if s.cancelWatch != nil {
@@ -266,23 +291,25 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 			}
 		}
 		s.mu.Unlock()
+		s.displayMu.Unlock()
 		return fmt.Errorf("show tooltip: %w", err)
 	}
 
 	s.mu.Lock()
-	if s.closed || s.generation != gen {
-		s.mu.Unlock()
-		return restoreErr
-	}
 	s.wg.Add(1)
 	s.mu.Unlock()
-	go s.watchAutoDismiss(watchCtx, gen, cursor, time.Duration(cfg.TooltipTimeoutMs)*time.Millisecond, cfg.TooltipDismissRadiusPx)
+	s.displayMu.Unlock()
+
+	go s.watchAutoDismiss(watchCtx, gen, cursor, time.Duration(cfg.TooltipTimeoutMs)*time.Millisecond, dismissRadius)
 
 	return restoreErr
 }
 
 // HideTooltip hides the Quick Check Tooltip and stops any active dismiss watcher.
 func (s *Service) HideTooltip() error {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+
 	s.mu.Lock()
 	if s.cancelWatch != nil {
 		s.cancelWatch()
@@ -301,6 +328,7 @@ func (s *Service) HideTooltip() error {
 
 // Close marks the service closed, hides any active tooltip, and waits for watchers.
 func (s *Service) Close() {
+	s.displayMu.Lock()
 	s.mu.Lock()
 	s.closed = true
 	if s.cancelWatch != nil {
@@ -315,6 +343,8 @@ func (s *Service) Close() {
 	if wasVisible {
 		_ = s.desktop.HideTooltip()
 	}
+	s.displayMu.Unlock()
+
 	s.wg.Wait()
 }
 
@@ -352,6 +382,9 @@ func (s *Service) watchAutoDismiss(ctx context.Context, gen uint64, anchor Point
 }
 
 func (s *Service) dismissGeneration(gen uint64) {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+
 	s.mu.Lock()
 	if s.generation != gen || !s.visible {
 		s.mu.Unlock()
@@ -365,6 +398,10 @@ func (s *Service) dismissGeneration(gen uint64) {
 	s.mu.Unlock()
 
 	_ = s.desktop.HideTooltip()
+}
+
+func scalePx(logicalPx int, dpiScale float64) int {
+	return int(math.Round(float64(logicalPx) * dpiScale))
 }
 
 // ClampTooltipPosition places the tooltip near cursor, flipping left/up when it

@@ -15,15 +15,18 @@ import (
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	shcore   = windows.NewLazySystemDLL("shcore.dll")
 
 	procGetWindowLongPtrW          = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW          = user32.NewProc("SetWindowLongPtrW")
+	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 	procSetWindowPos               = user32.NewProc("SetWindowPos")
 	procShowWindow                 = user32.NewProc("ShowWindow")
 	procGetCursorPos               = user32.NewProc("GetCursorPos")
 	procMonitorFromPoint           = user32.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW            = user32.NewProc("GetMonitorInfoW")
 	procSendInput                  = user32.NewProc("SendInput")
+	procGetAsyncKeyState           = user32.NewProc("GetAsyncKeyState")
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
 	procOpenClipboard              = user32.NewProc("OpenClipboard")
 	procCloseClipboard             = user32.NewProc("CloseClipboard")
@@ -31,6 +34,8 @@ var (
 	procGetClipboardData           = user32.NewProc("GetClipboardData")
 	procSetClipboardData           = user32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
+
+	procGetDpiForMonitor = shcore.NewProc("GetDpiForMonitor")
 
 	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
 	procGlobalLock    = kernel32.NewProc("GlobalLock")
@@ -60,9 +65,12 @@ const (
 	swpShowWindow   = 0x0040
 	swpNoOwnerZ     = 0x0200
 
-	swHide = 0
+	swHide   = 0
+	lwaAlpha = 0x00000002
 
 	monitorDefaultToNearest = 2
+	mdtEffectiveDPI         = 0
+	standardDPI             = 96.0
 
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -70,8 +78,11 @@ const (
 	inputKeyboard = 1
 	keyeventfUp   = 0x0002
 
+	vkShift   = 0x10
 	vkControl = 0x11
 	vkMenu    = 0x12 // Alt
+	vkLWin    = 0x5B
+	vkRWin    = 0x5C
 	vkC       = 0x43
 )
 
@@ -128,6 +139,10 @@ func ApplyTooltipStyles(hwnd uintptr) error {
 	if prev == 0 && callErr != nil && callErr != syscall.Errno(0) {
 		return fmt.Errorf("SetWindowLongPtrW: %w", callErr)
 	}
+	// WS_EX_LAYERED windows render invisible until alpha attributes are initialized.
+	if r, _, callErr := procSetLayeredWindowAttributes.Call(hwnd, 0, 255, lwaAlpha); r == 0 {
+		return fmt.Errorf("SetLayeredWindowAttributes: %w", callErr)
+	}
 	r, _, callErr := procSetWindowPos.Call(
 		hwnd,
 		0,
@@ -179,21 +194,35 @@ func CursorPos() (int, int, error) {
 	return int(pt.X), int(pt.Y), nil
 }
 
-// WorkAreaAt returns the monitor work area rectangle containing (x, y).
-func WorkAreaAt(x, y int) (left, top, right, bottom int, err error) {
+// MonitorAt returns the monitor work area (physical pixels) and effective DPI scale containing (x, y).
+func MonitorAt(x, y int) (left, top, right, bottom int, dpiScale float64, err error) {
 	// MonitorFromPoint takes POINT by value packed into a single 64-bit register on amd64.
 	packed := uintptr(uint32(int32(x))) | (uintptr(uint32(int32(y))) << 32)
 	hmon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
 	if hmon == 0 {
-		return 0, 0, 0, 0, fmt.Errorf("MonitorFromPoint returned null")
+		return 0, 0, 0, 0, 1.0, fmt.Errorf("MonitorFromPoint returned null")
 	}
 	var mi monitorInfo
 	mi.CbSize = uint32(unsafe.Sizeof(mi))
 	r, _, callErr := procGetMonitorInfoW.Call(hmon, uintptr(unsafe.Pointer(&mi)))
 	if r == 0 {
-		return 0, 0, 0, 0, fmt.Errorf("GetMonitorInfoW: %w", callErr)
+		return 0, 0, 0, 0, 1.0, fmt.Errorf("GetMonitorInfoW: %w", callErr)
 	}
-	return int(mi.RcWork.Left), int(mi.RcWork.Top), int(mi.RcWork.Right), int(mi.RcWork.Bottom), nil
+
+	dpiScale = 1.0
+	if procGetDpiForMonitor.Find() == nil {
+		var dpiX, dpiY uint32
+		hr, _, _ := procGetDpiForMonitor.Call(
+			hmon,
+			mdtEffectiveDPI,
+			uintptr(unsafe.Pointer(&dpiX)),
+			uintptr(unsafe.Pointer(&dpiY)),
+		)
+		if hr == 0 && dpiX > 0 {
+			dpiScale = float64(dpiX) / standardDPI
+		}
+	}
+	return int(mi.RcWork.Left), int(mi.RcWork.Top), int(mi.RcWork.Right), int(mi.RcWork.Bottom), dpiScale, nil
 }
 
 // ClipboardAdapter implements overlay.Clipboard using Win32 APIs.
@@ -337,18 +366,56 @@ func waitForClipboardChange(ctx context.Context, seqBefore uint32, maxWait time.
 	}
 }
 
+func isKeyDown(vk uint16) bool {
+	state, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+	return state&0x8000 != 0
+}
+
 func sendCopyCombo(withAlt bool) error {
+	ctrlHeld := isKeyDown(vkControl)
+	altHeld := isKeyDown(vkMenu)
+	shiftHeld := isKeyDown(vkShift)
+	lwinHeld := isKeyDown(vkLWin)
+	rwinHeld := isKeyDown(vkRWin)
+
 	var inputs []keyboardInput
-	inputs = append(inputs, keyEvent(vkControl, false))
-	if withAlt {
-		inputs = append(inputs, keyEvent(vkMenu, false))
+	// Temporarily clear modifiers that would turn Ctrl(+Alt)+C into a different chord.
+	if shiftHeld {
+		inputs = append(inputs, keyEvent(vkShift, true))
 	}
-	inputs = append(inputs, keyEvent(vkC, false))
-	inputs = append(inputs, keyEvent(vkC, true))
-	if withAlt {
+	if lwinHeld {
+		inputs = append(inputs, keyEvent(vkLWin, true))
+	}
+	if rwinHeld {
+		inputs = append(inputs, keyEvent(vkRWin, true))
+	}
+	if !withAlt && altHeld {
 		inputs = append(inputs, keyEvent(vkMenu, true))
 	}
-	inputs = append(inputs, keyEvent(vkControl, true))
+
+	if !ctrlHeld {
+		inputs = append(inputs, keyEvent(vkControl, false))
+	}
+	if withAlt && !altHeld {
+		inputs = append(inputs, keyEvent(vkMenu, false))
+	}
+
+	inputs = append(inputs, keyEvent(vkC, false))
+	inputs = append(inputs, keyEvent(vkC, true))
+
+	// Only release modifiers we pressed so held hotkey modifiers keep working on repeat taps.
+	if withAlt && !altHeld {
+		inputs = append(inputs, keyEvent(vkMenu, true))
+	}
+	if !ctrlHeld {
+		inputs = append(inputs, keyEvent(vkControl, true))
+	}
+	if !withAlt && altHeld {
+		inputs = append(inputs, keyEvent(vkMenu, false))
+	}
+	if shiftHeld {
+		inputs = append(inputs, keyEvent(vkShift, false))
+	}
 
 	sent, _, err := procSendInput.Call(
 		uintptr(len(inputs)),

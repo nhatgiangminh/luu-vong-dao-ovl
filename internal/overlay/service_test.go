@@ -26,16 +26,21 @@ type fakeClipboard struct {
 	mu           sync.Mutex
 	text         string
 	hasText      bool
+	readErr      error
 	captureText  string
 	captureChg   bool
 	captureErr   error
 	captureCalls int
 	writeCalls   []string
+	onCapture    func()
 }
 
 func (f *fakeClipboard) ReadText() (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return "", false, f.readErr
+	}
 	return f.text, f.hasText, nil
 }
 
@@ -50,8 +55,16 @@ func (f *fakeClipboard) WriteText(text string) error {
 
 func (f *fakeClipboard) CaptureItemSnapshot(context.Context) (string, bool, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.captureCalls++
+	hook := f.onCapture
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.captureChg {
 		f.text = f.captureText
 		f.hasText = true
@@ -69,6 +82,7 @@ type fakeDesktop struct {
 	mu        sync.Mutex
 	cursor    overlay.Point
 	workArea  overlay.Rect
+	dpiScale  float64
 	shows     []showCall
 	hideCount int
 	hideCh    chan struct{}
@@ -78,6 +92,7 @@ func newFakeDesktop(cursor overlay.Point, workArea overlay.Rect) *fakeDesktop {
 	return &fakeDesktop{
 		cursor:   cursor,
 		workArea: workArea,
+		dpiScale: 1.0,
 		hideCh:   make(chan struct{}, 16),
 	}
 }
@@ -94,10 +109,13 @@ func (d *fakeDesktop) SetCursor(pt overlay.Point) {
 	d.cursor = pt
 }
 
-func (d *fakeDesktop) WorkAreaAt(overlay.Point) (overlay.Rect, error) {
+func (d *fakeDesktop) MonitorAt(overlay.Point) (overlay.MonitorInfo, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.workArea, nil
+	return overlay.MonitorInfo{
+		WorkArea: d.workArea,
+		DPIScale: d.dpiScale,
+	}, nil
 }
 
 func (d *fakeDesktop) ShowTooltip(pos overlay.Point, size overlay.Size, payload overlay.TooltipPayload) error {
@@ -534,4 +552,107 @@ func TestTooltipClampingNearEdgesAndNegativeMonitorCoords(t *testing.T) {
 	if posLeft.X < leftMon.Left || posLeft.X+size.Width > leftMon.Right {
 		t.Fatalf("tooltip overflowed left monitor: %+v", posLeft)
 	}
+}
+
+func TestClipboardBackupErrorAbortsCaptureWithoutMutation(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cb := &fakeClipboard{
+		text:        "important user text",
+		hasText:     true,
+		readErr:     errors.New("clipboard locked by another process"),
+		captureText: divineOrbSnapshot,
+		captureChg:  true,
+	}
+	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if err := svc.HandleUnifiedHotkey(context.Background()); err == nil {
+		t.Fatal("expected error when clipboard backup fails")
+	}
+	if cb.captureCalls != 0 {
+		t.Fatalf("expected CaptureItemSnapshot not to run on backup failure, got %d calls", cb.captureCalls)
+	}
+	if desktop.showCount() != 0 {
+		t.Fatal("expected no tooltip on backup failure")
+	}
+}
+
+func TestPauseDuringInFlightCaptureSuppressesTooltip(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cb := &fakeClipboard{
+		text:        "prior text",
+		hasText:     true,
+		captureText: divineOrbSnapshot,
+		captureChg:  true,
+	}
+	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 400}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	cb.onCapture = func() {
+		_ = svc.SetPaused(true)
+	}
+
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey: %v", err)
+	}
+	if desktop.showCount() != 0 || svc.IsTooltipVisible() {
+		t.Fatal("tooltip should not appear when paused mid-capture")
+	}
+	if got, _, _ := cb.ReadText(); got != "prior text" {
+		t.Fatalf("expected clipboard still restored on mid-capture pause, got %q", got)
+	}
+}
+
+func TestHighDPIScalesTooltipSizeOffsetAndDismissRadius(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(
+		overlay.Point{X: 1000, Y: 1000},
+		overlay.Rect{Left: 0, Top: 0, Right: 3840, Bottom: 2160},
+	)
+	desktop.dpiScale = 2.0
+	clk := newFakeClock()
+
+	svc, err := overlay.NewService(store, cb, desktop, clk)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey: %v", err)
+	}
+
+	call := desktop.lastShow()
+	if call.size.Width != 640 || call.size.Height != 224 {
+		t.Fatalf("expected 200%% DPI physical size 640x224, got %+v", call.size)
+	}
+	if call.pos.X != 1036 || call.pos.Y != 1036 {
+		t.Fatalf("expected 200%% DPI offset (+36,+36), got %+v", call.pos)
+	}
+
+	<-clk.timerCh
+	ticker := <-clk.tickCh
+
+	// 120 physical px is within 160px scaled dismiss radius (80 DIP * 2.0), so tooltip stays visible.
+	desktop.SetCursor(overlay.Point{X: 1120, Y: 1000})
+	ticker.tick(clk.Now())
+	if !svc.IsTooltipVisible() {
+		t.Fatal("tooltip dismissed prematurely at 120px on 200% DPI (scaled radius 160px)")
+	}
+
+	// 170 physical px exceeds 160px scaled radius and dismisses tooltip.
+	desktop.SetCursor(overlay.Point{X: 1170, Y: 1000})
+	ticker.tick(clk.Now())
+	waitHide(t, desktop)
 }
