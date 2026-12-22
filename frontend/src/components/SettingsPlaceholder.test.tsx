@@ -31,10 +31,13 @@ function createFakeBridge(initial: OverlayStatus) {
 }
 
 describe("SettingsPlaceholder", () => {
-  it("loads active overlay status and reflects live Pause/Resume updates from tray", async () => {
+  it("loads active overlay status and reflects live Pause/Resume and catalog updates", async () => {
     const fake = createFakeBridge({
       paused: false,
       unifiedHotkey: "Ctrl+D",
+      league: "Dawn of the Hunt",
+      displayCurrency: "auto",
+      catalogEntries: 0,
       configPath: "C:\\Users\\player\\AppData\\Roaming\\luu-vong-dao-ovl\\config.json",
     });
 
@@ -42,20 +45,22 @@ describe("SettingsPlaceholder", () => {
 
     expect(await screen.findByText("Active")).toBeInTheDocument();
     expect(screen.getByText("Ctrl+D")).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "C:\\Users\\player\\AppData\\Roaming\\luu-vong-dao-ovl\\config.json"
-      )
-    ).toBeInTheDocument();
+    expect(screen.getByText("Dawn of the Hunt")).toBeInTheDocument();
+    expect(screen.getByText("Not synced yet")).toBeInTheDocument();
 
     act(() => {
       fake.emitStatus({
         paused: true,
         unifiedHotkey: "Ctrl+D",
+        league: "Dawn of the Hunt",
+        displayCurrency: "auto",
+        catalogEntries: 412,
+        catalogUpdatedAt: "2026-12-22T16:30:00Z",
         configPath: "C:\\Users\\player\\AppData\\Roaming\\luu-vong-dao-ovl\\config.json",
       });
     });
 
     expect(screen.getByText("Paused")).toBeInTheDocument();
+    expect(screen.getByText("412 items indexed")).toBeInTheDocument();
   });
 });

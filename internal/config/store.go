@@ -6,28 +6,33 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
 	AppDirName = "luu-vong-dao-ovl"
 	fileName   = "config.json"
 
-	DefaultUnifiedHotkey     = "Ctrl+D"
-	DefaultTooltipTimeoutMs  = 4000
-	DefaultDismissRadiusPx   = 80
-	DefaultTooltipWidth      = 320
-	DefaultTooltipHeight     = 112
-	minTooltipTimeoutMs      = 500
-	maxTooltipTimeoutMs      = 30000
-	minDismissRadiusPx       = 20
-	maxDismissRadiusPx       = 600
-	minTooltipWidth          = 180
-	minTooltipHeight         = 64
+	DefaultUnifiedHotkey    = "Ctrl+D"
+	DefaultLeague           = "Standard"
+	DefaultDisplayCurrency  = "auto"
+	DefaultTooltipTimeoutMs = 4000
+	DefaultDismissRadiusPx  = 80
+	DefaultTooltipWidth     = 320
+	DefaultTooltipHeight    = 124
+	minTooltipTimeoutMs     = 500
+	maxTooltipTimeoutMs     = 30000
+	minDismissRadiusPx      = 20
+	maxDismissRadiusPx      = 600
+	minTooltipWidth         = 180
+	minTooltipHeight        = 64
 )
 
 // Config holds user-persisted overlay settings.
 type Config struct {
 	UnifiedHotkey          string `json:"unifiedHotkey"`
+	League                 string `json:"league"`
+	DisplayCurrency        string `json:"displayCurrency"`
 	TooltipTimeoutMs       int    `json:"tooltipTimeoutMs"`
 	TooltipDismissRadiusPx int    `json:"tooltipDismissRadiusPx"`
 	TooltipWidth           int    `json:"tooltipWidth"`
@@ -38,6 +43,8 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		UnifiedHotkey:          DefaultUnifiedHotkey,
+		League:                 DefaultLeague,
+		DisplayCurrency:        DefaultDisplayCurrency,
 		TooltipTimeoutMs:       DefaultTooltipTimeoutMs,
 		TooltipDismissRadiusPx: DefaultDismissRadiusPx,
 		TooltipWidth:           DefaultTooltipWidth,
@@ -48,9 +55,22 @@ func DefaultConfig() Config {
 // Normalize fills missing fields and clamps out-of-range numeric values.
 func (c Config) Normalize() Config {
 	def := DefaultConfig()
-	if c.UnifiedHotkey == "" {
+
+	// Fill missing string fields and enforce supported Display Currency options.
+	if strings.TrimSpace(c.UnifiedHotkey) == "" {
 		c.UnifiedHotkey = def.UnifiedHotkey
 	}
+	if strings.TrimSpace(c.League) == "" {
+		c.League = def.League
+	}
+	switch strings.ToLower(strings.TrimSpace(c.DisplayCurrency)) {
+	case "auto", "chaos", "exalted", "divine":
+		c.DisplayCurrency = strings.ToLower(strings.TrimSpace(c.DisplayCurrency))
+	default:
+		c.DisplayCurrency = def.DisplayCurrency
+	}
+
+	// Clamp timing and geometry fields so corrupted config files cannot break overlay UX.
 	if c.TooltipTimeoutMs == 0 {
 		c.TooltipTimeoutMs = def.TooltipTimeoutMs
 	} else if c.TooltipTimeoutMs < minTooltipTimeoutMs {
@@ -131,6 +151,7 @@ func (s *Store) Save(cfg Config) error {
 	}
 	encoded = append(encoded, '\n')
 
+	// Write to a sibling temp file first, then atomically replace config.json.
 	tmp, err := os.CreateTemp(s.dir, "config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp config: %w", err)

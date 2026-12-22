@@ -8,13 +8,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
 )
 
 const (
-	defaultCursorOffsetX  = 18
-	defaultCursorOffsetY  = 18
-	cursorPollInterval    = 100 * time.Millisecond
+	defaultCursorOffsetX = 18
+	defaultCursorOffsetY = 18
+	cursorPollInterval   = 100 * time.Millisecond
 )
 
 // Point represents a screen coordinate in physical pixels.
@@ -39,10 +41,14 @@ type Rect struct {
 
 // TooltipPayload is emitted to the Quick Check Tooltip UI.
 type TooltipPayload struct {
-	Title      string    `json:"title"`
-	Subtitle   string    `json:"subtitle"`
-	Snapshot   string    `json:"snapshot"`
-	CapturedAt time.Time `json:"capturedAt"`
+	Title          string    `json:"title"`
+	Subtitle       string    `json:"subtitle"`
+	PricePrimary   string    `json:"pricePrimary,omitempty"`
+	PriceSecondary string    `json:"priceSecondary,omitempty"`
+	Currency       string    `json:"currency,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	Snapshot       string    `json:"snapshot"`
+	CapturedAt     time.Time `json:"capturedAt"`
 }
 
 // Clipboard abstracts OS clipboard reading, writing, and simulated item copy.
@@ -90,8 +96,8 @@ type realClock struct{}
 // RealClock returns a Clock backed by the standard time package.
 func RealClock() Clock { return realClock{} }
 
-func (realClock) Now() time.Time                  { return time.Now() }
-func (realClock) NewTimer(d time.Duration) Timer  { return realTimer{time.NewTimer(d)} }
+func (realClock) Now() time.Time                   { return time.Now() }
+func (realClock) NewTimer(d time.Duration) Timer   { return realTimer{time.NewTimer(d)} }
 func (realClock) NewTicker(d time.Duration) Ticker { return realTicker{time.NewTicker(d)} }
 
 type realTimer struct{ t *time.Timer }
@@ -105,12 +111,13 @@ func (r realTicker) C() <-chan time.Time { return r.t.C }
 func (r realTicker) Stop()               { r.t.Stop() }
 
 // Service is the primary application seam coordinating hotkey capture,
-// clipboard preservation, and Quick Check Tooltip lifecycle.
+// clipboard preservation, Quick Check valuation, and tooltip lifecycle.
 type Service struct {
 	store     *config.Store
 	clipboard Clipboard
 	desktop   Desktop
 	clock     Clock
+	catalog   *catalog.Service
 
 	captureMu sync.Mutex
 	displayMu sync.Mutex // always acquired before mu to serialize ShowTooltip and HideTooltip
@@ -125,8 +132,15 @@ type Service struct {
 	wg          sync.WaitGroup
 }
 
-// NewService initializes Service and loads persisted user configuration.
-func NewService(store *config.Store, clipboard Clipboard, desktop Desktop, clock Clock) (*Service, error) {
+// NewService initializes Service, loads persisted user configuration, and hydrates
+// any cached local Price Catalog for the configured league into memory.
+func NewService(
+	store *config.Store,
+	clipboard Clipboard,
+	desktop Desktop,
+	clock Clock,
+	priceCatalog *catalog.Service,
+) (*Service, error) {
 	if store == nil {
 		return nil, fmt.Errorf("config store is required")
 	}
@@ -145,11 +159,18 @@ func NewService(store *config.Store, clipboard Clipboard, desktop Desktop, clock
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
+	// Hydrate cached catalog into RAM on startup; ignore corrupt cache so app still launches
+	// and can recover on the next refresh.
+	if priceCatalog != nil {
+		_ = priceCatalog.LoadCached(cfg.League)
+	}
+
 	return &Service{
 		store:     store,
 		clipboard: clipboard,
 		desktop:   desktop,
 		clock:     clock,
+		catalog:   priceCatalog,
 		cfg:       cfg,
 	}, nil
 }
@@ -173,6 +194,22 @@ func (s *Service) IsTooltipVisible() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.visible
+}
+
+// RefreshCatalog fetches and persists the latest Price Catalog for the active league.
+func (s *Service) RefreshCatalog(ctx context.Context) (catalog.Snapshot, error) {
+	if s.catalog == nil {
+		return catalog.Snapshot{}, fmt.Errorf("price catalog is not configured")
+	}
+	return s.catalog.Refresh(ctx, s.Config().League)
+}
+
+// CatalogStatus reports the loaded entry count and last update timestamp.
+func (s *Service) CatalogStatus() (int, time.Time) {
+	if s.catalog == nil {
+		return 0, time.Time{}
+	}
+	return s.catalog.EntryCount(), s.catalog.UpdatedAt()
 }
 
 // SetPaused updates paused state and hides any visible tooltip when pausing.
@@ -200,7 +237,8 @@ func (s *Service) TogglePaused() (bool, error) {
 }
 
 // HandleUnifiedHotkey captures an Item Snapshot while preserving prior clipboard
-// text, then shows the Quick Check Tooltip clamped inside the active monitor.
+// text, resolves Quick Check valuation locally, and shows the Quick Check Tooltip
+// clamped inside the active monitor.
 func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	// Prevent overlapping hotkey presses from racing on the shared OS clipboard.
 	if !s.captureMu.TryLock() {
@@ -220,12 +258,14 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		return nil
 	}
 
+	// Step 1: Back up current clipboard text before triggering simulated copy.
 	// shortcut: v1 restores text clipboard only; non-text clipboard formats (images/files) return ok=false, err=nil
 	prevText, hadPrev, readErr := s.clipboard.ReadText()
 	if readErr != nil {
 		return fmt.Errorf("backup clipboard: %w", readErr)
 	}
 
+	// Step 2: Capture the Item Snapshot and always restore backed-up text if clipboard changed.
 	snapshot, changed, captureErr := s.clipboard.CaptureItemSnapshot(ctx)
 	var restoreErr error
 	if hadPrev && changed {
@@ -238,6 +278,7 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		return restoreErr
 	}
 
+	// Step 3: Resolve cursor monitor bounds and DPI-scaled physical tooltip geometry.
 	cursor, err := s.desktop.CursorPos()
 	if err != nil {
 		return fmt.Errorf("read cursor position: %w", err)
@@ -261,8 +302,11 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	}
 	dismissRadius := scalePx(cfg.TooltipDismissRadiusPx, scale)
 	pos := ClampTooltipPosition(cursor, tooltipSize, mon.WorkArea, offset)
-	payload := buildTooltipPayload(snapshot, s.clock.Now())
 
+	// Step 4: Parse the Item Snapshot and compute Quick Check payload locally (<10 ms).
+	payload := buildTooltipPayload(snapshot, cfg, s.catalog, s.clock.Now())
+
+	// Step 5: Serialize tooltip visibility updates with HideTooltip/Close to prevent stuck windows.
 	s.displayMu.Lock()
 	s.mu.Lock()
 	if s.closed || s.paused {
@@ -440,39 +484,92 @@ func ClampTooltipPosition(cursor Point, size Size, workArea Rect, offset Point) 
 	return Point{X: x, Y: y}
 }
 
-func buildTooltipPayload(snapshot string, now time.Time) TooltipPayload {
-	title := "Item Snapshot"
-	subtitle := "Captured via Unified Hotkey"
+func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, now time.Time) TooltipPayload {
+	parsed := item.Parse(raw)
 
-	lines := strings.Split(strings.ReplaceAll(snapshot, "\r\n", "\n"), "\n")
-	var meaningful []string
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "--------") {
-			continue
-		}
-		if strings.HasPrefix(line, "Item Class:") || strings.HasPrefix(line, "Rarity:") {
-			if strings.HasPrefix(line, "Rarity:") {
-				subtitle = line
-			}
-			continue
-		}
-		meaningful = append(meaningful, line)
-		if len(meaningful) >= 2 {
-			break
-		}
-	}
-	if len(meaningful) > 0 {
-		title = meaningful[0]
-	}
-	if len(meaningful) > 1 && subtitle == "Captured via Unified Hotkey" {
-		subtitle = meaningful[1]
+	title := parsed.Name
+	if title == "" {
+		title = "Item Snapshot"
 	}
 
-	return TooltipPayload{
+	payload := TooltipPayload{
 		Title:      title,
-		Subtitle:   subtitle,
-		Snapshot:   snapshot,
+		Subtitle:   formatItemSubtitle(parsed),
+		Snapshot:   raw,
 		CapturedAt: now,
+	}
+
+	// Non-standardized identified gear routes to Gear Check Panel in Ticket #5.
+	if !parsed.IsStandardized() {
+		payload.Note = "Identified gear — Gear Check arrives in next slice"
+		return payload
+	}
+
+	// Standardized drop: perform instant in-memory Price Catalog valuation.
+	if cat == nil || cat.EntryCount() == 0 {
+		payload.Note = "Price Catalog not synced yet — use Refresh Price Catalog in tray"
+		return payload
+	}
+
+	res := cat.Lookup(parsed)
+	if !res.Found {
+		payload.Note = "Not found in Price Catalog"
+		return payload
+	}
+
+	rates := cat.Rates()
+
+	// Unidentified Unique matching multiple Uniques on the same BaseType shows a price band.
+	if res.MatchedByBase && res.BaseCandidates > 1 {
+		band := catalog.FormatRange(res.BaseMinExalted, res.BaseMaxExalted, rates, cfg.DisplayCurrency)
+		payload.PricePrimary = band.Primary
+		payload.PriceSecondary = fmt.Sprintf("%d uniques share this base", res.BaseCandidates)
+		payload.Currency = band.Currency
+		return payload
+	}
+
+	// Unidentified Unique with a single matching Unique resolves directly to that Unique's name.
+	if res.MatchedByBase && res.BaseCandidates == 1 {
+		payload.Title = res.Name
+		payload.Subtitle = fmt.Sprintf("Unidentified Unique · %s", parsed.BaseType)
+	}
+
+	totalFmt := catalog.FormatPrice(res.TotalExalted, rates, cfg.DisplayCurrency)
+	payload.PricePrimary = totalFmt.Primary
+	payload.Currency = totalFmt.Currency
+
+	// Show per-unit breakdown for stacks and equivalent currency conversion where helpful.
+	if res.StackSize > 1 {
+		unitFmt := catalog.FormatPrice(res.UnitExalted, rates, cfg.DisplayCurrency)
+		if totalFmt.Secondary != "" {
+			payload.PriceSecondary = fmt.Sprintf("Unit: %s · ≈ %s", unitFmt.Primary, totalFmt.Secondary)
+		} else {
+			payload.PriceSecondary = fmt.Sprintf("Unit: %s", unitFmt.Primary)
+		}
+	} else if totalFmt.Secondary != "" {
+		payload.PriceSecondary = "≈ " + totalFmt.Secondary
+	}
+
+	return payload
+}
+
+func formatItemSubtitle(parsed item.Snapshot) string {
+	switch {
+	case parsed.Unidentified && parsed.Category == item.CategoryUnique:
+		return "Unidentified Unique"
+	case parsed.Unidentified && parsed.Rarity != item.RarityUnknown:
+		return fmt.Sprintf("Unidentified %s", parsed.Rarity)
+	case parsed.StackSize > 1 && parsed.Category != item.CategoryUnknown:
+		return fmt.Sprintf("%s · Stack x%d", parsed.Category, parsed.StackSize)
+	case parsed.Category == item.CategoryUnique && parsed.BaseType != "" && parsed.BaseType != parsed.Name:
+		return fmt.Sprintf("Unique · %s", parsed.BaseType)
+	case parsed.Category == item.CategoryUncutGem && parsed.GemLevel > 0:
+		return fmt.Sprintf("Uncut Gem · Level %d", parsed.GemLevel)
+	case parsed.Category != item.CategoryUnknown:
+		return string(parsed.Category)
+	case parsed.Rarity != item.RarityUnknown:
+		return "Rarity: " + string(parsed.Rarity)
+	default:
+		return "Captured via Unified Hotkey"
 	}
 }

@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/assets"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/overlay"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/win32"
@@ -29,9 +32,13 @@ const (
 )
 
 type statusPayload struct {
-	Paused        bool   `json:"paused"`
-	UnifiedHotkey string `json:"unifiedHotkey"`
-	ConfigPath    string `json:"configPath"`
+	Paused           bool   `json:"paused"`
+	UnifiedHotkey    string `json:"unifiedHotkey"`
+	League           string `json:"league"`
+	DisplayCurrency  string `json:"displayCurrency"`
+	CatalogEntries   int    `json:"catalogEntries"`
+	CatalogUpdatedAt string `json:"catalogUpdatedAt,omitempty"`
+	ConfigPath       string `json:"configPath"`
 }
 
 // OverlayBindings exposes lightweight state queries to the frontend UI.
@@ -42,10 +49,20 @@ type OverlayBindings struct {
 
 // Status returns the current overlay runtime status for the Settings placeholder.
 func (b *OverlayBindings) Status() statusPayload {
+	cfg := b.svc.Config()
+	count, updatedAt := b.svc.CatalogStatus()
+	updatedStr := ""
+	if !updatedAt.IsZero() {
+		updatedStr = updatedAt.UTC().Format(time.RFC3339)
+	}
 	return statusPayload{
-		Paused:        b.svc.IsPaused(),
-		UnifiedHotkey: b.svc.Config().UnifiedHotkey,
-		ConfigPath:    b.configPath,
+		Paused:           b.svc.IsPaused(),
+		UnifiedHotkey:    cfg.UnifiedHotkey,
+		League:           cfg.League,
+		DisplayCurrency:  cfg.DisplayCurrency,
+		CatalogEntries:   count,
+		CatalogUpdatedAt: updatedStr,
+		ConfigPath:       b.configPath,
 	}
 }
 
@@ -116,13 +133,19 @@ func (d *wailsDesktop) HideTooltip() error {
 }
 
 func main() {
+	// Step 1: Initialize config store, poe.ninja Price Catalog service, and overlay orchestrator.
 	store, err := config.NewStore("")
 	if err != nil {
 		log.Fatalf("init config store: %v", err)
 	}
 
+	priceCatalog := catalog.NewService(
+		filepath.Dir(store.Path()),
+		catalog.NewPoeNinjaClient(nil, ""),
+	)
+
 	desktop := &wailsDesktop{}
-	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock())
+	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock(), priceCatalog)
 	if err != nil {
 		log.Fatalf("init overlay service: %v", err)
 	}
@@ -133,7 +156,9 @@ func main() {
 	}
 
 	bindings := &OverlayBindings{svc: svc, configPath: store.Path()}
+	appCtx, cancelApp := context.WithCancel(context.Background())
 
+	// Step 2: Configure Wails v3 application lifecycle and embedded frontend assets.
 	app := application.New(application.Options{
 		Name:        "Lưu Vong Đạo Overlay",
 		Description: "Lightweight Windows price-check overlay for Path of Exile 2",
@@ -145,6 +170,7 @@ func main() {
 			Handler: application.AssetFileServerFS(distFS),
 		},
 		OnShutdown: func() {
+			cancelApp()
 			if current := application.Get(); current != nil {
 				_ = current.GlobalShortcut.UnregisterAll()
 			}
@@ -154,8 +180,8 @@ func main() {
 
 	cfg := svc.Config()
 
-	// Start visible off-screen so WebView2 keeps its surface active (Hidden: true calls chromium.Hide()),
-	// then hide only the HWND once navigation finishes.
+	// Step 3: Create the frameless, non-activating Quick Check Tooltip window off-screen
+	// so WebView2 keeps its surface active, then hide only the HWND after navigation completes.
 	tooltipWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:              "quick-check-tooltip",
 		Title:             "Quick Check Tooltip",
@@ -192,11 +218,12 @@ func main() {
 	desktop.tooltipWindow = tooltipWin
 	desktop.mu.Unlock()
 
+	// Step 4: Create the hidden Settings placeholder window (hides back to tray on close).
 	settingsWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
 		Title:  "Lưu Vong Đạo Overlay — Settings",
-		Width:  460,
-		Height: 300,
+		Width:  480,
+		Height: 340,
 		Hidden: true,
 		URL:    "/?view=settings",
 	})
@@ -208,7 +235,7 @@ func main() {
 	registerUnifiedHotkey := func() {
 		if err := app.GlobalShortcut.Register(cfg.UnifiedHotkey, func() {
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+				ctx, cancel := context.WithTimeout(appCtx, 1*time.Second)
 				defer cancel()
 				if err := svc.HandleUnifiedHotkey(ctx); err != nil {
 					log.Printf("unified hotkey error: %v", err)
@@ -219,6 +246,7 @@ func main() {
 		}
 	}
 
+	// Step 5: Wire System Tray menu (Pause/Resume, Refresh Price Catalog, Settings, Quit).
 	tray := app.SystemTray.New()
 	tray.SetIcon(assets.TrayIconPNG())
 	tray.SetTooltip("Lưu Vong Đạo Overlay")
@@ -245,6 +273,43 @@ func main() {
 		app.Event.Emit(eventStatusUpdate, bindings.Status())
 	})
 
+	refreshItem := trayMenu.Add("Refresh Price Catalog")
+	var refreshing atomic.Bool
+	triggerCatalogRefresh := func() {
+		if !refreshing.CompareAndSwap(false, true) {
+			return
+		}
+		application.InvokeAsync(func() {
+			refreshItem.SetLabel("Refreshing Price Catalog...")
+			refreshItem.SetEnabled(false)
+			trayMenu.Update()
+		})
+
+		go func() {
+			defer func() {
+				refreshing.Store(false)
+				application.InvokeAsync(func() {
+					refreshItem.SetLabel("Refresh Price Catalog")
+					refreshItem.SetEnabled(true)
+					trayMenu.Update()
+				})
+			}()
+
+			ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
+			defer cancel()
+			snap, err := svc.RefreshCatalog(ctx)
+			if err != nil {
+				log.Printf("refresh price catalog: %v", err)
+				return
+			}
+			log.Printf("price catalog synced: league=%q entries=%d", snap.League, len(snap.Entries))
+			app.Event.Emit(eventStatusUpdate, bindings.Status())
+		}()
+	}
+	refreshItem.OnClick(func(*application.Context) {
+		triggerCatalogRefresh()
+	})
+
 	trayMenu.Add("Settings...").OnClick(func(*application.Context) {
 		settingsWin.EmitEvent(eventStatusUpdate, bindings.Status())
 		settingsWin.Show()
@@ -257,6 +322,11 @@ func main() {
 	tray.SetMenu(trayMenu)
 
 	registerUnifiedHotkey()
+
+	// Kick off an initial background sync when no cached Price Catalog exists on disk yet.
+	if count, _ := svc.CatalogStatus(); count == 0 {
+		triggerCatalogRefresh()
+	}
 
 	if err := app.Run(); err != nil {
 		log.Fatalf("run app: %v", err)

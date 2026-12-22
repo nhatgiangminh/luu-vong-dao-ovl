@@ -24,7 +24,14 @@ function createFakeBridge() {
       return () => {};
     },
     async getStatus(): Promise<OverlayStatus> {
-      return { paused: false, unifiedHotkey: "Ctrl+D", configPath: "" };
+      return {
+        paused: false,
+        unifiedHotkey: "Ctrl+D",
+        league: "Standard",
+        displayCurrency: "auto",
+        catalogEntries: 0,
+        configPath: "",
+      };
     },
   };
 
@@ -36,7 +43,7 @@ function createFakeBridge() {
 }
 
 describe("QuickCheckTooltip", () => {
-  it("stays empty until an Item Snapshot arrives, renders it, and clears on hide", () => {
+  it("renders priced stack valuation with Display Currency equivalent and clears on hide", () => {
     const fake = createFakeBridge();
     const { container } = render(<QuickCheckTooltip bridge={fake.bridge} />);
 
@@ -44,21 +51,44 @@ describe("QuickCheckTooltip", () => {
 
     act(() => {
       fake.emitUpdate({
-        title: "Divine Orb",
-        subtitle: "Rarity: Currency",
-        snapshot: "Rarity: Currency\nDivine Orb",
+        title: "Exalted Orb",
+        subtitle: "Currency · Stack x150",
+        pricePrimary: "1.25 div",
+        priceSecondary: "Unit: 1 ex · ≈ 150 ex",
+        currency: "divine",
+        snapshot: "Rarity: Currency\nExalted Orb\nStack Size: 150/20",
         capturedAt: "2026-12-22T16:00:00Z",
       });
     });
 
     expect(screen.getByRole("status")).toBeInTheDocument();
-    expect(screen.getByText("Divine Orb")).toBeInTheDocument();
-    expect(screen.getByText("Rarity: Currency")).toBeInTheDocument();
+    expect(screen.getByText("Exalted Orb")).toBeInTheDocument();
+    expect(screen.getByText("Currency · Stack x150")).toBeInTheDocument();
+    expect(screen.getByText("1.25 div")).toBeInTheDocument();
+    expect(screen.getByText("Unit: 1 ex · ≈ 150 ex")).toBeInTheDocument();
 
     act(() => {
       fake.emitHide();
     });
 
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders fallback note when an item has no Price Catalog entry", () => {
+    const fake = createFakeBridge();
+    render(<QuickCheckTooltip bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitUpdate({
+        title: "Breach Ring",
+        subtitle: "Unidentified Rare",
+        note: "Not found in Price Catalog",
+        snapshot: "Rarity: Rare\nBreach Ring\nUnidentified",
+        capturedAt: "2026-12-22T16:00:00Z",
+      });
+    });
+
+    expect(screen.getByText("Breach Ring")).toBeInTheDocument();
+    expect(screen.getByText("Not found in Price Catalog")).toBeInTheDocument();
   });
 });
