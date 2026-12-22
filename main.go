@@ -179,12 +179,14 @@ func main() {
 		},
 	})
 	tooltipWin.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
-		if hwnd := uintptr(tooltipWin.NativeWindow()); hwnd != 0 {
-			_ = win32.ApplyTooltipStyles(hwnd)
-			if !svc.IsTooltipVisible() {
-				_ = win32.HideWindow(hwnd)
+		application.InvokeAsync(func() {
+			if hwnd := uintptr(tooltipWin.NativeWindow()); hwnd != 0 {
+				_ = win32.ApplyTooltipStyles(hwnd)
+				if !svc.IsTooltipVisible() {
+					_ = win32.HideWindow(hwnd)
+				}
 			}
-		}
+		})
 	})
 	desktop.mu.Lock()
 	desktop.tooltipWindow = tooltipWin
