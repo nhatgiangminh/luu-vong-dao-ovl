@@ -18,6 +18,7 @@ import (
 type Service struct {
 	dataDir   string
 	provider  Provider
+	now       func() time.Time
 	refreshMu sync.Mutex
 
 	mu            sync.RWMutex
@@ -27,10 +28,15 @@ type Service struct {
 }
 
 // NewService creates a Price Catalog service backed by dataDir and provider.
-func NewService(dataDir string, provider Provider) *Service {
+// When now is nil, time.Now is used to timestamp refreshed snapshots.
+func NewService(dataDir string, provider Provider, now func() time.Time) *Service {
+	if now == nil {
+		now = time.Now
+	}
 	return &Service{
 		dataDir:       dataDir,
 		provider:      provider,
+		now:           now,
 		byName:        make(map[string][]Entry),
 		uniquesByBase: make(map[string][]Entry),
 	}
@@ -76,6 +82,7 @@ func (s *Service) Refresh(ctx context.Context, league string) (Snapshot, error) 
 	if err != nil {
 		return Snapshot{}, err
 	}
+	snap.UpdatedAt = s.now().UTC()
 
 	if err := s.persist(snap); err != nil {
 		return Snapshot{}, err
@@ -189,6 +196,13 @@ func (s *Service) UpdatedAt() time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.snapshot.UpdatedAt
+}
+
+// Source returns the upstream source name of the loaded Price Catalog snapshot (e.g., "poe.ninja", "poe2scout").
+func (s *Service) Source() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshot.Source
 }
 
 // EntryCount returns the number of indexed entries currently held in memory.

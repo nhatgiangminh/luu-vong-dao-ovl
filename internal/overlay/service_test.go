@@ -366,6 +366,12 @@ func (c *fakeClock) Now() time.Time {
 	return c.now
 }
 
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 func (c *fakeClock) NewTimer(time.Duration) overlay.Timer {
 	t := &fakeTimer{ch: make(chan time.Time, 1)}
 	c.mu.Lock()
@@ -569,10 +575,10 @@ func TestQuickCheckEndToEndStandardizedDropsViaPoeNinja(t *testing.T) {
 	defer srv.Close()
 
 	// Step 1: Sync Price Catalog from mocked poe.ninja and verify disk persistence.
-	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	clk := newFakeClock()
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
 	cb := &fakeClipboard{text: "prior user text", hasText: true, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
-	clk := newFakeClock()
 
 	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
 	if err != nil {
@@ -594,15 +600,15 @@ func TestQuickCheckEndToEndStandardizedDropsViaPoeNinja(t *testing.T) {
 	// Step 2: Boot a fresh Service with a nil provider to prove startup hydrates from
 	// disk JSON and Quick Check resolves locally with zero network requests.
 	serverHits.Store(0)
-	reloadedCatalog := catalog.NewService(dataDir, nil)
+	reloadedCatalog := catalog.NewService(dataDir, nil, clk.Now)
 	svc2, err := overlay.NewService(store, cb, desktop, newFakeClock(), reloadedCatalog)
 	if err != nil {
 		t.Fatalf("NewService reloaded: %v", err)
 	}
 	defer svc2.Close()
 
-	if count, updatedAt := svc2.CatalogStatus(); count < 10 || updatedAt.IsZero() {
-		t.Fatalf("expected hydrated catalog at startup, got count=%d updatedAt=%v", count, updatedAt)
+	if count, updatedAt, source := svc2.CatalogStatus(); count < 10 || updatedAt.IsZero() || source != "poe.ninja" {
+		t.Fatalf("expected hydrated catalog at startup, got count=%d updatedAt=%v source=%q", count, updatedAt, source)
 	}
 
 	cases := []struct {
@@ -1237,7 +1243,7 @@ func TestPoeNinjaDivinePrimaryNormalizesFollowUpOverviews(t *testing.T) {
 
 	dataDir := t.TempDir()
 	store, _ := config.NewStore(dataDir)
-	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), nil)
 	cb := &fakeClipboard{captureText: breachstoneSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
@@ -1297,7 +1303,7 @@ func TestPartialOutageRefreshKeepsExistingCachedCatalogIntact(t *testing.T) {
 
 	dataDir := t.TempDir()
 	store, _ := config.NewStore(dataDir)
-	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), nil)
 	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
@@ -1327,7 +1333,7 @@ func TestPartialOutageRefreshKeepsExistingCachedCatalogIntact(t *testing.T) {
 	}
 
 	// Confirm disk cache was not wiped either by loading into a fresh catalog instance.
-	reloaded := catalog.NewService(dataDir, nil)
+	reloaded := catalog.NewService(dataDir, nil, nil)
 	if err := reloaded.LoadCached("Standard"); err != nil {
 		t.Fatalf("LoadCached after failed refresh: %v", err)
 	}
@@ -1342,7 +1348,7 @@ func TestParserEdgeCasesRequirementsLevelAndRareNameCollisions(t *testing.T) {
 	srv := newMockPoeNinjaServer(t, nil)
 	defer srv.Close()
 
-	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL))
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), nil)
 	cb := &fakeClipboard{captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
@@ -1409,5 +1415,271 @@ Item Level: 80
 	gotDagger := desktop.lastShow().payload
 	if gotDagger.Subtitle != "Gear" || gotDagger.PricePrimary != "" {
 		t.Fatalf("Rune Daggers misclassified: got subtitle=%q price=%q note=%q", gotDagger.Subtitle, gotDagger.PricePrimary, gotDagger.Note)
+	}
+}
+
+func TestCatalogFailoverToPoe2ScoutAndDualOutageStaleBadge(t *testing.T) {
+	var ninjaDown atomic.Bool
+	var scoutDown atomic.Bool
+
+	ninjaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ninjaDown.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core":  map[string]any{"primary": "exalted", "rates": map[string]float64{"divine": 1.0 / 120, "chaos": 2.0}},
+				"items": []map[string]string{{"id": "divine", "name": "Divine Orb"}},
+				"lines": []map[string]any{{"id": "divine", "primaryValue": 120.0}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"lines": []any{}})
+	}))
+	defer ninjaSrv.Close()
+
+	scoutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scoutDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/poe2/Leagues/Standard/Items" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		// Match the live api.poe2scout.com /Items unpaginated JSON array shape.
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"CategoryApiId": "currency", "Text": "Exalted Orb", "Name": nil, "Type": nil, "CurrentPrice": 1.0},
+			{"CategoryApiId": "currency", "Text": "Divine Orb", "Name": nil, "Type": nil, "CurrentPrice": 150.0},
+			{"CategoryApiId": "currency", "Text": "Chaos Orb", "Name": nil, "Type": nil, "CurrentPrice": 0.5},
+			{"CategoryApiId": "accessory", "Text": "Astramentis Stellar Amulet", "Name": "Astramentis", "Type": "Stellar Amulet", "CurrentPrice": 9000.0},
+			{"CategoryApiId": "accessory", "Text": "Fixation of Yix Stellar Amulet", "Name": "Fixation of Yix", "Type": "Stellar Amulet", "CurrentPrice": 15.0},
+		})
+	}))
+	defer scoutSrv.Close()
+
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	clk := newFakeClock()
+	provider := catalog.NewFallbackProvider(
+		catalog.NewPoeNinjaClient(ninjaSrv.Client(), ninjaSrv.URL),
+		catalog.NewPoe2ScoutClient(scoutSrv.Client(), scoutSrv.URL),
+	)
+	priceCatalog := catalog.NewService(dataDir, provider, clk.Now)
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// 1. Primary poe.ninja succeeds with fresh data (no stale badge).
+	snap, err := svc.RefreshCatalog(context.Background())
+	if err != nil || snap.Source != "poe.ninja" {
+		t.Fatalf("expected primary poe.ninja sync, got source=%q err=%v", snap.Source, err)
+	}
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey primary: %v", err)
+	}
+	gotPrimary := desktop.lastShow().payload
+	if gotPrimary.PricePrimary != "1 div" || gotPrimary.PriceSecondary != "≈ 120 ex" || gotPrimary.StaleNotice != "" {
+		t.Fatalf("unexpected primary payload: %+v", gotPrimary)
+	}
+
+	// 2. Primary poe.ninja goes down -> automatic failover to poe2scout (Divine = 150 ex + Uniques).
+	ninjaDown.Store(true)
+	snap, err = svc.RefreshCatalog(context.Background())
+	if err != nil || snap.Source != "poe2scout" {
+		t.Fatalf("expected poe2scout failover, got source=%q err=%v", snap.Source, err)
+	}
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey scout currency: %v", err)
+	}
+	if gotScout := desktop.lastShow().payload; gotScout.PriceSecondary != "≈ 150 ex" || gotScout.StaleNotice != "" {
+		t.Fatalf("expected fresh poe2scout rate (≈ 150 ex), got %+v", gotScout)
+	}
+
+	// Verify poe2scout Unique normalized into the same Price Catalog model (identified AND unidentified base lookup).
+	cb.captureText = identifiedUniqueAdvancedSnapshot
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey scout unique: %v", err)
+	}
+	if gotUnique := desktop.lastShow().payload; gotUnique.PricePrimary != "60 div" {
+		t.Fatalf("expected Astramentis = 60 div (9000 / 150) via poe2scout, got %+v", gotUnique)
+	}
+
+	cb.captureText = unidentifiedSharedUniqueSnapshot
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey scout unidentified unique: %v", err)
+	}
+	if gotUnid := desktop.lastShow().payload; gotUnid.PricePrimary != "15 ex – 60 div" || gotUnid.PriceSecondary != "2 uniques share this base" {
+		t.Fatalf("expected unidentified Stellar Amulet band via poe2scout, got primary=%q secondary=%q", gotUnid.PricePrimary, gotUnid.PriceSecondary)
+	}
+
+	// 3. Dual outage + clock advances 2 hours -> cached prices keep working with visible Stale badge.
+	scoutDown.Store(true)
+	clk.Advance(2 * time.Hour)
+	if _, err := svc.RefreshCatalog(context.Background()); err == nil {
+		t.Fatal("expected error when both poe.ninja and poe2scout are down")
+	}
+
+	cb.captureText = divineOrbSnapshot
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey stale fallback: %v", err)
+	}
+	gotStale := desktop.lastShow().payload
+	if gotStale.PricePrimary != "1 div" || gotStale.StaleNotice != "Stale price (updated 2h ago)" {
+		t.Fatalf("expected cached '1 div' with stale badge 'Stale price (updated 2h ago)', got price=%q stale=%q", gotStale.PricePrimary, gotStale.StaleNotice)
+	}
+
+	// 4. Upstream recovers -> refresh clears stale badge.
+	ninjaDown.Store(false)
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("recovery RefreshCatalog: %v", err)
+	}
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey after recovery: %v", err)
+	}
+	if gotRecovered := desktop.lastShow().payload; gotRecovered.StaleNotice != "" || gotRecovered.PriceSecondary != "≈ 120 ex" {
+		t.Fatalf("expected stale badge cleared after recovery, got %+v", gotRecovered)
+	}
+}
+
+func TestPeriodicBackgroundCatalogSyncRunsOnConfiguredInterval(t *testing.T) {
+	var price atomic.Int64
+	price.Store(100)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			val := float64(price.Load())
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core":  map[string]any{"primary": "exalted", "rates": map[string]float64{"divine": 1.0 / val}},
+				"items": []map[string]string{{"id": "divine", "name": "Divine Orb"}},
+				"lines": []map[string]any{{"id": "divine", "primaryValue": val}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"lines": []any{}})
+	}))
+	defer srv.Close()
+
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	clk := newFakeClock()
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Seed initial snapshot so StartCatalogSync registers the periodic ticker cleanly.
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("initial RefreshCatalog: %v", err)
+	}
+
+	refreshedCh := make(chan catalog.Snapshot, 4)
+	svc.StartCatalogSync(context.Background(), func(snap catalog.Snapshot, err error) {
+		if err == nil {
+			refreshedCh <- snap
+		}
+	})
+
+	// Wait for periodic sync ticker to register, then update upstream price and trigger one tick.
+	syncTicker := <-clk.tickCh
+	price.Store(140)
+	clk.Advance(20 * time.Minute)
+	syncTicker.tick(clk.Now())
+
+	select {
+	case <-refreshedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for periodic catalog sync tick")
+	}
+
+	// Quick Check immediately reflects the updated background-synced rate.
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey after periodic sync: %v", err)
+	}
+	if got := desktop.lastShow().payload; got.PriceSecondary != "≈ 140 ex" {
+		t.Fatalf("expected updated periodic price '≈ 140 ex', got %+v", got)
+	}
+}
+
+func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"core":  map[string]any{"primary": "exalted", "rates": map[string]float64{"divine": 1.0 / 130}},
+				"items": []map[string]string{{"id": "divine", "name": "Divine Orb"}},
+				"lines": []map[string]any{{"id": "divine", "primaryValue": 130.0}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"lines": []any{}})
+	}))
+	defer srv.Close()
+
+	// Case 1: Empty cache on first launch triggers immediate startup sync without waiting for a tick.
+	dataDir := t.TempDir()
+	store, _ := config.NewStore(dataDir)
+	clk := newFakeClock()
+	priceCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	syncedCh := make(chan catalog.Snapshot, 2)
+	svc.StartCatalogSync(context.Background(), func(snap catalog.Snapshot, err error) {
+		if err == nil {
+			syncedCh <- snap
+		}
+	})
+
+	select {
+	case snap := <-syncedCh:
+		if len(snap.Entries) == 0 {
+			t.Fatal("expected populated snapshot from immediate startup sync")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for immediate startup sync on empty cache")
+	}
+
+	// Case 2: Restart with a 45-minute-old cache (overdue for 20m refresh, before 1h stale threshold)
+	// triggers an immediate startup sync so users do not see false stale warnings shortly after launch.
+	clk.Advance(45 * time.Minute)
+	reloadedCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
+	svc2, err := overlay.NewService(store, cb, desktop, clk, reloadedCatalog)
+	if err != nil {
+		t.Fatalf("NewService stale restart: %v", err)
+	}
+	defer svc2.Close()
+
+	staleSyncedCh := make(chan catalog.Snapshot, 2)
+	svc2.StartCatalogSync(context.Background(), func(snap catalog.Snapshot, err error) {
+		if err == nil {
+			staleSyncedCh <- snap
+		}
+	})
+
+	select {
+	case <-staleSyncedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for immediate startup sync on stale cache")
 	}
 }

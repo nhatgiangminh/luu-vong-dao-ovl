@@ -13,14 +13,17 @@ const (
 	AppDirName = "luu-vong-dao-ovl"
 	fileName   = "config.json"
 
-	DefaultUnifiedHotkey    = "Ctrl+D"
-	DefaultLeague           = "Standard"
-	DefaultDisplayCurrency  = "auto"
-	DefaultTooltipTimeoutMs = 4000
-	DefaultDismissRadiusPx  = 80
-	DefaultTooltipWidth     = 320
-	DefaultTooltipHeight    = 124
-	minTooltipTimeoutMs     = 500
+	DefaultUnifiedHotkey         = "Ctrl+D"
+	DefaultLeague                = "Standard"
+	DefaultDisplayCurrency       = "auto"
+	DefaultCatalogRefreshMinutes = 20
+	DefaultTooltipTimeoutMs      = 4000
+	DefaultDismissRadiusPx       = 80
+	DefaultTooltipWidth          = 320
+	DefaultTooltipHeight         = 124
+	minCatalogRefreshMinutes     = 5
+	maxCatalogRefreshMinutes     = 240
+	minTooltipTimeoutMs          = 500
 	maxTooltipTimeoutMs     = 30000
 	minDismissRadiusPx      = 20
 	maxDismissRadiusPx      = 600
@@ -33,6 +36,7 @@ type Config struct {
 	UnifiedHotkey          string `json:"unifiedHotkey"`
 	League                 string `json:"league"`
 	DisplayCurrency        string `json:"displayCurrency"`
+	CatalogRefreshMinutes  int    `json:"catalogRefreshMinutes"`
 	TooltipTimeoutMs       int    `json:"tooltipTimeoutMs"`
 	TooltipDismissRadiusPx int    `json:"tooltipDismissRadiusPx"`
 	TooltipWidth           int    `json:"tooltipWidth"`
@@ -45,6 +49,7 @@ func DefaultConfig() Config {
 		UnifiedHotkey:          DefaultUnifiedHotkey,
 		League:                 DefaultLeague,
 		DisplayCurrency:        DefaultDisplayCurrency,
+		CatalogRefreshMinutes:  DefaultCatalogRefreshMinutes,
 		TooltipTimeoutMs:       DefaultTooltipTimeoutMs,
 		TooltipDismissRadiusPx: DefaultDismissRadiusPx,
 		TooltipWidth:           DefaultTooltipWidth,
@@ -73,6 +78,14 @@ func (c Config) Normalize() Config {
 	}
 
 	// Clamp timing and geometry fields so corrupted config files cannot break overlay UX.
+	if c.CatalogRefreshMinutes == 0 {
+		c.CatalogRefreshMinutes = def.CatalogRefreshMinutes
+	} else if c.CatalogRefreshMinutes < minCatalogRefreshMinutes {
+		c.CatalogRefreshMinutes = minCatalogRefreshMinutes
+	} else if c.CatalogRefreshMinutes > maxCatalogRefreshMinutes {
+		c.CatalogRefreshMinutes = maxCatalogRefreshMinutes
+	}
+
 	if c.TooltipTimeoutMs == 0 {
 		c.TooltipTimeoutMs = def.TooltipTimeoutMs
 	} else if c.TooltipTimeoutMs < minTooltipTimeoutMs {
