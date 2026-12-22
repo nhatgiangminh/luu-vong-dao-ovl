@@ -1217,7 +1217,8 @@ func TestPoeNinjaDivinePrimaryNormalizesFollowUpOverviews(t *testing.T) {
 					{"id": "chaos", "name": "Chaos Orb"},
 				},
 				"lines": []map[string]any{
-					{"id": "exalted", "primaryValue": 1.0 / 120.0},
+					// Rounded primaryValue (0.0083 * 120 = 0.996) verifies Exalted Orb is pinned to exact 1.0 ex.
+					{"id": "exalted", "primaryValue": 0.0083},
 					{"id": "chaos", "primaryValue": 1.0 / 240.0},
 				},
 			})
@@ -1256,6 +1257,20 @@ func TestPoeNinjaDivinePrimaryNormalizesFollowUpOverviews(t *testing.T) {
 	got := desktop.lastShow().payload
 	if got.PricePrimary != "60 ex" || got.PriceSecondary != "≈ 120 chaos" {
 		t.Fatalf("expected 60 ex (≈ 120 chaos) from primary=divine follow-up overview, got primary=%q secondary=%q", got.PricePrimary, got.PriceSecondary)
+	}
+
+	// Verify 1x Exalted Orb stays exact "1 ex" (not rounded down to Chaos) despite 0.0083 JSON rounding.
+	cb.captureText = `Item Class: Stackable Currency
+Rarity: Currency
+Exalted Orb
+--------
+Stack Size: 1/20
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey 1x Exalted: %v", err)
+	}
+	if gotEx := desktop.lastShow().payload; gotEx.PricePrimary != "1 ex" {
+		t.Fatalf("expected 1x Exalted Orb pinned to '1 ex', got primary=%q secondary=%q", gotEx.PricePrimary, gotEx.PriceSecondary)
 	}
 }
 

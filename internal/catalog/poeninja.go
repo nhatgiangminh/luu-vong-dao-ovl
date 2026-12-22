@@ -449,8 +449,14 @@ func resolveStashExaltedValue(line stashLine, rates Rates, primaryUnit string) f
 
 func ensureBenchmarkCurrencies(entries []Entry, rates Rates) []Entry {
 	has := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		has[strings.ToLower(e.Name)] = true
+	for i := range entries {
+		key := strings.ToLower(entries[i].Name)
+		has[key] = true
+		// Pin Exalted Orb to exact 1.0 so rounded poe.ninja primaryValues (e.g., 0.0083 * 120 = 0.996)
+		// or IEEE-754 drift never drop 1 Exalted Orb below 1.0 ex or skew stack totals.
+		if key == "exalted orb" {
+			entries[i].ExaltedValue = 1.0
+		}
 	}
 	if !has["exalted orb"] {
 		entries = append(entries, Entry{Name: "Exalted Orb", Category: "Currency", ExaltedValue: 1.0})
