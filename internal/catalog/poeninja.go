@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,9 +13,6 @@ import (
 
 const (
 	defaultPoeNinjaBaseURL = "https://poe.ninja"
-	defaultUserAgent       = "luu-vong-dao-ovl/0.1 (+https://github.com/nhatgiangminh/luu-vong-dao-ovl)"
-	maxOverviewBodyBytes   = 16 << 20 // 16 MiB defensive cap per overview response
-	perRequestTimeout      = 8 * time.Second
 	maxConcurrentFetches   = 4
 )
 
@@ -117,7 +113,7 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 	// the Exalted/Divine/Chaos cross-rates needed to normalize every other category.
 	currencyEndpoint := c.exchangeURL(league, "Currency")
 	var currencyPayload exchangeOverviewResp
-	if err := c.getJSON(ctx, currencyEndpoint, &currencyPayload); err != nil {
+	if err := fetchJSON(ctx, c.httpClient, currencyEndpoint, &currencyPayload); err != nil {
 		return Snapshot{}, fmt.Errorf("fetch poe.ninja Currency overview for %q: %w", league, err)
 	}
 
@@ -158,7 +154,7 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 			}
 
 			var payload exchangeOverviewResp
-			if err := c.getJSON(ctx, c.exchangeURL(league, cat), &payload); err != nil {
+			if err := fetchJSON(ctx, c.httpClient, c.exchangeURL(league, cat), &payload); err != nil {
 				return
 			}
 			itemNames := decodeExchangeItemNames(payload.Items)
@@ -187,7 +183,7 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 			}
 
 			var payload stashOverviewResp
-			if err := c.getJSON(ctx, c.stashURL(league, cat), &payload); err != nil {
+			if err := fetchJSON(ctx, c.httpClient, c.stashURL(league, cat), &payload); err != nil {
 				return
 			}
 			var out []Entry
@@ -245,34 +241,6 @@ func (c *PoeNinjaClient) stashURL(league, overviewType string) string {
 		"%s/poe2/api/economy/stash/current/item/overview?league=%s&type=%s",
 		c.baseURL, url.QueryEscape(league), url.QueryEscape(overviewType),
 	)
-}
-
-func (c *PoeNinjaClient) getJSON(ctx context.Context, endpoint string, out any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, perRequestTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("http get %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %d for %s", resp.StatusCode, endpoint)
-	}
-
-	limited := io.LimitReader(resp.Body, maxOverviewBodyBytes)
-	if err := json.NewDecoder(limited).Decode(out); err != nil {
-		return fmt.Errorf("decode %s: %w", endpoint, err)
-	}
-	return nil
 }
 
 func appendExchangeEntries(dst []Entry, category string, lines []exchangeLine, itemNames map[string]string, exPerPrimary float64) []Entry {

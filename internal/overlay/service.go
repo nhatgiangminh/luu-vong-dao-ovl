@@ -664,19 +664,11 @@ func isCatalogStale(updatedAt, now time.Time, threshold time.Duration) bool {
 }
 
 // formatStaleNotice returns a human-readable badge like "Stale price (updated 2h ago)"
-// when updatedAt is older than threshold, or "" when fresh.
+// when updatedAt is older than threshold (always >= 1h), or "" when fresh.
 func formatStaleNotice(updatedAt, now time.Time, threshold time.Duration) string {
 	if !isCatalogStale(updatedAt, now, threshold) {
 		return ""
 	}
-	age := now.Sub(updatedAt)
-	hours := int(age / time.Hour)
-	if hours < 1 {
-		mins := int(age / time.Minute)
-		if mins < 1 {
-			mins = 1
-		}
-		return fmt.Sprintf("Stale price (updated %dm ago)", mins)
-	}
+	hours := int(now.Sub(updatedAt) / time.Hour)
 	return fmt.Sprintf("Stale price (updated %dh ago)", hours)
 }
