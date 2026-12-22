@@ -530,9 +530,9 @@ func TestConfigPersistenceAndDefaults(t *testing.T) {
 		t.Fatalf("expected config file to exist at %s: %v", store.Path(), err)
 	}
 
-	// Saving custom settings persists across reloads and clamps unsafe values.
-	cfg.UnifiedHotkey = "Alt+D"
-	cfg.League = "Dawn of the Hunt"
+	// Saving custom settings persists across reloads, trims whitespace, and clamps unsafe values.
+	cfg.UnifiedHotkey = " Alt+D "
+	cfg.League = " Dawn of the Hunt "
 	cfg.DisplayCurrency = "divine"
 	cfg.TooltipTimeoutMs = 2500
 	cfg.TooltipDismissRadiusPx = 10 // below minimum; should clamp on save/load
@@ -739,6 +739,19 @@ Unidentified
 			wantPriceSecond:  "Multiple variants",
 		},
 		{
+			name: "Identified Unique with multiple variants shows full variant price band",
+			snapshot: `Item Class: Jewels
+Rarity: Unique
+Against the Darkness
+Time-Lost Diamond
+--------
+Item Level: 82
+`,
+			wantTitle:        "Against the Darkness",
+			wantPricePrimary: "2 div – 15 div",
+			wantPriceSecond:  "Multiple variants",
+		},
+		{
 			name:             "Unidentified Rare drop routes to Quick Check with not-found note",
 			snapshot:         unidentifiedRareSnapshot,
 			wantTitle:        "Breach Ring",
@@ -816,6 +829,12 @@ func TestDisplayCurrencyOverrides(t *testing.T) {
 	gotTinyEx := catalog.FormatPrice(0.004, rates, "auto")
 	if gotTinyEx.Primary != "<0.01 ex" {
 		t.Fatalf("tiny exalted value: got %+v, want Primary='<0.01 ex'", gotTinyEx)
+	}
+
+	// Ranges whose rounded bounds match must collapse to a single value (no "100 ex – 100 ex").
+	gotCollapsed := catalog.FormatRange(100.1, 100.4, rates, "exalted")
+	if gotCollapsed.Primary != "100 ex" {
+		t.Fatalf("collapsed range: got %+v, want Primary='100 ex'", gotCollapsed)
 	}
 }
 
@@ -1357,5 +1376,23 @@ Item Level: 78
 	gotRare := desktop.lastShow().payload
 	if gotRare.Subtitle != "Gear" || gotRare.PricePrimary != "" {
 		t.Fatalf("Rare Rune Band misclassified: got subtitle=%q price=%q note=%q", gotRare.Subtitle, gotRare.PricePrimary, gotRare.Note)
+	}
+
+	// Case C: Equipment with Item Class "Rune Daggers" must route as Gear, never as Rune.
+	cb.captureText = `Item Class: Rune Daggers
+Rarity: Rare
+Blight Fang
+Imperial Skean
+--------
+Item Level: 80
+--------
++2 to Level of all Spell Skills
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Rune Daggers: %v", err)
+	}
+	gotDagger := desktop.lastShow().payload
+	if gotDagger.Subtitle != "Gear" || gotDagger.PricePrimary != "" {
+		t.Fatalf("Rune Daggers misclassified: got subtitle=%q price=%q note=%q", gotDagger.Subtitle, gotDagger.PricePrimary, gotDagger.Note)
 	}
 }

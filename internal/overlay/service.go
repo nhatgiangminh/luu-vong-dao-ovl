@@ -519,27 +519,28 @@ func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, no
 
 	rates := cat.Rates()
 
-	// Unidentified Unique matching multiple Uniques on the same BaseType shows a price band.
+	// Unidentified Unique matching multiple distinct Uniques on the same BaseType shows a range.
 	if res.MatchedByBase && res.BaseCandidates > 1 {
-		band := catalog.FormatRange(res.BaseMinExalted, res.BaseMaxExalted, rates, cfg.DisplayCurrency)
+		band := catalog.FormatRange(res.MinExalted, res.MaxExalted, rates, cfg.DisplayCurrency)
 		payload.PricePrimary = band.Primary
 		payload.PriceSecondary = fmt.Sprintf("%d uniques share this base", res.BaseCandidates)
 		payload.Currency = band.Currency
 		return payload
 	}
 
-	// Unidentified Unique with a single distinct Unique resolves directly to that Unique's name;
-	// if multiple variants exist for that Unique, render its variant price band.
+	// Unidentified Unique with a single distinct Unique resolves directly to that Unique's name.
 	if res.MatchedByBase && res.BaseCandidates == 1 {
 		payload.Title = res.Name
 		payload.Subtitle = fmt.Sprintf("Unidentified Unique · %s", parsed.BaseType)
-		if res.BaseMaxExalted > res.BaseMinExalted {
-			band := catalog.FormatRange(res.BaseMinExalted, res.BaseMaxExalted, rates, cfg.DisplayCurrency)
-			payload.PricePrimary = band.Primary
-			payload.PriceSecondary = "Multiple variants"
-			payload.Currency = band.Currency
-			return payload
-		}
+	}
+
+	// Multi-variant item (identified or unidentified) shows its full min–max price band.
+	if res.MaxExalted > res.MinExalted {
+		band := catalog.FormatRange(res.MinExalted, res.MaxExalted, rates, cfg.DisplayCurrency)
+		payload.PricePrimary = band.Primary
+		payload.PriceSecondary = "Multiple variants"
+		payload.Currency = band.Currency
+		return payload
 	}
 
 	totalFmt := catalog.FormatPrice(res.TotalExalted, rates, cfg.DisplayCurrency)

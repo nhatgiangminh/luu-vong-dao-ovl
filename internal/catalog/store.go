@@ -22,7 +22,7 @@ type Service struct {
 
 	mu            sync.RWMutex
 	snapshot      Snapshot
-	byName        map[string]Entry
+	byName        map[string][]Entry
 	uniquesByBase map[string][]Entry
 }
 
@@ -31,7 +31,7 @@ func NewService(dataDir string, provider Provider) *Service {
 	return &Service{
 		dataDir:       dataDir,
 		provider:      provider,
-		byName:        make(map[string]Entry),
+		byName:        make(map[string][]Entry),
 		uniquesByBase: make(map[string][]Entry),
 	}
 }
@@ -102,30 +102,41 @@ func (s *Service) Lookup(parsed item.Snapshot) LookupResult {
 	// Uncut Gems carry distinct prices per gem level; try the level-qualified name first.
 	if parsed.Category == item.CategoryUncutGem && parsed.GemLevel > 0 {
 		levelKey := normalizeKey(fmt.Sprintf("%s (Level %d)", parsed.Name, parsed.GemLevel))
-		if entry, ok := s.byName[levelKey]; ok {
-			return LookupResult{
-				Found:        true,
-				Name:         entry.Name,
-				UnitExalted:  entry.ExaltedValue,
-				TotalExalted: entry.ExaltedValue * float64(stack),
-				StackSize:    stack,
-			}
+		if entries := s.byName[levelKey]; len(entries) > 0 {
+			return summarizeExactEntries(entries, stack)
 		}
 	}
 
 	// Standard exact-name lookup covering currencies, fragments, runes, soul cores, essences,
-	// catalysts, omens, identified uniques, and level-agnostic uncut gems.
-	if entry, ok := s.byName[normalizeKey(parsed.Name)]; ok {
-		return LookupResult{
-			Found:        true,
-			Name:         entry.Name,
-			UnitExalted:  entry.ExaltedValue,
-			TotalExalted: entry.ExaltedValue * float64(stack),
-			StackSize:    stack,
-		}
+	// catalysts, omens, identified uniques (including multi-variant uniques), and uncut gems.
+	if entries := s.byName[normalizeKey(parsed.Name)]; len(entries) > 0 {
+		return summarizeExactEntries(entries, stack)
 	}
 
 	return LookupResult{Found: false, Name: parsed.Name, StackSize: stack}
+}
+
+// summarizeExactEntries aggregates one or more catalog rows sharing the exact same item name
+// so multi-variant Uniques expose their full min–max price band instead of an arbitrary row.
+func summarizeExactEntries(entries []Entry, stack int) LookupResult {
+	minVal, maxVal := entries[0].ExaltedValue, entries[0].ExaltedValue
+	for _, e := range entries[1:] {
+		if e.ExaltedValue < minVal {
+			minVal = e.ExaltedValue
+		}
+		if e.ExaltedValue > maxVal {
+			maxVal = e.ExaltedValue
+		}
+	}
+	return LookupResult{
+		Found:        true,
+		Name:         entries[0].Name,
+		UnitExalted:  minVal,
+		TotalExalted: minVal * float64(stack),
+		StackSize:    stack,
+		MinExalted:   minVal * float64(stack),
+		MaxExalted:   maxVal * float64(stack),
+	}
 }
 
 func (s *Service) lookupUnidentifiedUniqueLocked(baseType string, stack int) LookupResult {
@@ -160,8 +171,8 @@ func (s *Service) lookupUnidentifiedUniqueLocked(baseType string, stack int) Loo
 		TotalExalted:   minVal * float64(stack),
 		StackSize:      stack,
 		MatchedByBase:  true,
-		BaseMinExalted: minVal,
-		BaseMaxExalted: maxVal,
+		MinExalted:     minVal,
+		MaxExalted:     maxVal,
 		BaseCandidates: len(distinct),
 	}
 }
@@ -188,7 +199,7 @@ func (s *Service) EntryCount() int {
 }
 
 func (s *Service) applySnapshot(snap Snapshot) {
-	byName := make(map[string]Entry, len(snap.Entries))
+	byName := make(map[string][]Entry, len(snap.Entries))
 	uniquesByBase := make(map[string][]Entry)
 
 	for _, entry := range snap.Entries {
@@ -196,7 +207,7 @@ func (s *Service) applySnapshot(snap Snapshot) {
 		if key == "" {
 			continue
 		}
-		byName[key] = entry
+		byName[key] = append(byName[key], entry)
 
 		if entry.BaseType != "" && strings.HasPrefix(strings.ToLower(entry.Category), "unique") {
 			baseKey := normalizeKey(entry.BaseType)

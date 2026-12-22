@@ -109,6 +109,9 @@ func FormatRange(minExalted, maxExalted float64, rates Rates, preference string)
 
 	low := FormatPrice(minExalted, rates, preference)
 	high := FormatPrice(maxExalted, rates, preference)
+	if low.Primary == high.Primary {
+		return low
+	}
 	return FormattedPrice{
 		Primary:  low.Primary + " – " + high.Primary,
 		Currency: high.Currency,

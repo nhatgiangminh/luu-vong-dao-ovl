@@ -33,7 +33,7 @@ type LookupResult struct {
 	TotalExalted   float64
 	StackSize      int
 	MatchedByBase  bool
-	BaseMinExalted float64
-	BaseMaxExalted float64
+	MinExalted     float64
+	MaxExalted     float64
 	BaseCandidates int
 }

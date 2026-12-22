@@ -56,11 +56,13 @@ func DefaultConfig() Config {
 func (c Config) Normalize() Config {
 	def := DefaultConfig()
 
-	// Fill missing string fields and enforce supported Display Currency options.
-	if strings.TrimSpace(c.UnifiedHotkey) == "" {
+	// Trim and fill missing string fields, and enforce supported Display Currency options.
+	c.UnifiedHotkey = strings.TrimSpace(c.UnifiedHotkey)
+	if c.UnifiedHotkey == "" {
 		c.UnifiedHotkey = def.UnifiedHotkey
 	}
-	if strings.TrimSpace(c.League) == "" {
+	c.League = strings.TrimSpace(c.League)
+	if c.League == "" {
 		c.League = def.League
 	}
 	switch strings.ToLower(strings.TrimSpace(c.DisplayCurrency)) {

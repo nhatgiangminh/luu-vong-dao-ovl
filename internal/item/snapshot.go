@@ -235,10 +235,11 @@ func classifyCategory(snap Snapshot) Category {
 	if strings.Contains(cls, "omen") {
 		return CategoryOmen
 	}
-	if strings.Contains(cls, "soul core") {
+	// Match exact class names so equipment classes like "Rune Daggers" fall through to Gear.
+	if cls == "soul core" || cls == "soul cores" {
 		return CategorySoulCore
 	}
-	if strings.Contains(cls, "rune") {
+	if cls == "rune" || cls == "runes" {
 		return CategoryRune
 	}
 
