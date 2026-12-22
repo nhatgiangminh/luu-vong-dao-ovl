@@ -6,6 +6,7 @@ export interface TooltipPayload {
   pricePrimary?: string;
   priceSecondary?: string;
   currency?: string;
+  staleNotice?: string;
   note?: string;
   snapshot: string;
   capturedAt: string;
@@ -17,6 +18,7 @@ export interface OverlayStatus {
   league: string;
   displayCurrency: string;
   catalogEntries: number;
+  catalogSource?: string;
   catalogUpdatedAt?: string;
   configPath: string;
 }

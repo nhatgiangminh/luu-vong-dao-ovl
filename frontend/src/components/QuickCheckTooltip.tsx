@@ -63,6 +63,15 @@ export function QuickCheckTooltip({ bridge }: Props) {
         </div>
       )}
 
+      {payload.staleNotice && (
+        <div
+          role="note"
+          className="mt-1.5 inline-flex w-fit max-w-full items-center truncate rounded border border-amber-500/40 bg-amber-950/60 px-1.5 py-0.5 text-[11px] font-medium text-amber-300"
+        >
+          {payload.staleNotice}
+        </div>
+      )}
+
       {payload.note && (
         <div className="mt-1.5 truncate text-[11px] text-zinc-400">
           {payload.note}

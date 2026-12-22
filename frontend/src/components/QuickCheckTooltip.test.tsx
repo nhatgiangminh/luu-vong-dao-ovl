@@ -91,4 +91,25 @@ describe("QuickCheckTooltip", () => {
     expect(screen.getByText("Breach Ring")).toBeInTheDocument();
     expect(screen.getByText("Not found in Price Catalog")).toBeInTheDocument();
   });
+
+  it("renders a visible stale-price badge when serving cached catalog data past staleness threshold", () => {
+    const fake = createFakeBridge();
+    render(<QuickCheckTooltip bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitUpdate({
+        title: "Divine Orb",
+        subtitle: "Currency",
+        pricePrimary: "1 div",
+        priceSecondary: "≈ 120 ex",
+        currency: "divine",
+        staleNotice: "Stale price (updated 3h ago)",
+        snapshot: "Rarity: Currency\nDivine Orb",
+        capturedAt: "2026-12-22T19:00:00Z",
+      });
+    });
+
+    expect(screen.getByText("1 div")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent("Stale price (updated 3h ago)");
+  });
 });

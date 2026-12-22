@@ -17,6 +17,7 @@ const (
 	defaultCursorOffsetX = 18
 	defaultCursorOffsetY = 18
 	cursorPollInterval   = 100 * time.Millisecond
+	minStaleThreshold    = 1 * time.Hour
 )
 
 // Point represents a screen coordinate in physical pixels.
@@ -46,6 +47,7 @@ type TooltipPayload struct {
 	PricePrimary   string    `json:"pricePrimary,omitempty"`
 	PriceSecondary string    `json:"priceSecondary,omitempty"`
 	Currency       string    `json:"currency,omitempty"`
+	StaleNotice    string    `json:"staleNotice,omitempty"`
 	Note           string    `json:"note,omitempty"`
 	Snapshot       string    `json:"snapshot"`
 	CapturedAt     time.Time `json:"capturedAt"`
@@ -129,6 +131,7 @@ type Service struct {
 	visible     bool
 	generation  uint64
 	cancelWatch context.CancelFunc
+	cancelSync  context.CancelFunc
 	wg          sync.WaitGroup
 }
 
@@ -204,12 +207,66 @@ func (s *Service) RefreshCatalog(ctx context.Context) (catalog.Snapshot, error) 
 	return s.catalog.Refresh(ctx, s.Config().League)
 }
 
-// CatalogStatus reports the loaded entry count and last update timestamp.
-func (s *Service) CatalogStatus() (int, time.Time) {
+// CatalogStatus reports the loaded entry count, last update timestamp, and upstream source.
+func (s *Service) CatalogStatus() (int, time.Time, string) {
 	if s.catalog == nil {
-		return 0, time.Time{}
+		return 0, time.Time{}, ""
 	}
-	return s.catalog.EntryCount(), s.catalog.UpdatedAt()
+	return s.catalog.EntryCount(), s.catalog.UpdatedAt(), s.catalog.Source()
+}
+
+// StartCatalogSync starts periodic background Price Catalog refreshes on the configured
+// refresh interval without blocking UI or hotkey responsiveness. Calling it more than once
+// is a no-op; Close stops the background loop cleanly.
+func (s *Service) StartCatalogSync(parentCtx context.Context, onRefreshed func(catalog.Snapshot, error)) {
+	if s.catalog == nil {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed || s.cancelSync != nil {
+		s.mu.Unlock()
+		return
+	}
+	cfg := s.cfg
+	syncCtx, cancel := context.WithCancel(parentCtx)
+	s.cancelSync = cancel
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	interval := time.Duration(cfg.CatalogRefreshMinutes) * time.Minute
+
+	go func() {
+		defer s.wg.Done()
+
+		// Trigger an immediate sync on startup if no catalog is loaded or the cached snapshot is already stale.
+		count, updatedAt, _ := s.CatalogStatus()
+		if count == 0 || isCatalogStale(updatedAt, s.clock.Now(), staleThresholdFor(cfg)) {
+			s.runPeriodicRefresh(syncCtx, onRefreshed)
+		}
+
+		ticker := s.clock.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-syncCtx.Done():
+				return
+			case <-ticker.C():
+				s.runPeriodicRefresh(syncCtx, onRefreshed)
+			}
+		}
+	}()
+}
+
+func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catalog.Snapshot, error)) {
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	snap, err := s.RefreshCatalog(reqCtx)
+	if onRefreshed != nil {
+		onRefreshed(snap, err)
+	}
 }
 
 // SetPaused updates paused state and hides any visible tooltip when pausing.
@@ -370,7 +427,7 @@ func (s *Service) HideTooltip() error {
 	return s.desktop.HideTooltip()
 }
 
-// Close marks the service closed, hides any active tooltip, and waits for watchers.
+// Close marks the service closed, stops background sync, hides any active tooltip, and waits for watchers.
 func (s *Service) Close() {
 	s.displayMu.Lock()
 	s.mu.Lock()
@@ -378,6 +435,10 @@ func (s *Service) Close() {
 	if s.cancelWatch != nil {
 		s.cancelWatch()
 		s.cancelWatch = nil
+	}
+	if s.cancelSync != nil {
+		s.cancelSync()
+		s.cancelSync = nil
 	}
 	wasVisible := s.visible
 	s.visible = false
@@ -518,6 +579,8 @@ func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, no
 	}
 
 	rates := cat.Rates()
+	// Attach a visible stale-price badge whenever the served snapshot is older than the threshold.
+	payload.StaleNotice = formatStaleNotice(cat.UpdatedAt(), now, staleThresholdFor(cfg))
 
 	// Unidentified Unique matching multiple distinct Uniques on the same BaseType shows a range.
 	if res.MatchedByBase && res.BaseCandidates > 1 {
@@ -581,4 +644,39 @@ func formatItemSubtitle(parsed item.Snapshot) string {
 	default:
 		return "Captured via Unified Hotkey"
 	}
+}
+
+// staleThresholdFor derives the staleness window from the configured refresh interval
+// (at least 1 hour, or 2x refresh interval for longer user intervals).
+func staleThresholdFor(cfg config.Config) time.Duration {
+	threshold := 2 * time.Duration(cfg.CatalogRefreshMinutes) * time.Minute
+	if threshold < minStaleThreshold {
+		return minStaleThreshold
+	}
+	return threshold
+}
+
+func isCatalogStale(updatedAt, now time.Time, threshold time.Duration) bool {
+	if updatedAt.IsZero() {
+		return false
+	}
+	return now.Sub(updatedAt) >= threshold
+}
+
+// formatStaleNotice returns a human-readable badge like "Stale price (updated 2h ago)"
+// when updatedAt is older than threshold, or "" when fresh.
+func formatStaleNotice(updatedAt, now time.Time, threshold time.Duration) string {
+	if !isCatalogStale(updatedAt, now, threshold) {
+		return ""
+	}
+	age := now.Sub(updatedAt)
+	hours := int(age / time.Hour)
+	if hours < 1 {
+		mins := int(age / time.Minute)
+		if mins < 1 {
+			mins = 1
+		}
+		return fmt.Sprintf("Stale price (updated %dm ago)", mins)
+	}
+	return fmt.Sprintf("Stale price (updated %dh ago)", hours)
 }

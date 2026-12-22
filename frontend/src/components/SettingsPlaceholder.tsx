@@ -82,6 +82,11 @@ export function SettingsPlaceholder({ bridge }: Props) {
             {status.catalogEntries > 0 ? (
               <span>
                 {status.catalogEntries} items indexed
+                {status.catalogSource && (
+                  <span className="ml-1 text-zinc-400">
+                    via {status.catalogSource}
+                  </span>
+                )}
                 {status.catalogUpdatedAt && (
                   <span className="ml-1.5 text-zinc-400">
                     (updated {status.catalogUpdatedAt})

@@ -37,6 +37,7 @@ type statusPayload struct {
 	League           string `json:"league"`
 	DisplayCurrency  string `json:"displayCurrency"`
 	CatalogEntries   int    `json:"catalogEntries"`
+	CatalogSource    string `json:"catalogSource,omitempty"`
 	CatalogUpdatedAt string `json:"catalogUpdatedAt,omitempty"`
 	ConfigPath       string `json:"configPath"`
 }
@@ -50,7 +51,7 @@ type OverlayBindings struct {
 // Status returns the current overlay runtime status for the Settings placeholder.
 func (b *OverlayBindings) Status() statusPayload {
 	cfg := b.svc.Config()
-	count, updatedAt := b.svc.CatalogStatus()
+	count, updatedAt, source := b.svc.CatalogStatus()
 	updatedStr := ""
 	if !updatedAt.IsZero() {
 		updatedStr = updatedAt.UTC().Format(time.RFC3339)
@@ -61,6 +62,7 @@ func (b *OverlayBindings) Status() statusPayload {
 		League:           cfg.League,
 		DisplayCurrency:  cfg.DisplayCurrency,
 		CatalogEntries:   count,
+		CatalogSource:    source,
 		CatalogUpdatedAt: updatedStr,
 		ConfigPath:       b.configPath,
 	}
@@ -133,16 +135,17 @@ func (d *wailsDesktop) HideTooltip() error {
 }
 
 func main() {
-	// Step 1: Initialize config store, poe.ninja Price Catalog service, and overlay orchestrator.
+	// Step 1: Initialize config store, poe.ninja -> poe2scout fallback Price Catalog, and overlay service.
 	store, err := config.NewStore("")
 	if err != nil {
 		log.Fatalf("init config store: %v", err)
 	}
 
-	priceCatalog := catalog.NewService(
-		filepath.Dir(store.Path()),
+	catalogProvider := catalog.NewFallbackProvider(
 		catalog.NewPoeNinjaClient(nil, ""),
+		catalog.NewPoe2ScoutClient(nil, ""),
 	)
+	priceCatalog := catalog.NewService(filepath.Dir(store.Path()), catalogProvider, nil)
 
 	desktop := &wailsDesktop{}
 	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock(), priceCatalog)
@@ -308,7 +311,7 @@ func main() {
 				log.Printf("refresh price catalog: %v", err)
 				return
 			}
-			log.Printf("price catalog synced: league=%q entries=%d", snap.League, len(snap.Entries))
+			log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
 			app.Event.Emit(eventStatusUpdate, bindings.Status())
 		}()
 	}
@@ -329,10 +332,15 @@ func main() {
 
 	registerUnifiedHotkey()
 
-	// Kick off an initial background sync when no cached Price Catalog exists on disk yet.
-	if count, _ := svc.CatalogStatus(); count == 0 {
-		triggerCatalogRefresh()
-	}
+	// Start periodic background Price Catalog sync (also handles initial sync when cache is empty/stale).
+	svc.StartCatalogSync(appCtx, func(snap catalog.Snapshot, err error) {
+		if err != nil {
+			log.Printf("periodic price catalog sync failed: %v", err)
+			return
+		}
+		log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
+		app.Event.Emit(eventStatusUpdate, bindings.Status())
+	})
 
 	if err := app.Run(); err != nil {
 		log.Fatalf("run app: %v", err)

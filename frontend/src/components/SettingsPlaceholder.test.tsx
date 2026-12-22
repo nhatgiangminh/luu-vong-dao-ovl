@@ -55,6 +55,7 @@ describe("SettingsPlaceholder", () => {
         league: "Dawn of the Hunt",
         displayCurrency: "auto",
         catalogEntries: 412,
+        catalogSource: "poe2scout",
         catalogUpdatedAt: "2026-12-22T16:30:00Z",
         configPath: "C:\\Users\\player\\AppData\\Roaming\\luu-vong-dao-ovl\\config.json",
       });
@@ -62,6 +63,7 @@ describe("SettingsPlaceholder", () => {
 
     expect(screen.getByText("Paused")).toBeInTheDocument();
     expect(screen.getByText(/412 items indexed/)).toBeInTheDocument();
+    expect(screen.getByText(/via poe2scout/)).toBeInTheDocument();
     expect(screen.getByText(/2026-12-22T16:30:00Z/)).toBeInTheDocument();
   });
 });
