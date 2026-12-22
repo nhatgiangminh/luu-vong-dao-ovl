@@ -19,7 +19,6 @@ const (
 type Poe2ScoutClient struct {
 	httpClient *http.Client
 	baseURL    string
-	now        func() time.Time
 }
 
 // NewPoe2ScoutClient constructs a poe2scout provider with safe HTTP defaults.
@@ -33,7 +32,6 @@ func NewPoe2ScoutClient(httpClient *http.Client, baseURL string) *Poe2ScoutClien
 	return &Poe2ScoutClient{
 		httpClient: httpClient,
 		baseURL:    strings.TrimRight(baseURL, "/"),
-		now:        time.Now,
 	}
 }
 
@@ -127,7 +125,7 @@ func (c *Poe2ScoutClient) Fetch(ctx context.Context, league string) (Snapshot, e
 	return Snapshot{
 		League:    league,
 		Source:    "poe2scout",
-		UpdatedAt: c.now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 		Rates:     rates,
 		Entries:   entries,
 	}, nil

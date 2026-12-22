@@ -14,6 +14,7 @@ import (
 const (
 	defaultPoeNinjaBaseURL = "https://poe.ninja"
 	maxConcurrentFetches   = 4
+	poeNinjaFetchTimeout   = 20 * time.Second // leaves budget on a 30s caller ctx for poe2scout failover
 )
 
 // Provider fetches a normalized Price Catalog snapshot from an upstream market source.
@@ -47,7 +48,6 @@ var (
 type PoeNinjaClient struct {
 	httpClient *http.Client
 	baseURL    string
-	now        func() time.Time
 }
 
 // NewPoeNinjaClient constructs a poe.ninja provider with safe HTTP defaults.
@@ -61,7 +61,6 @@ func NewPoeNinjaClient(httpClient *http.Client, baseURL string) *PoeNinjaClient 
 	return &PoeNinjaClient{
 		httpClient: httpClient,
 		baseURL:    strings.TrimRight(baseURL, "/"),
-		now:        time.Now,
 	}
 }
 
@@ -109,11 +108,16 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 		return Snapshot{}, fmt.Errorf("league is required")
 	}
 
+	// Cap total poe.ninja time so hanging secondary waves never exhaust the caller's
+	// timeout before FallbackProvider can try poe2scout.
+	fetchCtx, cancel := context.WithTimeout(ctx, poeNinjaFetchTimeout)
+	defer cancel()
+
 	// Step 1: Fetch core Currency overview first — it is mandatory because it provides
 	// the Exalted/Divine/Chaos cross-rates needed to normalize every other category.
 	currencyEndpoint := c.exchangeURL(league, "Currency")
 	var currencyPayload exchangeOverviewResp
-	if err := fetchJSON(ctx, c.httpClient, currencyEndpoint, &currencyPayload); err != nil {
+	if err := fetchJSON(fetchCtx, c.httpClient, currencyEndpoint, &currencyPayload); err != nil {
 		return Snapshot{}, fmt.Errorf("fetch poe.ninja Currency overview for %q: %w", league, err)
 	}
 
@@ -149,12 +153,12 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-fetchCtx.Done():
 				return
 			}
 
 			var payload exchangeOverviewResp
-			if err := fetchJSON(ctx, c.httpClient, c.exchangeURL(league, cat), &payload); err != nil {
+			if err := fetchJSON(fetchCtx, c.httpClient, c.exchangeURL(league, cat), &payload); err != nil {
 				return
 			}
 			itemNames := decodeExchangeItemNames(payload.Items)
@@ -178,12 +182,12 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-fetchCtx.Done():
 				return
 			}
 
 			var payload stashOverviewResp
-			if err := fetchJSON(ctx, c.httpClient, c.stashURL(league, cat), &payload); err != nil {
+			if err := fetchJSON(fetchCtx, c.httpClient, c.stashURL(league, cat), &payload); err != nil {
 				return
 			}
 			var out []Entry
@@ -208,8 +212,8 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 	}
 
 	wg.Wait()
-	if ctx.Err() != nil {
-		return Snapshot{}, ctx.Err()
+	if fetchCtx.Err() != nil {
+		return Snapshot{}, fetchCtx.Err()
 	}
 
 	// Merge worker results in deterministic category order.
@@ -223,7 +227,7 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 	return Snapshot{
 		League:    league,
 		Source:    "poe.ninja",
-		UpdatedAt: c.now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 		Rates:     rates,
 		Entries:   entries,
 	}, nil

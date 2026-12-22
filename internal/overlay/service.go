@@ -239,9 +239,10 @@ func (s *Service) StartCatalogSync(parentCtx context.Context, onRefreshed func(c
 	go func() {
 		defer s.wg.Done()
 
-		// Trigger an immediate sync on startup if no catalog is loaded or the cached snapshot is already stale.
+		// Trigger an immediate sync on startup if no catalog is loaded or the cached snapshot
+		// is already older than the refresh interval (preventing false stale badges after restarts).
 		count, updatedAt, _ := s.CatalogStatus()
-		if count == 0 || isCatalogStale(updatedAt, s.clock.Now(), staleThresholdFor(cfg)) {
+		if count == 0 || isCatalogStale(updatedAt, s.clock.Now(), interval) {
 			s.runPeriodicRefresh(syncCtx, onRefreshed)
 		}
 

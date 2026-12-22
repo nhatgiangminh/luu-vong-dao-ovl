@@ -1660,8 +1660,9 @@ func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
 		t.Fatal("timed out waiting for immediate startup sync on empty cache")
 	}
 
-	// Case 2: Restart with a 2-hour-old persisted cache also triggers an immediate startup sync.
-	clk.Advance(2 * time.Hour)
+	// Case 2: Restart with a 45-minute-old cache (overdue for 20m refresh, before 1h stale threshold)
+	// triggers an immediate startup sync so users do not see false stale warnings shortly after launch.
+	clk.Advance(45 * time.Minute)
 	reloadedCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
 	svc2, err := overlay.NewService(store, cb, desktop, clk, reloadedCatalog)
 	if err != nil {
