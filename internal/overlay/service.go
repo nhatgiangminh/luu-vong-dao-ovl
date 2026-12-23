@@ -11,6 +11,7 @@ import (
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
 )
 
 const (
@@ -53,9 +54,11 @@ type TooltipPayload struct {
 	CapturedAt     time.Time `json:"capturedAt"`
 }
 
-// GearModFilter pairs a parsed PoE2 modifier with its initial Mod Roll Tolerance bounds.
+// GearModFilter pairs a parsed PoE2 modifier with its initial Mod Roll Tolerance bounds
+// and optional resolved Official Trade2 stat ID from cached static metadata.
 type GearModFilter struct {
 	ID        string         `json:"id"`
+	StatID    string         `json:"statId,omitempty"`
 	Kind      item.ModKind   `json:"kind"`
 	Affix     item.AffixType `json:"affix,omitempty"`
 	AffixName string         `json:"affixName,omitempty"`
@@ -71,6 +74,7 @@ type GearModFilter struct {
 
 // GearCheckPayload is emitted to the interactive Gear Check Panel when identified Rare/Magic gear is captured.
 type GearCheckPayload struct {
+	League                 string               `json:"league"`
 	Title                  string               `json:"title"`
 	BaseType               string               `json:"baseType"`
 	Rarity                 string               `json:"rarity"`
@@ -87,6 +91,15 @@ type GearCheckPayload struct {
 	TolerancePercent       float64              `json:"tolerancePercent"`
 	ToleranceMode          string               `json:"toleranceMode"`
 	CapturedAt             time.Time            `json:"capturedAt"`
+}
+
+// TradeMetadataStatus summarizes synced Official Trade2 static metadata and Trade Session health.
+type TradeMetadataStatus struct {
+	Leagues         []trade.League `json:"leagues"`
+	StatsCount      int            `json:"statsCount"`
+	ItemsCount      int            `json:"itemsCount"`
+	UpdatedAt       time.Time      `json:"updatedAt,omitempty"`
+	SessionRequired bool           `json:"sessionRequired"`
 }
 
 // Clipboard abstracts OS clipboard reading, writing, and simulated item copy.
@@ -111,6 +124,7 @@ type Desktop interface {
 	HideTooltip() error
 	ShowGearPanel(pos Point, size Size, payload GearCheckPayload) error
 	HideGearPanel(restoreHWND uintptr) error
+	OpenTradeBrowser() error
 }
 
 // Timer is a stoppable one-shot timer used for tooltip auto-dismiss.
@@ -152,38 +166,42 @@ func (r realTicker) C() <-chan time.Time { return r.t.C }
 func (r realTicker) Stop()               { r.t.Stop() }
 
 // Service is the primary application seam coordinating hotkey capture,
-// clipboard preservation, Quick Check valuation, and tooltip lifecycle.
+// clipboard preservation, Quick Check valuation, Trade2 metadata sync, and window lifecycle.
 type Service struct {
 	store     *config.Store
 	clipboard Clipboard
 	desktop   Desktop
 	clock     Clock
 	catalog   *catalog.Service
+	tradeMeta *trade.MetadataService
 
 	captureMu sync.Mutex
+	configMu  sync.Mutex // serializes persisted config mutations (e.g. SetLeague)
 	displayMu sync.Mutex // always acquired before mu to serialize ShowTooltip and HideTooltip
 
-	mu           sync.Mutex
-	cfg          config.Config
-	paused       bool
-	closed       bool
-	visible      bool
-	gearOpen     bool
-	gearPrevHWND uintptr
-	generation   uint64
-	cancelWatch  context.CancelFunc
-	cancelSync   context.CancelFunc
-	wg           sync.WaitGroup
+	mu                   sync.Mutex
+	cfg                  config.Config
+	paused               bool
+	closed               bool
+	visible              bool
+	gearOpen             bool
+	gearPrevHWND         uintptr
+	tradeSessionRequired bool
+	generation           uint64
+	cancelWatch          context.CancelFunc
+	cancelSync           context.CancelFunc
+	wg                   sync.WaitGroup
 }
 
 // NewService initializes Service, loads persisted user configuration, and hydrates
-// any cached local Price Catalog for the configured league into memory.
+// any cached local Price Catalog and Trade2 static metadata into memory.
 func NewService(
 	store *config.Store,
 	clipboard Clipboard,
 	desktop Desktop,
 	clock Clock,
 	priceCatalog *catalog.Service,
+	tradeMeta *trade.MetadataService,
 ) (*Service, error) {
 	if store == nil {
 		return nil, fmt.Errorf("config store is required")
@@ -203,10 +221,13 @@ func NewService(
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	// Hydrate cached catalog into RAM on startup; ignore corrupt cache so app still launches
-	// and can recover on the next refresh.
+	// Hydrate cached Price Catalog and Trade2 static metadata into RAM on startup; ignore
+	// corrupt cache files so the app still launches and recovers cleanly on the next sync.
 	if priceCatalog != nil {
 		_ = priceCatalog.LoadCached(cfg.League)
+	}
+	if tradeMeta != nil {
+		_ = tradeMeta.LoadCached()
 	}
 
 	return &Service{
@@ -215,6 +236,7 @@ func NewService(
 		desktop:   desktop,
 		clock:     clock,
 		catalog:   priceCatalog,
+		tradeMeta: tradeMeta,
 		cfg:       cfg,
 	}, nil
 }
@@ -261,6 +283,121 @@ func (s *Service) CatalogStatus() (int, time.Time, string) {
 		return 0, time.Time{}, ""
 	}
 	return s.catalog.EntryCount(), s.catalog.UpdatedAt(), s.catalog.Source()
+}
+
+// OpenTradeBrowser opens the embedded WebView2 Trade Browser window on https://www.pathofexile.com/trade2
+// so the user can establish or refresh their Trade Session natively (ADR 0003).
+func (s *Service) OpenTradeBrowser() error {
+	return s.desktop.OpenTradeBrowser()
+}
+
+// SyncTradeMetadata fetches Official Trade2 /data/leagues, /data/stats, and /data/items
+// through the Trade Session transport and updates local cache + in-memory lookup tables.
+// When the transport returns HTTP 401/403 or a Cloudflare/login page, it records
+// SessionRequired in application state and returns the wrapped trade.ErrSessionRequired error.
+func (s *Service) SyncTradeMetadata(ctx context.Context) (trade.MetadataSnapshot, error) {
+	if s.tradeMeta == nil {
+		return trade.MetadataSnapshot{}, fmt.Errorf("trade metadata service is not configured")
+	}
+
+	snap, err := s.tradeMeta.Sync(ctx)
+	if err != nil {
+		if trade.IsSessionRequired(err) {
+			s.mu.Lock()
+			s.tradeSessionRequired = true
+			s.mu.Unlock()
+		}
+		return trade.MetadataSnapshot{}, err
+	}
+
+	s.mu.Lock()
+	s.tradeSessionRequired = false
+	s.mu.Unlock()
+	return snap, nil
+}
+
+// Leagues returns the active live PoE2 leagues synced from Trade2 metadata,
+// falling back to the currently configured league before the first sync completes.
+func (s *Service) Leagues() []trade.League {
+	if s.tradeMeta != nil {
+		if leagues := s.tradeMeta.Leagues(); len(leagues) > 0 {
+			return leagues
+		}
+	}
+	active := s.Config().League
+	return []trade.League{{ID: active, Text: active, Realm: "poe2"}}
+}
+
+// TradeMetadataStatus reports synced leagues, indexed stat/item counts, last update time,
+// and whether the user needs to sign in via the embedded Trade Browser.
+func (s *Service) TradeMetadataStatus() TradeMetadataStatus {
+	s.mu.Lock()
+	sessionRequired := s.tradeSessionRequired
+	s.mu.Unlock()
+
+	status := TradeMetadataStatus{
+		Leagues:         s.Leagues(),
+		SessionRequired: sessionRequired,
+	}
+	if s.tradeMeta != nil {
+		status.StatsCount = s.tradeMeta.StatsCount()
+		status.ItemsCount = s.tradeMeta.ItemsCount()
+		status.UpdatedAt = s.tradeMeta.UpdatedAt()
+	}
+	return status
+}
+
+// SetLeague updates the active PoE2 league, persists config.json, and switches the
+// local Price Catalog cache so both Price Catalog and Gear Check target the active league.
+func (s *Service) SetLeague(league string) error {
+	trimmed := strings.TrimSpace(league)
+	if trimmed == "" {
+		return fmt.Errorf("league name cannot be empty")
+	}
+
+	// Serialize config writes so rapid league selections cannot overwrite each other out of order.
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	nextCfg := s.cfg
+	s.mu.Unlock()
+
+	if nextCfg.League == trimmed {
+		return nil
+	}
+	nextCfg.League = trimmed
+	nextCfg = nextCfg.Normalize()
+
+	if err := s.store.Save(nextCfg); err != nil {
+		return fmt.Errorf("save league config: %w", err)
+	}
+
+	s.mu.Lock()
+	s.cfg = nextCfg
+	s.mu.Unlock()
+
+	// Switch the local Price Catalog cache to the new league (clears previous league entries if uncached).
+	if s.catalog != nil {
+		_ = s.catalog.LoadCached(nextCfg.League)
+	}
+	return nil
+}
+
+// ResolveStatID maps a parsed modifier line and slot kind to its Official Trade2 stat ID in O(1) time.
+func (s *Service) ResolveStatID(kind item.ModKind, modText string) (trade.StatEntry, bool) {
+	if s.tradeMeta == nil {
+		return trade.StatEntry{}, false
+	}
+	return s.tradeMeta.ResolveStatID(kind, modText)
+}
+
+// LookupBaseType resolves a PoE2 item base type from cached Trade2 /data/items metadata.
+func (s *Service) LookupBaseType(baseType string) (trade.ItemEntry, bool) {
+	if s.tradeMeta == nil {
+		return trade.ItemEntry{}, false
+	}
+	return s.tradeMeta.LookupBaseType(baseType)
 }
 
 // StartCatalogSync starts periodic background Price Catalog refreshes on the configured
@@ -498,7 +635,7 @@ func (s *Service) openGearPanel(
 		Height: scalePx(cfg.GearPanelHeight, dpiScale),
 	}
 	pos := ClampTooltipPosition(cursor, panelSize, workArea, offset)
-	payload := buildGearCheckPayload(parsed, cfg, s.clock.Now())
+	payload := buildGearCheckPayload(parsed, cfg, s.tradeMeta, s.clock.Now())
 
 	s.displayMu.Lock()
 	defer s.displayMu.Unlock()
@@ -819,7 +956,7 @@ func isCatalogStale(updatedAt, now time.Time, threshold time.Duration) bool {
 	return now.Sub(updatedAt) >= threshold
 }
 
-func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, now time.Time) GearCheckPayload {
+func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *trade.MetadataService, now time.Time) GearCheckPayload {
 	corruptedDefault := "no"
 	if parsed.Corrupted {
 		corruptedDefault = "any"
@@ -831,6 +968,7 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, now time.Tim
 	}
 
 	return GearCheckPayload{
+		League:                 cfg.League,
 		Title:                  title,
 		BaseType:               parsed.BaseType,
 		Rarity:                 string(parsed.Rarity),
@@ -842,15 +980,15 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, now time.Tim
 		Corrupted:              parsed.Corrupted,
 		DefaultCorruptedFilter: corruptedDefault,
 		NormalizedStats:        parsed.NormalizedStats,
-		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode),
-		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode),
+		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta),
+		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta),
 		TolerancePercent:       cfg.ModTolerancePercent,
 		ToleranceMode:          cfg.ModToleranceMode,
 		CapturedAt:             now,
 	}
 }
 
-func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string) []GearModFilter {
+func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string, tradeMeta *trade.MetadataService) []GearModFilter {
 	out := make([]GearModFilter, 0, len(mods))
 	for _, m := range mods {
 		f := GearModFilter{
@@ -864,6 +1002,11 @@ func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string
 			Value:     m.Value,
 			IsFloat:   m.IsFloat,
 			Checked:   false, // Never pre-check mods or auto-query Trade2 on open.
+		}
+		if tradeMeta != nil {
+			if stat, ok := tradeMeta.ResolveStatID(m.Kind, m.Text); ok {
+				f.StatID = stat.ID
+			}
 		}
 		if m.Value != nil {
 			f.Min, f.Max = item.ApplyTolerance(*m.Value, m.IsFloat, tolerancePct, mode)

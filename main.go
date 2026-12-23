@@ -17,6 +17,7 @@ import (
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/overlay"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/win32"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -34,20 +35,28 @@ const (
 )
 
 type statusPayload struct {
-	Paused           bool   `json:"paused"`
-	UnifiedHotkey    string `json:"unifiedHotkey"`
-	League           string `json:"league"`
-	DisplayCurrency  string `json:"displayCurrency"`
-	CatalogEntries   int    `json:"catalogEntries"`
-	CatalogSource    string `json:"catalogSource,omitempty"`
-	CatalogUpdatedAt string `json:"catalogUpdatedAt,omitempty"`
-	ConfigPath       string `json:"configPath"`
+	Paused               bool           `json:"paused"`
+	UnifiedHotkey        string         `json:"unifiedHotkey"`
+	League               string         `json:"league"`
+	Leagues              []trade.League `json:"leagues,omitempty"`
+	DisplayCurrency      string         `json:"displayCurrency"`
+	CatalogEntries       int            `json:"catalogEntries"`
+	CatalogSource        string         `json:"catalogSource,omitempty"`
+	CatalogUpdatedAt     string         `json:"catalogUpdatedAt,omitempty"`
+	TradeStatsCount      int            `json:"tradeStatsCount"`
+	TradeItemsCount      int            `json:"tradeItemsCount"`
+	TradeUpdatedAt       string         `json:"tradeUpdatedAt,omitempty"`
+	TradeSessionRequired bool           `json:"tradeSessionRequired"`
+	ConfigPath           string         `json:"configPath"`
 }
 
-// OverlayBindings exposes lightweight state queries to the frontend UI.
+// OverlayBindings exposes lightweight state queries and actions to the frontend UI.
 type OverlayBindings struct {
-	svc        *overlay.Service
-	configPath string
+	svc                   *overlay.Service
+	configPath            string
+	onStatusChanged       func()
+	triggerCatalogRefresh func()
+	triggerTradeSync      func()
 }
 
 // Status returns the current overlay runtime status for the Settings placeholder.
@@ -58,15 +67,27 @@ func (b *OverlayBindings) Status() statusPayload {
 	if !updatedAt.IsZero() {
 		updatedStr = updatedAt.UTC().Format(time.RFC3339)
 	}
+
+	tradeStatus := b.svc.TradeMetadataStatus()
+	tradeUpdatedStr := ""
+	if !tradeStatus.UpdatedAt.IsZero() {
+		tradeUpdatedStr = tradeStatus.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+
 	return statusPayload{
-		Paused:           b.svc.IsPaused(),
-		UnifiedHotkey:    cfg.UnifiedHotkey,
-		League:           cfg.League,
-		DisplayCurrency:  cfg.DisplayCurrency,
-		CatalogEntries:   count,
-		CatalogSource:    source,
-		CatalogUpdatedAt: updatedStr,
-		ConfigPath:       b.configPath,
+		Paused:               b.svc.IsPaused(),
+		UnifiedHotkey:        cfg.UnifiedHotkey,
+		League:               cfg.League,
+		Leagues:              tradeStatus.Leagues,
+		DisplayCurrency:      cfg.DisplayCurrency,
+		CatalogEntries:       count,
+		CatalogSource:        source,
+		CatalogUpdatedAt:     updatedStr,
+		TradeStatsCount:      tradeStatus.StatsCount,
+		TradeItemsCount:      tradeStatus.ItemsCount,
+		TradeUpdatedAt:       tradeUpdatedStr,
+		TradeSessionRequired: tradeStatus.SessionRequired,
+		ConfigPath:           b.configPath,
 	}
 }
 
@@ -77,10 +98,37 @@ func (b *OverlayBindings) CloseGearPanel(restoreFocus bool) {
 	}
 }
 
+// OpenTradeBrowser shows and focuses the embedded WebView2 Trade Browser window.
+func (b *OverlayBindings) OpenTradeBrowser() error {
+	return b.svc.OpenTradeBrowser()
+}
+
+// SyncTradeMetadata triggers a Trade2 static metadata sync through the Trade Session transport.
+func (b *OverlayBindings) SyncTradeMetadata() {
+	if b.triggerTradeSync != nil {
+		b.triggerTradeSync()
+	}
+}
+
+// SetLeague updates the active league for both Price Catalog and Gear Check, then refreshes catalog prices.
+func (b *OverlayBindings) SetLeague(league string) error {
+	if err := b.svc.SetLeague(league); err != nil {
+		return err
+	}
+	if b.onStatusChanged != nil {
+		b.onStatusChanged()
+	}
+	if b.triggerCatalogRefresh != nil {
+		b.triggerCatalogRefresh()
+	}
+	return nil
+}
+
 type wailsDesktop struct {
 	mu            sync.Mutex
 	tooltipWindow *application.WebviewWindow
 	gearWindow    *application.WebviewWindow
+	tradeWindow   *application.WebviewWindow
 }
 
 func (d *wailsDesktop) ForegroundWindow() uintptr {
@@ -189,21 +237,51 @@ func (d *wailsDesktop) HideGearPanel(restoreHWND uintptr) error {
 	return nil
 }
 
+func (d *wailsDesktop) OpenTradeBrowser() error {
+	d.mu.Lock()
+	win := d.tradeWindow
+	d.mu.Unlock()
+	if win == nil {
+		return fmt.Errorf("trade browser window not initialized")
+	}
+	application.InvokeAsync(func() {
+		win.Show()
+		win.Focus()
+	})
+	return nil
+}
+
+func (d *wailsDesktop) evalTradeJS(js string) error {
+	d.mu.Lock()
+	win := d.tradeWindow
+	d.mu.Unlock()
+	if win == nil {
+		return fmt.Errorf("trade browser window not initialized")
+	}
+	win.ExecJS(js)
+	return nil
+}
+
 func main() {
-	// Step 1: Initialize config store, poe.ninja -> poe2scout fallback Price Catalog, and overlay service.
+	// Step 1: Initialize config store, poe.ninja -> poe2scout fallback Price Catalog,
+	// WebView2 Trade Session metadata service, and overlay service.
 	store, err := config.NewStore("")
 	if err != nil {
 		log.Fatalf("init config store: %v", err)
 	}
 
+	appDataDir := filepath.Dir(store.Path())
 	catalogProvider := catalog.NewFallbackProvider(
 		catalog.NewPoeNinjaClient(nil, ""),
 		catalog.NewPoe2ScoutClient(nil, ""),
 	)
-	priceCatalog := catalog.NewService(filepath.Dir(store.Path()), catalogProvider, nil)
+	priceCatalog := catalog.NewService(appDataDir, catalogProvider, nil)
 
 	desktop := &wailsDesktop{}
-	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock(), priceCatalog)
+	tradeBridge := trade.NewWebViewBridge(desktop.evalTradeJS)
+	tradeMeta := trade.NewMetadataService(appDataDir, tradeBridge, nil)
+
+	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock(), priceCatalog, tradeMeta)
 	if err != nil {
 		log.Fatalf("init overlay service: %v", err)
 	}
@@ -216,7 +294,8 @@ func main() {
 	bindings := &OverlayBindings{svc: svc, configPath: store.Path()}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 
-	// Step 2: Configure Wails v3 application lifecycle and embedded frontend assets.
+	// Step 2: Configure Wails v3 application lifecycle, persistent WebView2 profile for
+	// Trade Session cookies across restarts, and RawMessageHandler for Trade2 RPC replies.
 	app := application.New(application.Options{
 		Name:        "Lưu Vong Đạo Overlay",
 		Description: "Lightweight Windows price-check overlay for Path of Exile 2",
@@ -227,6 +306,17 @@ func main() {
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(distFS),
 		},
+		Windows: application.WindowsOptions{
+			// Persist WebView2 cookies and login state under %APPDATA%\luu-vong-dao-ovl\webview2
+			// so players stay signed in across app restarts without extracting POESESSID (ADR 0003).
+			WebviewUserDataPath: filepath.Join(appDataDir, "webview2"),
+		},
+		RawMessageHandler: func(window application.Window, message string, originInfo *application.OriginInfo) {
+			if window == nil || originInfo == nil {
+				return
+			}
+			tradeBridge.HandleRawMessage(window.Name(), originInfo.Origin, originInfo.TopOrigin, message)
+		},
 		OnShutdown: func() {
 			cancelApp()
 			if current := application.Get(); current != nil {
@@ -235,6 +325,10 @@ func main() {
 			svc.Close()
 		},
 	})
+
+	bindings.onStatusChanged = func() {
+		app.Event.Emit(eventStatusUpdate, bindings.Status())
+	}
 
 	cfg := svc.Config()
 
@@ -308,8 +402,8 @@ func main() {
 	settingsWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
 		Title:  "Lưu Vong Đạo Overlay — Settings",
-		Width:  480,
-		Height: 340,
+		Width:  500,
+		Height: 430,
 		Hidden: true,
 		URL:    "/?view=settings",
 	})
@@ -317,6 +411,24 @@ func main() {
 		e.Cancel()
 		settingsWin.Hide()
 	})
+
+	// Step 4b: Create the hidden embedded WebView2 Trade Browser window pointing to official PoE2 Trade.
+	// Closing the window only hides it so the Trade Session and cookies remain active in memory and on disk.
+	tradeWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:   trade.TradeBrowserWindowName,
+		Title:  "Path of Exile 2 — Trade Browser",
+		Width:  1100,
+		Height: 780,
+		Hidden: true,
+		URL:    trade.OfficialTradeURL,
+	})
+	tradeWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		e.Cancel()
+		tradeWin.Hide()
+	})
+	desktop.mu.Lock()
+	desktop.tradeWindow = tradeWin
+	desktop.mu.Unlock()
 
 	registerUnifiedHotkey := func() {
 		if err := app.GlobalShortcut.Register(cfg.UnifiedHotkey, func() {
@@ -400,6 +512,80 @@ func main() {
 	}
 	refreshItem.OnClick(func(*application.Context) {
 		triggerCatalogRefresh()
+	})
+	bindings.triggerCatalogRefresh = triggerCatalogRefresh
+
+	syncTradeItem := trayMenu.Add("Sync Trade Metadata")
+	var syncingTrade atomic.Bool
+	var lastAutoTradeSyncNano atomic.Int64
+	syncTradeMenuItem := func() {
+		application.InvokeAsync(func() {
+			if syncingTrade.Load() {
+				syncTradeItem.SetLabel("Syncing Trade Metadata...")
+				syncTradeItem.SetEnabled(false)
+			} else {
+				syncTradeItem.SetLabel("Sync Trade Metadata")
+				syncTradeItem.SetEnabled(true)
+			}
+			trayMenu.Update()
+		})
+	}
+	triggerTradeMetadataSync := func() {
+		if !syncingTrade.CompareAndSwap(false, true) {
+			return
+		}
+		syncTradeMenuItem()
+
+		go func() {
+			defer func() {
+				syncingTrade.Store(false)
+				syncTradeMenuItem()
+			}()
+
+			ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
+			defer cancel()
+			snap, err := svc.SyncTradeMetadata(ctx)
+			if err != nil {
+				if trade.IsSessionRequired(err) {
+					log.Printf("trade metadata sync requires sign-in via Trade Browser: %v", err)
+				} else {
+					log.Printf("sync trade metadata: %v", err)
+				}
+				app.Event.Emit(eventStatusUpdate, bindings.Status())
+				return
+			}
+			log.Printf("trade2 metadata synced: leagues=%d stats=%d items=%d", len(snap.Leagues), len(snap.Stats), len(snap.Items))
+			app.Event.Emit(eventStatusUpdate, bindings.Status())
+		}()
+	}
+	syncTradeItem.OnClick(func(*application.Context) {
+		triggerTradeMetadataSync()
+	})
+	bindings.triggerTradeSync = triggerTradeMetadataSync
+
+	// Once the Trade Browser finishes navigating (on cold start or after the user signs in),
+	// mark the WebView2 RPC bridge ready and auto-sync Trade2 metadata if cache is empty or
+	// previously blocked by SessionRequired (throttled to avoid firing during rapid redirects).
+	tradeWin.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
+		tradeBridge.MarkReady()
+		metaStatus := svc.TradeMetadataStatus()
+		if metaStatus.StatsCount > 0 && !metaStatus.SessionRequired {
+			return
+		}
+		nowNano := time.Now().UnixNano()
+		prevNano := lastAutoTradeSyncNano.Load()
+		if prevNano != 0 && time.Duration(nowNano-prevNano) < 5*time.Second {
+			return
+		}
+		if lastAutoTradeSyncNano.CompareAndSwap(prevNano, nowNano) {
+			triggerTradeMetadataSync()
+		}
+	})
+
+	trayMenu.Add("Open Trade Browser...").OnClick(func(*application.Context) {
+		if err := svc.OpenTradeBrowser(); err != nil {
+			log.Printf("open trade browser: %v", err)
+		}
 	})
 
 	trayMenu.Add("Settings...").OnClick(func(*application.Context) {

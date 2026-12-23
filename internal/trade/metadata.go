@@ -1,0 +1,594 @@
+package trade
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
+)
+
+const metadataFileName = "trade2_metadata.json"
+
+// League describes a live Path of Exile 2 league returned by /api/trade2/data/leagues.
+type League struct {
+	ID    string `json:"id"`
+	Text  string `json:"text"`
+	Realm string `json:"realm,omitempty"`
+}
+
+// StatEntry describes a Trade2 stat filter definition returned by /api/trade2/data/stats.
+type StatEntry struct {
+	ID    string `json:"id"`
+	Text  string `json:"text"`
+	Type  string `json:"type"`
+	Group string `json:"group,omitempty"`
+}
+
+// ItemEntry describes a Trade2 item/base-type row returned by /api/trade2/data/items.
+type ItemEntry struct {
+	Name     string `json:"name,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Category string `json:"category,omitempty"`
+	Unique   bool   `json:"unique,omitempty"`
+}
+
+// MetadataSnapshot is the locally cached bundle of Official Trade2 static metadata.
+type MetadataSnapshot struct {
+	UpdatedAt time.Time   `json:"updatedAt"`
+	Leagues   []League    `json:"leagues"`
+	Stats     []StatEntry `json:"stats"`
+	Items     []ItemEntry `json:"items"`
+}
+
+// MetadataService synchronizes, caches, and indexes Official Trade2 static metadata
+// (leagues, modifier stat IDs, and item base types) for O(1) in-memory lookup.
+type MetadataService struct {
+	dataDir   string
+	transport Transport
+	now       func() time.Time
+	syncMu    sync.Mutex
+
+	mu                      sync.RWMutex
+	snapshot                MetadataSnapshot
+	statsByTemplate         map[string][]StatEntry
+	statsByUnsignedTemplate map[string][]StatEntry
+	itemsByBase             map[string]ItemEntry
+}
+
+// Matches numeric roll values inside modifier lines so concrete rolls become Trade2 "#" templates.
+var (
+	signedNumberRe = regexp.MustCompile(`[+-]?\d+(?:\.\d+)?`)
+	multiSpaceRe   = regexp.MustCompile(`\s+`)
+	reducedWordRe  = regexp.MustCompile(`(?i)\breduced\b`)
+	lessWordRe     = regexp.MustCompile(`(?i)\bless\b`)
+)
+
+// NewMetadataService creates a Trade2 metadata store backed by dataDir and transport.
+func NewMetadataService(dataDir string, transport Transport, now func() time.Time) *MetadataService {
+	if now == nil {
+		now = time.Now
+	}
+	return &MetadataService{
+		dataDir:                 dataDir,
+		transport:               transport,
+		now:                     now,
+		statsByTemplate:         make(map[string][]StatEntry),
+		statsByUnsignedTemplate: make(map[string][]StatEntry),
+		itemsByBase:             make(map[string]ItemEntry),
+	}
+}
+
+// CachePath returns the JSON cache file path inside the application data directory.
+func (s *MetadataService) CachePath() string {
+	return filepath.Join(s.dataDir, metadataFileName)
+}
+
+// LoadCached hydrates previously synced Trade2 static metadata from disk into O(1) lookup maps.
+// Missing cache files on first launch return nil with empty lookup tables.
+func (s *MetadataService) LoadCached() error {
+	data, err := os.ReadFile(s.CachePath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read cached trade2 metadata: %w", err)
+	}
+
+	var snap MetadataSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return fmt.Errorf("decode cached trade2 metadata: %w", err)
+	}
+
+	s.applySnapshot(snap)
+	return nil
+}
+
+// Sync fetches /data/leagues, /data/stats, and /data/items through the Trade Session transport,
+// persists them atomically as JSON, and swaps the in-memory lookup tables on success.
+// If any endpoint fails or returns 401/403 (SessionRequired), existing cached metadata stays intact.
+func (s *MetadataService) Sync(ctx context.Context) (MetadataSnapshot, error) {
+	if s.transport == nil {
+		return MetadataSnapshot{}, fmt.Errorf("trade transport is not configured")
+	}
+
+	// Serialize syncs so concurrent triggers cannot interleave temp file writes or hammer Trade2.
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	leagues, err := s.fetchLeagues(ctx)
+	if err != nil {
+		return MetadataSnapshot{}, fmt.Errorf("fetch trade2 leagues: %w", err)
+	}
+	stats, err := s.fetchStats(ctx)
+	if err != nil {
+		return MetadataSnapshot{}, fmt.Errorf("fetch trade2 stats: %w", err)
+	}
+	items, err := s.fetchItems(ctx)
+	if err != nil {
+		return MetadataSnapshot{}, fmt.Errorf("fetch trade2 items: %w", err)
+	}
+
+	snap := MetadataSnapshot{
+		UpdatedAt: s.now().UTC(),
+		Leagues:   leagues,
+		Stats:     stats,
+		Items:     items,
+	}
+
+	if err := s.persist(snap); err != nil {
+		return MetadataSnapshot{}, err
+	}
+	s.applySnapshot(snap)
+	return snap, nil
+}
+
+// Leagues returns a defensive copy of the synced active live PoE2 leagues.
+func (s *MetadataService) Leagues() []League {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if len(s.snapshot.Leagues) == 0 {
+		return nil
+	}
+	out := make([]League, len(s.snapshot.Leagues))
+	copy(out, s.snapshot.Leagues)
+	return out
+}
+
+// StatsCount returns the number of loaded Trade2 stat entries.
+func (s *MetadataService) StatsCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.snapshot.Stats)
+}
+
+// ItemsCount returns the number of loaded Trade2 item/base-type entries.
+func (s *MetadataService) ItemsCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.snapshot.Items)
+}
+
+// UpdatedAt returns the timestamp of the last successful metadata sync (zero if never synced).
+func (s *MetadataService) UpdatedAt() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshot.UpdatedAt
+}
+
+// ResolveStatID maps a parsed PoE2 modifier line and kind (explicit, implicit, enchant,
+// fractured, socketed) to its Official Trade2 StatEntry in O(1) time.
+func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (StatEntry, bool) {
+	candidates := buildTemplateCandidates(modText)
+	if len(candidates) == 0 {
+		return StatEntry{}, false
+	}
+
+	preferredTypes := preferredStatTypesForKind(kind)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	// First pass: check exact normalized templates (preserving "+#" signs).
+	for _, tmpl := range candidates {
+		entries := s.statsByTemplate[tmpl]
+		if len(entries) == 0 {
+			continue
+		}
+		if match, ok := pickBestStatEntry(entries, preferredTypes); ok {
+			return match, true
+		}
+	}
+
+	// Second pass: sign-insensitive fallback so negative rolls (e.g. "-10% to Fire Resistance")
+	// still match positive Trade2 templates ("+#% to Fire Resistance").
+	for _, tmpl := range candidates {
+		unsigned := stripTemplateSign(tmpl)
+		entries := s.statsByUnsignedTemplate[unsigned]
+		if len(entries) == 0 {
+			continue
+		}
+		if match, ok := pickBestStatEntry(entries, preferredTypes); ok {
+			return match, true
+		}
+	}
+	return StatEntry{}, false
+}
+
+// LookupBaseType resolves a PoE2 item base type from the cached /data/items index.
+func (s *MetadataService) LookupBaseType(baseType string) (ItemEntry, bool) {
+	key := normalizeLookupKey(baseType)
+	if key == "" {
+		return ItemEntry{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.itemsByBase[key]
+	return entry, ok
+}
+
+// fetchJSON executes a GET request through the Trade Session transport with a descriptive
+// User-Agent and classifies HTTP 401/403 or HTML Cloudflare/login challenges as SessionRequired.
+func (s *MetadataService) fetchJSON(ctx context.Context, path string, dst any) error {
+	resp, err := s.transport.Do(ctx, Request{
+		Method: http.MethodGet,
+		Path:   path,
+		Headers: map[string]string{
+			"User-Agent": UserAgent,
+			"Accept":     "application/json",
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	// Step 1: Surface HTTP 401/403 explicitly as structured SessionRequired so the UI can guide
+	// the user to open the embedded Trade Browser (ADR 0003).
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &SessionRequiredError{
+			StatusCode: resp.StatusCode,
+			Reason:     http.StatusText(resp.StatusCode),
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("unexpected HTTP %d for %s", resp.StatusCode, path)
+	}
+
+	// Step 2: Detect Cloudflare interstitials or login redirects returning HTML on a 200 page.
+	if len(resp.Body) > maxResponseBodyBytes {
+		return fmt.Errorf("response too large (%d bytes) for %s", len(resp.Body), path)
+	}
+	if isHTMLChallenge(resp.Header("Content-Type"), resp.Body) {
+		return &SessionRequiredError{
+			StatusCode: resp.StatusCode,
+			Reason:     "login or Cloudflare verification page returned instead of JSON",
+		}
+	}
+
+	if err := json.Unmarshal(resp.Body, dst); err != nil {
+		return fmt.Errorf("decode JSON from %s: %w", path, err)
+	}
+	return nil
+}
+
+func (s *MetadataService) fetchLeagues(ctx context.Context) ([]League, error) {
+	var raw struct {
+		Result []League `json:"result"`
+	}
+	if err := s.fetchJSON(ctx, PathLeagues, &raw); err != nil {
+		return nil, err
+	}
+
+	// Filter to PoE2 leagues (realm == "" or "poe2") and deduplicate by league ID.
+	seen := make(map[string]struct{}, len(raw.Result))
+	out := make([]League, 0, len(raw.Result))
+	for _, lg := range raw.Result {
+		id := strings.TrimSpace(lg.ID)
+		if id == "" {
+			continue
+		}
+		realm := strings.ToLower(strings.TrimSpace(lg.Realm))
+		if realm != "" && realm != "poe2" {
+			continue
+		}
+		if _, dup := seen[strings.ToLower(id)]; dup {
+			continue
+		}
+		seen[strings.ToLower(id)] = struct{}{}
+
+		text := strings.TrimSpace(lg.Text)
+		if text == "" {
+			text = id
+		}
+		out = append(out, League{
+			ID:    id,
+			Text:  text,
+			Realm: realm,
+		})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no PoE2 leagues returned")
+	}
+	return out, nil
+}
+
+func (s *MetadataService) fetchStats(ctx context.Context) ([]StatEntry, error) {
+	var raw struct {
+		Result []struct {
+			Label   string `json:"label"`
+			Entries []struct {
+				ID   string `json:"id"`
+				Text string `json:"text"`
+				Type string `json:"type"`
+			} `json:"entries"`
+		} `json:"result"`
+	}
+	if err := s.fetchJSON(ctx, PathStats, &raw); err != nil {
+		return nil, err
+	}
+
+	out := make([]StatEntry, 0, 2048)
+	for _, group := range raw.Result {
+		groupLabel := strings.TrimSpace(group.Label)
+		for _, entry := range group.Entries {
+			id := strings.TrimSpace(entry.ID)
+			text := strings.TrimSpace(entry.Text)
+			if id == "" || text == "" {
+				continue
+			}
+			typ := strings.ToLower(strings.TrimSpace(entry.Type))
+			if typ == "" {
+				typ = strings.ToLower(groupLabel)
+			}
+			out = append(out, StatEntry{
+				ID:    id,
+				Text:  text,
+				Type:  typ,
+				Group: groupLabel,
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no stat entries returned")
+	}
+	return out, nil
+}
+
+func (s *MetadataService) fetchItems(ctx context.Context) ([]ItemEntry, error) {
+	var raw struct {
+		Result []struct {
+			Label   string `json:"label"`
+			Entries []struct {
+				Name  string `json:"name"`
+				Type  string `json:"type"`
+				Text  string `json:"text"`
+				Flags struct {
+					Unique bool `json:"unique"`
+				} `json:"flags"`
+			} `json:"entries"`
+		} `json:"result"`
+	}
+	if err := s.fetchJSON(ctx, PathItems, &raw); err != nil {
+		return nil, err
+	}
+
+	out := make([]ItemEntry, 0, 1024)
+	for _, cat := range raw.Result {
+		category := strings.TrimSpace(cat.Label)
+		for _, entry := range cat.Entries {
+			itemType := strings.TrimSpace(entry.Type)
+			text := strings.TrimSpace(entry.Text)
+			if itemType == "" {
+				itemType = text
+			}
+			if itemType == "" {
+				continue
+			}
+			if text == "" {
+				text = itemType
+			}
+			out = append(out, ItemEntry{
+				Name:     strings.TrimSpace(entry.Name),
+				Type:     itemType,
+				Text:     text,
+				Category: category,
+				Unique:   entry.Flags.Unique,
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no item entries returned")
+	}
+	return out, nil
+}
+
+// applySnapshot builds fresh in-memory lookup maps before acquiring the write lock
+// so readers never observe partially populated tables.
+func (s *MetadataService) applySnapshot(snap MetadataSnapshot) {
+	statsByTemplate := make(map[string][]StatEntry, len(snap.Stats))
+	statsByUnsignedTemplate := make(map[string][]StatEntry, len(snap.Stats))
+	for _, st := range snap.Stats {
+		key := normalizeStatTemplate(st.Text)
+		if key == "" {
+			continue
+		}
+		statsByTemplate[key] = append(statsByTemplate[key], st)
+		unsigned := stripTemplateSign(key)
+		statsByUnsignedTemplate[unsigned] = append(statsByUnsignedTemplate[unsigned], st)
+	}
+
+	itemsByBase := make(map[string]ItemEntry, len(snap.Items))
+	for _, it := range snap.Items {
+		key := normalizeLookupKey(it.Type)
+		if key == "" {
+			continue
+		}
+		// Prefer the non-unique base-type entry when both a base item and Uniques share a Type.
+		if existing, exists := itemsByBase[key]; exists && !existing.Unique && it.Unique {
+			continue
+		}
+		itemsByBase[key] = it
+	}
+
+	s.mu.Lock()
+	s.snapshot = snap
+	s.statsByTemplate = statsByTemplate
+	s.statsByUnsignedTemplate = statsByUnsignedTemplate
+	s.itemsByBase = itemsByBase
+	s.mu.Unlock()
+}
+
+// persist writes snap atomically using a sibling temp file + rename so crashes never
+// leave a half-written trade2_metadata.json file on disk.
+func (s *MetadataService) persist(snap MetadataSnapshot) error {
+	if err := os.MkdirAll(s.dataDir, 0o755); err != nil {
+		return fmt.Errorf("create trade2 metadata dir: %w", err)
+	}
+	encoded, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode trade2 metadata: %w", err)
+	}
+	encoded = append(encoded, '\n')
+
+	tmp, err := os.CreateTemp(s.dataDir, "trade2-metadata-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp trade2 metadata: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp trade2 metadata: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp trade2 metadata: %w", err)
+	}
+	if err := os.Rename(tmpPath, s.CachePath()); err != nil {
+		return fmt.Errorf("replace trade2 metadata file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// buildTemplateCandidates converts a concrete modifier line (e.g. "+40% to Lightning Resistance"
+// or "Adds 24 to 42 Physical Damage") into ordered normalized lookup templates.
+func buildTemplateCandidates(modText string) []string {
+	cleaned := strings.TrimSpace(modText)
+	if cleaned == "" {
+		return nil
+	}
+
+	// Preserve leading "+" on positive rolls ("+40%" -> "+#%"), while turning unsigned/negative
+	// numbers into plain "#" ("24 to 42" -> "# to #", "-10%" -> "#%").
+	withPlus := signedNumberRe.ReplaceAllStringFunc(cleaned, func(tok string) string {
+		if strings.HasPrefix(tok, "+") {
+			return "+#"
+		}
+		return "#"
+	})
+	withoutPlus := signedNumberRe.ReplaceAllString(cleaned, "#")
+
+	seen := make(map[string]struct{}, 6)
+	candidates := make([]string, 0, 6)
+	add := func(raw string) {
+		key := normalizeStatTemplate(raw)
+		if key == "" {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, key)
+	}
+
+	add(withPlus)
+	add(withoutPlus)
+
+	// PoE2 Trade2 often indexes only positive phrasing ("#% increased ...") even when an item
+	// rolls a negative modifier ("10% reduced ..."); add polarity swaps as secondary fallbacks.
+	for _, base := range []string{withPlus, withoutPlus} {
+		if reducedWordRe.MatchString(base) {
+			add(reducedWordRe.ReplaceAllString(base, "increased"))
+		}
+		if lessWordRe.MatchString(base) {
+			add(lessWordRe.ReplaceAllString(base, "more"))
+		}
+	}
+	return candidates
+}
+
+func stripTemplateSign(tmpl string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(tmpl, "+#", "#"), "-#", "#")
+}
+
+func normalizeStatTemplate(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	collapsed := multiSpaceRe.ReplaceAllString(trimmed, " ")
+	return strings.ToLower(collapsed)
+}
+
+func normalizeLookupKey(text string) string {
+	return strings.ToLower(strings.TrimSpace(text))
+}
+
+func preferredStatTypesForKind(kind item.ModKind) []string {
+	switch kind {
+	case item.ModImplicit:
+		return []string{"implicit", "explicit"}
+	case item.ModEnchant:
+		return []string{"enchant", "explicit"}
+	case item.ModFractured:
+		return []string{"fractured", "explicit"}
+	case item.ModSocketed:
+		return []string{"rune", "explicit"}
+	default:
+		return []string{"explicit", "implicit", "enchant", "fractured", "rune"}
+	}
+}
+
+func pickBestStatEntry(entries []StatEntry, preferredTypes []string) (StatEntry, bool) {
+	if len(entries) == 0 {
+		return StatEntry{}, false
+	}
+	for _, wanted := range preferredTypes {
+		for _, e := range entries {
+			if strings.EqualFold(e.Type, wanted) {
+				return e, true
+			}
+		}
+	}
+	return entries[0], true
+}
+
+func isHTMLChallenge(contentType string, body []byte) bool {
+	if strings.Contains(strings.ToLower(contentType), "text/html") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	// JSON responses begin with '{' or '['; HTML pages begin with '<'.
+	return trimmed[0] == '<'
+}

@@ -47,12 +47,14 @@ func (s *Service) CachePath(league string) string {
 	return filepath.Join(s.dataDir, "catalog_"+sanitizeLeagueFile(league)+".json")
 }
 
-// LoadCached loads a persisted Price Catalog for league into memory at startup.
-// Missing cache files on first launch return nil with an empty index.
+// LoadCached loads a persisted Price Catalog for league into memory at startup or on league change.
+// Missing cache files return nil and reset the in-memory index so prices from a previous league
+// are never served after switching leagues.
 func (s *Service) LoadCached(league string) error {
 	data, err := os.ReadFile(s.CachePath(league))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			s.applySnapshot(Snapshot{League: league})
 			return nil
 		}
 		return fmt.Errorf("read cached catalog: %w", err)

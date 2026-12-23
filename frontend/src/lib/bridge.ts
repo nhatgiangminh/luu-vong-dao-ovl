@@ -25,6 +25,7 @@ export interface NormalizedStats {
 
 export interface GearModFilter {
   id: string;
+  statId?: string;
   kind: "explicit" | "implicit" | "enchant" | "fractured" | "socketed";
   affix?: "Prefix" | "Suffix" | "";
   affixName?: string;
@@ -39,6 +40,7 @@ export interface GearModFilter {
 }
 
 export interface GearCheckPayload {
+  league?: string;
   title: string;
   baseType: string;
   rarity: string;
@@ -57,14 +59,25 @@ export interface GearCheckPayload {
   capturedAt: string;
 }
 
+export interface TradeLeague {
+  id: string;
+  text: string;
+  realm?: string;
+}
+
 export interface OverlayStatus {
   paused: boolean;
   unifiedHotkey: string;
   league: string;
+  leagues?: TradeLeague[];
   displayCurrency: string;
   catalogEntries: number;
   catalogSource?: string;
   catalogUpdatedAt?: string;
+  tradeStatsCount?: number;
+  tradeItemsCount?: number;
+  tradeUpdatedAt?: string;
+  tradeSessionRequired?: boolean;
   configPath: string;
 }
 
@@ -76,6 +89,9 @@ export interface OverlayBridge {
   onStatusUpdate(cb: (status: OverlayStatus) => void): () => void;
   getStatus(): Promise<OverlayStatus>;
   closeGearPanel(restoreFocus: boolean): Promise<void>;
+  openTradeBrowser(): Promise<void>;
+  syncTradeMetadata(): Promise<void>;
+  setLeague(league: string): Promise<void>;
 }
 
 function unwrapEventData<T>(data: unknown): T | null {
@@ -122,6 +138,15 @@ export function createWailsBridge(): OverlayBridge {
     },
     async closeGearPanel(restoreFocus: boolean) {
       await Call.ByName("main.OverlayBindings.CloseGearPanel", restoreFocus);
+    },
+    async openTradeBrowser() {
+      await Call.ByName("main.OverlayBindings.OpenTradeBrowser");
+    },
+    async syncTradeMetadata() {
+      await Call.ByName("main.OverlayBindings.SyncTradeMetadata");
+    },
+    async setLeague(league: string) {
+      await Call.ByName("main.OverlayBindings.SetLeague", league);
     },
   };
 }

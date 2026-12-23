@@ -15,7 +15,9 @@ import (
 
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/overlay"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
 )
 
 const divineOrbSnapshot = `Item Class: Stackable Currency
@@ -232,8 +234,9 @@ type fakeDesktop struct {
 	shows          []showCall
 	hideCount      int
 	hideCh         chan struct{}
-	gearShows      []gearShowCall
-	gearHides      []uintptr
+	gearShows            []gearShowCall
+	gearHides            []uintptr
+	tradeBrowserOpens    int
 }
 
 func newFakeDesktop(cursor overlay.Point, workArea overlay.Rect) *fakeDesktop {
@@ -270,6 +273,19 @@ func (d *fakeDesktop) HideGearPanel(restoreHWND uintptr) error {
 	defer d.mu.Unlock()
 	d.gearHides = append(d.gearHides, restoreHWND)
 	return nil
+}
+
+func (d *fakeDesktop) OpenTradeBrowser() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tradeBrowserOpens++
+	return nil
+}
+
+func (d *fakeDesktop) tradeBrowserOpenCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tradeBrowserOpens
 }
 
 func (d *fakeDesktop) lastGearShow() gearShowCall {
@@ -655,7 +671,7 @@ func TestQuickCheckEndToEndStandardizedDropsViaPoeNinja(t *testing.T) {
 	cb := &fakeClipboard{text: "prior user text", hasText: true, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -676,7 +692,7 @@ func TestQuickCheckEndToEndStandardizedDropsViaPoeNinja(t *testing.T) {
 	// disk JSON and Quick Check resolves locally with zero network requests.
 	serverHits.Store(0)
 	reloadedCatalog := catalog.NewService(dataDir, nil, clk.Now)
-	svc2, err := overlay.NewService(store, cb, desktop, newFakeClock(), reloadedCatalog)
+	svc2, err := overlay.NewService(store, cb, desktop, newFakeClock(), reloadedCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService reloaded: %v", err)
 	}
@@ -926,7 +942,7 @@ func TestUnifiedHotkeyCapturesSnapshotRestoresClipboardAndShowsTooltip(t *testin
 	)
 	clk := newFakeClock()
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, nil)
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -973,7 +989,7 @@ func TestClipboardRestoredEvenWhenCaptureErrorsAfterMutation(t *testing.T) {
 	}
 	desktop := newFakeDesktop(overlay.Point{X: 100, Y: 100}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -999,7 +1015,7 @@ func TestNoItemUnderCursorDoesNotShowTooltipOrTouchClipboard(t *testing.T) {
 	}
 	desktop := newFakeDesktop(overlay.Point{X: 500, Y: 500}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1027,7 +1043,7 @@ func TestPauseIgnoresHotkeyAndHidesVisibleTooltip(t *testing.T) {
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 	clk := newFakeClock()
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, nil)
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1076,7 +1092,7 @@ func TestTooltipDismissesWhenCursorMovesBeyondRadius(t *testing.T) {
 	desktop := newFakeDesktop(overlay.Point{X: 500, Y: 500}, overlay.Rect{Right: 1920, Bottom: 1080})
 	clk := newFakeClock()
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, nil)
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1110,7 +1126,7 @@ func TestReplacingTooltipCancelsPreviousDismissTimer(t *testing.T) {
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 	clk := newFakeClock()
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, nil)
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1176,7 +1192,7 @@ func TestClipboardBackupErrorAbortsCaptureWithoutMutation(t *testing.T) {
 	}
 	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1203,7 +1219,7 @@ func TestPauseDuringInFlightCaptureSuppressesTooltip(t *testing.T) {
 	}
 	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 400}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1234,7 +1250,7 @@ func TestHighDPIScalesTooltipSizeOffsetAndDismissRadius(t *testing.T) {
 	desktop.dpiScale = 2.0
 	clk := newFakeClock()
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, nil)
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1315,7 +1331,7 @@ func TestPoeNinjaDivinePrimaryNormalizesFollowUpOverviews(t *testing.T) {
 	cb := &fakeClipboard{captureText: breachstoneSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1375,7 +1391,7 @@ func TestPartialOutageRefreshKeepsExistingCachedCatalogIntact(t *testing.T) {
 	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1420,7 +1436,7 @@ func TestParserEdgeCasesRequirementsLevelAndRareNameCollisions(t *testing.T) {
 	cb := &fakeClipboard{captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1538,7 +1554,7 @@ func TestCatalogFailoverToPoe2ScoutAndDualOutageStaleBadge(t *testing.T) {
 	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1642,7 +1658,7 @@ func TestPeriodicBackgroundCatalogSyncRunsOnConfiguredInterval(t *testing.T) {
 	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1704,7 +1720,7 @@ func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
 	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog)
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1730,7 +1746,7 @@ func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
 	// triggers an immediate startup sync so users do not see false stale warnings shortly after launch.
 	clk.Advance(45 * time.Minute)
 	reloadedCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
-	svc2, err := overlay.NewService(store, cb, desktop, clk, reloadedCatalog)
+	svc2, err := overlay.NewService(store, cb, desktop, clk, reloadedCatalog, nil)
 	if err != nil {
 		t.Fatalf("NewService stale restart: %v", err)
 	}
@@ -1755,7 +1771,7 @@ func TestGearCheckRoutesAllEightPoE2GearCategories(t *testing.T) {
 	cb := &fakeClipboard{captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -1803,7 +1819,7 @@ func TestGearCheckParsesAdvancedModsHybridsSocketedAndCtrlCFallback(t *testing.T
 
 	cb := &fakeClipboard{captureChg: true}
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -2056,7 +2072,7 @@ func TestGearCheckWeaponNormalizedDPSCorruptedDefaultAndFocusReturn(t *testing.T
 	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
 	desktop.SetForegroundWindow(0xBEEF)
 
-	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -2246,5 +2262,268 @@ Item Level: 81
 	}
 	if svc.IsGearPanelOpen() || !svc.IsTooltipVisible() {
 		t.Fatalf("expected Gear Check Panel closed when Quick Check Tooltip opened (gearOpen=%v tooltipVisible=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
+	}
+}
+
+type fakeTradeTransport struct {
+	mu       sync.Mutex
+	requests []trade.Request
+	handler  func(req trade.Request) (trade.Response, error)
+}
+
+func (f *fakeTradeTransport) Do(_ context.Context, req trade.Request) (trade.Response, error) {
+	f.mu.Lock()
+	f.requests = append(f.requests, req)
+	h := f.handler
+	f.mu.Unlock()
+	return h(req)
+}
+
+func (f *fakeTradeTransport) setHandler(h func(req trade.Request) (trade.Response, error)) {
+	f.mu.Lock()
+	f.handler = h
+	f.mu.Unlock()
+}
+
+func (f *fakeTradeTransport) recordedRequests() []trade.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]trade.Request, len(f.requests))
+	copy(out, f.requests)
+	return out
+}
+
+func sampleTradeMetadataResponse(req trade.Request) (trade.Response, error) {
+	headers := map[string]string{"content-type": "application/json"}
+	switch req.Path {
+	case trade.PathLeagues:
+		return trade.Response{
+			StatusCode: http.StatusOK,
+			Headers:    headers,
+			Body: []byte(`{
+				"result": [
+					{"id": "Dawn of the Hunt", "text": "Dawn of the Hunt", "realm": "poe2"},
+					{"id": "Hardcore Dawn of the Hunt", "text": "Hardcore Dawn of the Hunt", "realm": "poe2"},
+					{"id": "Standard", "text": "Standard", "realm": "poe2"}
+				]
+			}`),
+		}, nil
+	case trade.PathStats:
+		return trade.Response{
+			StatusCode: http.StatusOK,
+			Headers:    headers,
+			Body: []byte(`{
+				"result": [
+					{
+						"label": "Explicit",
+						"entries": [
+							{"id": "explicit.stat_phys_adds", "text": "Adds # to # Physical Damage", "type": "explicit"},
+							{"id": "explicit.stat_lightning_res", "text": "+#% to Lightning Resistance", "type": "explicit"}
+						]
+					},
+					{
+						"label": "Rune",
+						"entries": [
+							{"id": "rune.stat_inc_phys", "text": "#% increased Physical Damage", "type": "rune"}
+						]
+					}
+				]
+			}`),
+		}, nil
+	case trade.PathItems:
+		return trade.Response{
+			StatusCode: http.StatusOK,
+			Headers:    headers,
+			Body: []byte(`{
+				"result": [
+					{
+						"label": "Weapons",
+						"entries": [
+							{"type": "Gothic Quarterstaff", "text": "Gothic Quarterstaff"}
+						]
+					}
+				]
+			}`),
+		}, nil
+	default:
+		return trade.Response{StatusCode: http.StatusNotFound}, nil
+	}
+}
+
+func TestTradeMetadataSyncStartupHydrationAndActiveLeagueWiring(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// Track which league the Price Catalog provider is asked to sync.
+	var (
+		mu             sync.Mutex
+		catalogLeagues []string
+	)
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		catalogLeagues = append(catalogLeagues, r.URL.Query().Get("league"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			_, _ = w.Write([]byte(`{
+				"core": {"primary": "exalted", "rates": {"exalted": 1.0, "chaos": 2.0, "divine": 0.0083333333}},
+				"items": [{"id": "divine", "name": "Divine Orb"}],
+				"lines": [{"id": "divine", "primaryValue": 120}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"lines": []}`))
+	}))
+	defer catalogSrv.Close()
+
+	clk := newFakeClock()
+	priceCatalog := catalog.NewService(dir, catalog.NewPoeNinjaClient(catalogSrv.Client(), catalogSrv.URL), clk.Now)
+	transport := &fakeTradeTransport{handler: sampleTradeMetadataResponse}
+	tradeMeta := trade.NewMetadataService(dir, transport, clk.Now)
+
+	cb := &fakeClipboard{captureText: identifiedRareGearSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, tradeMeta)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Step 1: Sync Trade2 static metadata through the Trade Session transport.
+	snap, err := svc.SyncTradeMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("SyncTradeMetadata failed: %v", err)
+	}
+	if len(snap.Leagues) != 3 || len(snap.Stats) != 3 || len(snap.Items) != 1 {
+		t.Fatalf("unexpected synced metadata snapshot: %+v", snap)
+	}
+	for _, r := range transport.recordedRequests() {
+		if r.Headers["User-Agent"] != trade.UserAgent {
+			t.Errorf("request %s missing descriptive User-Agent: got %q", r.Path, r.Headers["User-Agent"])
+		}
+	}
+	if _, err := os.Stat(tradeMeta.CachePath()); err != nil {
+		t.Fatalf("expected cached trade2_metadata.json on disk: %v", err)
+	}
+
+	// Step 2: Switch active league to a live league fetched from Trade2 metadata and verify
+	// it drives both Price Catalog refreshes and Gear Check payloads.
+	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
+		t.Fatalf("SetLeague failed: %v", err)
+	}
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog for active league failed: %v", err)
+	}
+	mu.Lock()
+	gotCatalogLeagues := append([]string(nil), catalogLeagues...)
+	mu.Unlock()
+	if len(gotCatalogLeagues) == 0 || gotCatalogLeagues[0] != "Dawn of the Hunt" {
+		t.Fatalf("expected Price Catalog to query active league Dawn of the Hunt, got %v", gotCatalogLeagues)
+	}
+
+	// Step 3: Simulate app restart — a brand-new Service with an offline nil trade transport
+	// must hydrate cached leagues, stat IDs, and base types from disk immediately at startup.
+	restartedMeta := trade.NewMetadataService(dir, nil, clk.Now)
+	restartedCatalog := catalog.NewService(dir, nil, clk.Now)
+	svc2, err := overlay.NewService(store, cb, desktop, clk, restartedCatalog, restartedMeta)
+	if err != nil {
+		t.Fatalf("NewService (restart): %v", err)
+	}
+	defer svc2.Close()
+
+	status := svc2.TradeMetadataStatus()
+	if len(status.Leagues) != 3 || status.StatsCount != 3 || status.ItemsCount != 1 {
+		t.Fatalf("expected startup hydration of cached Trade2 metadata, got %+v", status)
+	}
+	if svc2.Config().League != "Dawn of the Hunt" {
+		t.Fatalf("expected persisted active league Dawn of the Hunt, got %q", svc2.Config().League)
+	}
+	if stat, ok := svc2.ResolveStatID(item.ModExplicit, "+40% to Lightning Resistance"); !ok || stat.ID != "explicit.stat_lightning_res" {
+		t.Fatalf("expected hydrated ResolveStatID match, got (%+v, %v)", stat, ok)
+	}
+	if base, ok := svc2.LookupBaseType("Gothic Quarterstaff"); !ok || base.Category != "Weapons" {
+		t.Fatalf("expected hydrated LookupBaseType match, got (%+v, %v)", base, ok)
+	}
+
+	// Trigger Gear Check on identified Rare gear and verify both active league and resolved StatIDs flow through.
+	if err := svc2.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey on restarted service: %v", err)
+	}
+	gearPayload := desktop.lastGearShow().payload
+	if gearPayload.League != "Dawn of the Hunt" {
+		t.Fatalf("expected GearCheckPayload.League=Dawn of the Hunt, got %q", gearPayload.League)
+	}
+	if len(gearPayload.NativeMods) < 2 || gearPayload.NativeMods[0].StatID != "explicit.stat_phys_adds" || gearPayload.NativeMods[1].StatID != "explicit.stat_lightning_res" {
+		t.Fatalf("expected resolved StatIDs on GearCheckPayload.NativeMods, got %+v", gearPayload.NativeMods)
+	}
+}
+
+func TestTradeMetadataSessionRequiredSurfacesOn401And403(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	clk := newFakeClock()
+	transport := &fakeTradeTransport{handler: sampleTradeMetadataResponse}
+	tradeMeta := trade.NewMetadataService(dir, transport, clk.Now)
+	cb := &fakeClipboard{}
+	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, tradeMeta)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Seed valid cached metadata first.
+	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
+		t.Fatalf("initial SyncTradeMetadata: %v", err)
+	}
+
+	// Simulate 401 Unauthorized and 403 Forbidden from Trade2 transport.
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		transport.setHandler(func(trade.Request) (trade.Response, error) {
+			return trade.Response{StatusCode: code}, nil
+		})
+
+		_, err := svc.SyncTradeMetadata(context.Background())
+		if !errors.Is(err, trade.ErrSessionRequired) {
+			t.Fatalf("HTTP %d: expected trade.ErrSessionRequired, got %v", code, err)
+		}
+		var sessionErr *trade.SessionRequiredError
+		if !errors.As(err, &sessionErr) || sessionErr.StatusCode != code {
+			t.Fatalf("HTTP %d: expected *trade.SessionRequiredError with status %d, got %+v", code, code, sessionErr)
+		}
+
+		st := svc.TradeMetadataStatus()
+		if !st.SessionRequired {
+			t.Fatalf("HTTP %d: expected TradeMetadataStatus.SessionRequired=true", code)
+		}
+		if st.StatsCount != 3 || len(st.Leagues) != 3 {
+			t.Fatalf("HTTP %d: expected existing cached metadata preserved, got %+v", code, st)
+		}
+	}
+
+	// Recovery path opens the embedded WebView2 Trade Browser window via desktop adapter.
+	if err := svc.OpenTradeBrowser(); err != nil {
+		t.Fatalf("OpenTradeBrowser failed: %v", err)
+	}
+	if desktop.tradeBrowserOpenCount() != 1 {
+		t.Fatalf("expected 1 OpenTradeBrowser call, got %d", desktop.tradeBrowserOpenCount())
+	}
+
+	// Once the user signs in and Trade2 responds 200 again, SessionRequired clears cleanly.
+	transport.setHandler(sampleTradeMetadataResponse)
+	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
+		t.Fatalf("recovery SyncTradeMetadata failed: %v", err)
+	}
+	if svc.TradeMetadataStatus().SessionRequired {
+		t.Fatalf("expected SessionRequired=false after successful recovery sync")
 	}
 }

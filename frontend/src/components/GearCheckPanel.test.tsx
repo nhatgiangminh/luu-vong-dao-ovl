@@ -39,6 +39,9 @@ function createFakeBridge() {
       };
     },
     closeGearPanel,
+    async openTradeBrowser() {},
+    async syncTradeMetadata() {},
+    async setLeague() {},
   };
 
   return {
