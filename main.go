@@ -148,6 +148,21 @@ func (d *wailsDesktop) MonitorAt(pt overlay.Point) (overlay.MonitorInfo, error) 
 	}, err
 }
 
+// dispatchWindowEvent sends an internal overlay event directly to targetWin only.
+// Never broadcast internal state (Windows config paths, copied clipboard Item Snapshots)
+// with app.Event.Emit / win.EmitEvent because Wails v3 broadcasts to every runtime-ready
+// window, including the external Trade Browser window loading pathofexile.com / OAuth pages.
+func dispatchWindowEvent(targetWin *application.WebviewWindow, name string, data any) {
+	if targetWin == nil {
+		return
+	}
+	targetWin.DispatchWailsEvent(&application.CustomEvent{
+		Name:   name,
+		Data:   data,
+		Sender: targetWin.Name(),
+	})
+}
+
 func (d *wailsDesktop) ShowTooltip(pos overlay.Point, size overlay.Size, payload overlay.TooltipPayload) error {
 	d.mu.Lock()
 	win := d.tooltipWindow
@@ -159,7 +174,7 @@ func (d *wailsDesktop) ShowTooltip(pos overlay.Point, size overlay.Size, payload
 	// Marshal Win32 and Wails window mutations onto the UI thread asynchronously so
 	// background goroutines never block waiting on the UI thread while holding displayMu.
 	application.InvokeAsync(func() {
-		win.EmitEvent(eventTooltipUpdate, payload)
+		dispatchWindowEvent(win, eventTooltipUpdate, payload)
 		win.SetPhysicalBounds(application.Rect{
 			X:      pos.X,
 			Y:      pos.Y,
@@ -186,7 +201,7 @@ func (d *wailsDesktop) HideTooltip() error {
 		return nil
 	}
 	application.InvokeAsync(func() {
-		win.EmitEvent(eventTooltipHide)
+		dispatchWindowEvent(win, eventTooltipHide, nil)
 		if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
 			_ = win32.HideWindow(hwnd)
 			return
@@ -205,7 +220,7 @@ func (d *wailsDesktop) ShowGearPanel(pos overlay.Point, size overlay.Size, paylo
 	}
 
 	application.InvokeAsync(func() {
-		win.EmitEvent(eventGearUpdate, payload)
+		dispatchWindowEvent(win, eventGearUpdate, payload)
 		win.SetPhysicalBounds(application.Rect{
 			X:      pos.X,
 			Y:      pos.Y,
@@ -226,7 +241,7 @@ func (d *wailsDesktop) HideGearPanel(restoreHWND uintptr) error {
 		return nil
 	}
 	application.InvokeAsync(func() {
-		win.EmitEvent(eventGearHide)
+		dispatchWindowEvent(win, eventGearHide, nil)
 		// Restore foreground focus BEFORE hiding so Windows does not transfer foreground ownership
 		// to an unrelated background window and lock out SetForegroundWindow.
 		if restoreHWND != 0 {
@@ -343,10 +358,6 @@ func main() {
 		},
 	})
 
-	bindings.onStatusChanged = func() {
-		app.Event.Emit(eventStatusUpdate, bindings.Status())
-	}
-
 	cfg := svc.Config()
 
 	// Step 3: Create the frameless, non-activating Quick Check Tooltip window off-screen
@@ -428,6 +439,13 @@ func main() {
 		e.Cancel()
 		settingsWin.Hide()
 	})
+	emitStatus := func() {
+		status := bindings.Status()
+		application.InvokeAsync(func() {
+			dispatchWindowEvent(settingsWin, eventStatusUpdate, status)
+		})
+	}
+	bindings.onStatusChanged = emitStatus
 
 	// Step 4b: Create the hidden embedded WebView2 Trade Browser window pointing to official PoE2 Trade.
 	// Closing the window only hides it so the Trade Session and cookies remain active in memory and on disk.
@@ -494,7 +512,7 @@ func main() {
 			tray.SetTooltip("Lưu Vong Đạo Overlay")
 		}
 		trayMenu.Update()
-		app.Event.Emit(eventStatusUpdate, bindings.Status())
+		emitStatus()
 	})
 
 	refreshItem := trayMenu.Add("Refresh Price Catalog")
@@ -547,7 +565,7 @@ func main() {
 					continue
 				}
 				log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
-				app.Event.Emit(eventStatusUpdate, bindings.Status())
+				emitStatus()
 			}
 		}()
 	}
@@ -604,11 +622,11 @@ func main() {
 					} else {
 						log.Printf("sync trade metadata: %v", err)
 					}
-					app.Event.Emit(eventStatusUpdate, bindings.Status())
+					emitStatus()
 					continue
 				}
 				log.Printf("trade2 metadata synced: leagues=%d stats=%d items=%d", len(snap.Leagues), len(snap.Stats), len(snap.Items))
-				app.Event.Emit(eventStatusUpdate, bindings.Status())
+				emitStatus()
 			}
 		}()
 	}
@@ -657,7 +675,7 @@ func main() {
 	})
 
 	trayMenu.Add("Settings...").OnClick(func(*application.Context) {
-		settingsWin.EmitEvent(eventStatusUpdate, bindings.Status())
+		emitStatus()
 		if settingsWin.IsMinimised() {
 			settingsWin.UnMinimise()
 		}
@@ -679,7 +697,7 @@ func main() {
 			return
 		}
 		log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
-		app.Event.Emit(eventStatusUpdate, bindings.Status())
+		emitStatus()
 	})
 
 	if err := app.Run(); err != nil {
