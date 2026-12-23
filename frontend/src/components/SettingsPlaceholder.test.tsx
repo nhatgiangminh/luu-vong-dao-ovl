@@ -13,6 +13,8 @@ function createFakeBridge(initial: OverlayStatus) {
     onTooltipHide() {
       return () => {};
     },
+    onGearUpdate: () => () => {},
+    onGearHide: () => () => {},
     onStatusUpdate(cb) {
       onStatus = cb;
       return () => {
@@ -22,6 +24,7 @@ function createFakeBridge(initial: OverlayStatus) {
     async getStatus() {
       return initial;
     },
+    async closeGearPanel() {},
   };
 
   return {

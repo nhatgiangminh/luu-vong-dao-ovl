@@ -53,6 +53,42 @@ type TooltipPayload struct {
 	CapturedAt     time.Time `json:"capturedAt"`
 }
 
+// GearModFilter pairs a parsed PoE2 modifier with its initial Mod Roll Tolerance bounds.
+type GearModFilter struct {
+	ID        string         `json:"id"`
+	Kind      item.ModKind   `json:"kind"`
+	Affix     item.AffixType `json:"affix,omitempty"`
+	AffixName string         `json:"affixName,omitempty"`
+	Tier      int            `json:"tier,omitempty"`
+	IsHybrid  bool           `json:"isHybrid,omitempty"`
+	Text      string         `json:"text"`
+	Value     *float64       `json:"value,omitempty"`
+	IsFloat   bool           `json:"isFloat,omitempty"`
+	Min       *float64       `json:"min,omitempty"`
+	Max       *float64       `json:"max,omitempty"`
+	Checked   bool           `json:"checked"`
+}
+
+// GearCheckPayload is emitted to the interactive Gear Check Panel when identified Rare/Magic gear is captured.
+type GearCheckPayload struct {
+	Title                  string               `json:"title"`
+	BaseType               string               `json:"baseType"`
+	Rarity                 string               `json:"rarity"`
+	ItemClass              string               `json:"itemClass"`
+	GearGroup              string               `json:"gearGroup"`
+	ItemLevel              int                  `json:"itemLevel"`
+	Sockets                int                  `json:"sockets"`
+	Quality                int                  `json:"quality"`
+	Corrupted              bool                 `json:"corrupted"`
+	DefaultCorruptedFilter string               `json:"defaultCorruptedFilter"`
+	NormalizedStats        item.NormalizedStats `json:"normalizedStats"`
+	NativeMods             []GearModFilter      `json:"nativeMods"`
+	SocketedMods           []GearModFilter      `json:"socketedMods"`
+	TolerancePercent       float64              `json:"tolerancePercent"`
+	ToleranceMode          string               `json:"toleranceMode"`
+	CapturedAt             time.Time            `json:"capturedAt"`
+}
+
 // Clipboard abstracts OS clipboard reading, writing, and simulated item copy.
 type Clipboard interface {
 	ReadText() (text string, ok bool, err error)
@@ -66,12 +102,15 @@ type MonitorInfo struct {
 	DPIScale float64 `json:"dpiScale"`
 }
 
-// Desktop abstracts cursor/monitor queries and Quick Check Tooltip display.
+// Desktop abstracts cursor/monitor queries, foreground focus handoff, and overlay windows.
 type Desktop interface {
 	CursorPos() (Point, error)
 	MonitorAt(pt Point) (MonitorInfo, error)
+	ForegroundWindow() uintptr
 	ShowTooltip(pos Point, size Size, payload TooltipPayload) error
 	HideTooltip() error
+	ShowGearPanel(pos Point, size Size, payload GearCheckPayload) error
+	HideGearPanel(restoreHWND uintptr) error
 }
 
 // Timer is a stoppable one-shot timer used for tooltip auto-dismiss.
@@ -124,15 +163,17 @@ type Service struct {
 	captureMu sync.Mutex
 	displayMu sync.Mutex // always acquired before mu to serialize ShowTooltip and HideTooltip
 
-	mu          sync.Mutex
-	cfg         config.Config
-	paused      bool
-	closed      bool
-	visible     bool
-	generation  uint64
-	cancelWatch context.CancelFunc
-	cancelSync  context.CancelFunc
-	wg          sync.WaitGroup
+	mu           sync.Mutex
+	cfg          config.Config
+	paused       bool
+	closed       bool
+	visible      bool
+	gearOpen     bool
+	gearPrevHWND uintptr
+	generation   uint64
+	cancelWatch  context.CancelFunc
+	cancelSync   context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 // NewService initializes Service, loads persisted user configuration, and hydrates
@@ -197,6 +238,13 @@ func (s *Service) IsTooltipVisible() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.visible
+}
+
+// IsGearPanelOpen reports whether the interactive Gear Check Panel is currently open.
+func (s *Service) IsGearPanelOpen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gearOpen
 }
 
 // RefreshCatalog fetches and persists the latest Price Catalog for the active league.
@@ -270,17 +318,24 @@ func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catal
 	}
 }
 
-// SetPaused updates paused state and hides any visible tooltip when pausing.
+// SetPaused updates paused state and hides any active overlay windows when pausing.
 func (s *Service) SetPaused(paused bool) error {
 	s.mu.Lock()
 	s.paused = paused
-	shouldHide := paused && s.visible
+	shouldHideTooltip := paused && s.visible
+	shouldHideGear := paused && s.gearOpen
 	s.mu.Unlock()
 
-	if shouldHide {
-		return s.HideTooltip()
+	var firstErr error
+	if shouldHideTooltip {
+		firstErr = s.HideTooltip()
 	}
-	return nil
+	if shouldHideGear {
+		if err := s.CloseGearPanel(false); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // TogglePaused flips paused state and returns the new value.
@@ -316,6 +371,9 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		return nil
 	}
 
+	// Capture foreground HWND (typically Path of Exile 2) before any overlay window takes focus.
+	prevForeground := s.desktop.ForegroundWindow()
+
 	// Step 1: Back up current clipboard text before triggering simulated copy.
 	// shortcut: v1 restores text clipboard only; non-text clipboard formats (images/files) return ok=false, err=nil
 	prevText, hadPrev, readErr := s.clipboard.ReadText()
@@ -336,7 +394,7 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		return restoreErr
 	}
 
-	// Step 3: Resolve cursor monitor bounds and DPI-scaled physical tooltip geometry.
+	// Step 3: Resolve cursor monitor bounds and DPI scale.
 	cursor, err := s.desktop.CursorPos()
 	if err != nil {
 		return fmt.Errorf("read cursor position: %w", err)
@@ -350,19 +408,28 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	if scale <= 0 {
 		scale = 1.0
 	}
-	tooltipSize := Size{
-		Width:  scalePx(cfg.TooltipWidth, scale),
-		Height: scalePx(cfg.TooltipHeight, scale),
-	}
 	offset := Point{
 		X: scalePx(defaultCursorOffsetX, scale),
 		Y: scalePx(defaultCursorOffsetY, scale),
 	}
+
+	// Step 4: Parse the Item Snapshot and route identified Rare/Magic gear to Gear Check Panel,
+	// or standardized drops to Quick Check Tooltip.
+	parsed := item.Parse(snapshot)
+	if parsed.IsGearCheckable() {
+		if err := s.openGearPanel(parsed, cfg, cursor, mon.WorkArea, scale, offset, prevForeground); err != nil {
+			return err
+		}
+		return restoreErr
+	}
+
+	tooltipSize := Size{
+		Width:  scalePx(cfg.TooltipWidth, scale),
+		Height: scalePx(cfg.TooltipHeight, scale),
+	}
 	dismissRadius := scalePx(cfg.TooltipDismissRadiusPx, scale)
 	pos := ClampTooltipPosition(cursor, tooltipSize, mon.WorkArea, offset)
-
-	// Step 4: Parse the Item Snapshot and compute Quick Check payload locally (<10 ms).
-	payload := buildTooltipPayload(snapshot, cfg, s.catalog, s.clock.Now())
+	payload := buildTooltipPayload(parsed, cfg, s.catalog, s.clock.Now())
 
 	// Step 5: Serialize tooltip visibility updates with HideTooltip/Close to prevent stuck windows.
 	s.displayMu.Lock()
@@ -381,7 +448,15 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	watchCtx, cancel := context.WithCancel(context.Background())
 	s.cancelWatch = cancel
 	s.visible = true
+	// Ensure an open Gear Check Panel never stays stacked underneath a Quick Check Tooltip.
+	hideGear := s.gearOpen
+	s.gearOpen = false
+	s.gearPrevHWND = 0
 	s.mu.Unlock()
+
+	if hideGear {
+		_ = s.desktop.HideGearPanel(0)
+	}
 
 	if err := s.desktop.ShowTooltip(pos, tooltipSize, payload); err != nil {
 		s.mu.Lock()
@@ -405,6 +480,82 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	go s.watchAutoDismiss(watchCtx, gen, cursor, time.Duration(cfg.TooltipTimeoutMs)*time.Millisecond, dismissRadius)
 
 	return restoreErr
+}
+
+// openGearPanel hides any active Quick Check Tooltip and opens the interactive Gear Check Panel
+// without firing any Trade2 API request.
+func (s *Service) openGearPanel(
+	parsed item.Snapshot,
+	cfg config.Config,
+	cursor Point,
+	workArea Rect,
+	dpiScale float64,
+	offset Point,
+	prevForeground uintptr,
+) error {
+	panelSize := Size{
+		Width:  scalePx(cfg.GearPanelWidth, dpiScale),
+		Height: scalePx(cfg.GearPanelHeight, dpiScale),
+	}
+	pos := ClampTooltipPosition(cursor, panelSize, workArea, offset)
+	payload := buildGearCheckPayload(parsed, cfg, s.clock.Now())
+
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.paused {
+		s.mu.Unlock()
+		return nil
+	}
+	// Cancel any active Quick Check Tooltip so both windows are never stacked together.
+	if s.cancelWatch != nil {
+		s.cancelWatch()
+		s.cancelWatch = nil
+	}
+	hideTooltip := s.visible
+	s.visible = false
+	s.generation++
+	// Preserve the original game HWND if the player re-triggers Gear Check while the panel is already open.
+	if !s.gearOpen && prevForeground != 0 {
+		s.gearPrevHWND = prevForeground
+	}
+	s.gearOpen = true
+	s.mu.Unlock()
+
+	if hideTooltip {
+		_ = s.desktop.HideTooltip()
+	}
+	if err := s.desktop.ShowGearPanel(pos, panelSize, payload); err != nil {
+		s.mu.Lock()
+		s.gearOpen = false
+		s.gearPrevHWND = 0
+		s.mu.Unlock()
+		return fmt.Errorf("show gear check panel: %w", err)
+	}
+	return nil
+}
+
+// CloseGearPanel hides the Gear Check Panel and, when restoreFocus is true (Esc / close button),
+// restores foreground focus to the previously focused Path of Exile 2 window.
+func (s *Service) CloseGearPanel(restoreFocus bool) error {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+
+	s.mu.Lock()
+	if !s.gearOpen {
+		s.mu.Unlock()
+		return nil
+	}
+	s.gearOpen = false
+	var targetHWND uintptr
+	if restoreFocus {
+		targetHWND = s.gearPrevHWND
+	}
+	s.gearPrevHWND = 0
+	s.mu.Unlock()
+
+	return s.desktop.HideGearPanel(targetHWND)
 }
 
 // HideTooltip hides the Quick Check Tooltip and stops any active dismiss watcher.
@@ -442,12 +593,18 @@ func (s *Service) Close() {
 		s.cancelSync = nil
 	}
 	wasVisible := s.visible
+	wasGearOpen := s.gearOpen
 	s.visible = false
+	s.gearOpen = false
+	s.gearPrevHWND = 0
 	s.generation++
 	s.mu.Unlock()
 
 	if wasVisible {
 		_ = s.desktop.HideTooltip()
+	}
+	if wasGearOpen {
+		_ = s.desktop.HideGearPanel(0)
 	}
 	s.displayMu.Unlock()
 
@@ -546,9 +703,7 @@ func ClampTooltipPosition(cursor Point, size Size, workArea Rect, offset Point) 
 	return Point{X: x, Y: y}
 }
 
-func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, now time.Time) TooltipPayload {
-	parsed := item.Parse(raw)
-
+func buildTooltipPayload(parsed item.Snapshot, cfg config.Config, cat *catalog.Service, now time.Time) TooltipPayload {
 	title := parsed.Name
 	if title == "" {
 		title = "Item Snapshot"
@@ -557,13 +712,13 @@ func buildTooltipPayload(raw string, cfg config.Config, cat *catalog.Service, no
 	payload := TooltipPayload{
 		Title:      title,
 		Subtitle:   formatItemSubtitle(parsed),
-		Snapshot:   raw,
+		Snapshot:   parsed.Raw,
 		CapturedAt: now,
 	}
 
-	// Non-standardized identified gear routes to Gear Check Panel in Ticket #5.
+	// Normal white gear items are neither standardized drops nor mod-bearing Gear Check items.
 	if !parsed.IsStandardized() {
-		payload.Note = "Identified gear — Gear Check arrives in next slice"
+		payload.Note = "Normal base item — no modifiers to search"
 		return payload
 	}
 
@@ -662,6 +817,60 @@ func isCatalogStale(updatedAt, now time.Time, threshold time.Duration) bool {
 		return false
 	}
 	return now.Sub(updatedAt) >= threshold
+}
+
+func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, now time.Time) GearCheckPayload {
+	corruptedDefault := "no"
+	if parsed.Corrupted {
+		corruptedDefault = "any"
+	}
+
+	title := parsed.Name
+	if title == "" {
+		title = parsed.BaseType
+	}
+
+	return GearCheckPayload{
+		Title:                  title,
+		BaseType:               parsed.BaseType,
+		Rarity:                 string(parsed.Rarity),
+		ItemClass:              parsed.ItemClass,
+		GearGroup:              string(parsed.GearGroup),
+		ItemLevel:              parsed.ItemLevel,
+		Sockets:                parsed.Sockets,
+		Quality:                parsed.Quality,
+		Corrupted:              parsed.Corrupted,
+		DefaultCorruptedFilter: corruptedDefault,
+		NormalizedStats:        parsed.NormalizedStats,
+		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode),
+		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode),
+		TolerancePercent:       cfg.ModTolerancePercent,
+		ToleranceMode:          cfg.ModToleranceMode,
+		CapturedAt:             now,
+	}
+}
+
+func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string) []GearModFilter {
+	out := make([]GearModFilter, 0, len(mods))
+	for _, m := range mods {
+		f := GearModFilter{
+			ID:        m.ID,
+			Kind:      m.Kind,
+			Affix:     m.Affix,
+			AffixName: m.AffixName,
+			Tier:      m.Tier,
+			IsHybrid:  m.IsHybrid,
+			Text:      m.Text,
+			Value:     m.Value,
+			IsFloat:   m.IsFloat,
+			Checked:   false, // Never pre-check mods or auto-query Trade2 on open.
+		}
+		if m.Value != nil {
+			f.Min, f.Max = item.ApplyTolerance(*m.Value, m.IsFloat, tolerancePct, mode)
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // formatStaleNotice returns a human-readable badge like "Stale price (updated 2h ago)"

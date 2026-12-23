@@ -35,17 +35,49 @@ const (
 	CategoryGear     Category = "Gear"
 )
 
+// GearGroup identifies the PoE2 gear family for Gear Check Panel display and stat normalization.
+type GearGroup string
+
+const (
+	GearGroupNone            GearGroup = ""
+	GearGroupWeapon          GearGroup = "Weapon"
+	GearGroupArmour          GearGroup = "Armour"
+	GearGroupJewellery       GearGroup = "Jewellery"
+	GearGroupCharm           GearGroup = "Charm"
+	GearGroupFlask           GearGroup = "Flask"
+	GearGroupJewel           GearGroup = "Jewel"
+	GearGroupWaystone        GearGroup = "Waystone"
+	GearGroupPrecursorTablet GearGroup = "Precursor Tablet"
+)
+
 // Snapshot is the normalized representation of a Path of Exile 2 English clipboard Item Snapshot.
 type Snapshot struct {
-	Raw          string
-	ItemClass    string
-	Rarity       Rarity
-	Name         string
-	BaseType     string
-	Category     Category
-	StackSize    int
-	GemLevel     int
-	Unidentified bool
+	Raw             string
+	ItemClass       string
+	Rarity          Rarity
+	Name            string
+	BaseType        string
+	Category        Category
+	GearGroup       GearGroup
+	StackSize       int
+	GemLevel        int
+	ItemLevel       int
+	Quality         int
+	Sockets         int
+	Unidentified    bool
+	Corrupted       bool
+	NativeMods      []Modifier
+	SocketedMods    []Modifier
+	NormalizedStats NormalizedStats
+}
+
+// IsGearCheckable reports whether this item is identified Rare or Magic gear that should
+// route automatically to the interactive Gear Check Panel.
+func (s Snapshot) IsGearCheckable() bool {
+	if s.Unidentified || s.Category != CategoryGear {
+		return false
+	}
+	return s.Rarity == RarityRare || s.Rarity == RarityMagic
 }
 
 // IsStandardized reports whether this item should route to Quick Check (local Price Catalog)
@@ -73,23 +105,33 @@ func Parse(raw string) Snapshot {
 		StackSize: 1,
 	}
 
-	// Normalize CRLF line endings and split the clipboard payload into PoE's "--------" sections.
+	// Step 1: Normalize CRLF line endings and split the clipboard payload into PoE's "--------" sections.
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	sections := splitSections(normalized)
 	if len(sections) == 0 {
 		return snap
 	}
 
-	// Parse header section (Item Class, Rarity, Name, and optional BaseType).
+	// Step 2: Parse header section (Item Class, Rarity, Name, and optional BaseType).
 	parseHeader(sections[0], &snap)
 
-	// Scan remaining sections for stack size, gem level, and Unidentified marker.
+	// Step 3: Scan remaining sections for stack/gem/item metadata, raw weapon/armour stats, and modifiers.
+	var rawStats rawGearProperties
 	for _, sec := range sections[1:] {
-		parseBodySection(sec, &snap)
+		parseBodySection(sec, &snap, &rawStats)
 	}
 
-	// Classify item category after all header and body markers are collected.
+	// Step 4: Classify high-level item category and gear group once all metadata flags are known.
 	snap.Category = classifyCategory(snap)
+	if snap.Category == CategoryGear {
+		snap.GearGroup = classifyGearGroup(snap.ItemClass, snap.BaseType)
+		// Parse modifiers and compute 20% Quality Normalized Gear Stats (excluding Socketed Mods).
+		if snap.IsGearCheckable() {
+			snap.NativeMods, snap.SocketedMods = parseModifiers(sections[1:])
+			snap.NormalizedStats = computeNormalizedStats(rawStats, snap)
+		}
+	}
+
 	return snap
 }
 
@@ -169,7 +211,7 @@ func parseRarity(val string) Rarity {
 	}
 }
 
-func parseBodySection(lines []string, snap *Snapshot) {
+func parseBodySection(lines []string, snap *Snapshot, rawStats *rawGearProperties) {
 	// Skip Requirements sections so character "Level: N" requirements never overwrite GemLevel.
 	if len(lines) > 0 && lines[0] == "Requirements:" {
 		return
@@ -178,6 +220,8 @@ func parseBodySection(lines []string, snap *Snapshot) {
 		switch {
 		case line == "Unidentified":
 			snap.Unidentified = true
+		case line == "Corrupted":
+			snap.Corrupted = true
 		case strings.HasPrefix(line, "Stack Size:"):
 			if n := parseLeadingInt(strings.TrimPrefix(line, "Stack Size:")); n > 0 {
 				snap.StackSize = n
@@ -186,13 +230,26 @@ func parseBodySection(lines []string, snap *Snapshot) {
 			if n := parseLeadingInt(strings.TrimPrefix(line, "Level:")); n > 0 {
 				snap.GemLevel = n
 			}
+		case strings.HasPrefix(line, "Item Level:"):
+			if n := parseLeadingInt(strings.TrimPrefix(line, "Item Level:")); n > 0 {
+				snap.ItemLevel = n
+			}
+		case strings.HasPrefix(line, "Quality:"):
+			if n := parseLeadingInt(strings.TrimPrefix(line, "Quality:")); n > 0 {
+				snap.Quality = n
+			}
+		case strings.HasPrefix(line, "Sockets:"):
+			snap.Sockets = countSockets(strings.TrimPrefix(line, "Sockets:"))
+		default:
+			parseRawStatLine(line, rawStats)
 		}
 	}
 }
 
-// parseLeadingInt parses the first numeric token from strings like " 12/20", " 1,250/5,000", or " 19 (Max)".
+// parseLeadingInt parses the first integer token from strings like " +14% (augmented)", " 1,250/5,000", or " 19".
 func parseLeadingInt(raw string) int {
 	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "+")
 	var digits strings.Builder
 	for _, r := range trimmed {
 		if r >= '0' && r <= '9' {
@@ -211,6 +268,16 @@ func parseLeadingInt(raw string) int {
 		return 0
 	}
 	return n
+}
+
+func countSockets(raw string) int {
+	count := 0
+	for _, r := range raw {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+			count++
+		}
+	}
+	return count
 }
 
 func classifyCategory(snap Snapshot) Category {
@@ -281,4 +348,41 @@ func classifyCategory(snap Snapshot) Category {
 		return CategoryCurrency
 	}
 	return CategoryUnknown
+}
+
+// classifyGearGroup maps PoE2 Item Class (and BaseType fallback) to one of the 8 supported gear families.
+func classifyGearGroup(itemClass, baseType string) GearGroup {
+	cls := strings.ToLower(strings.TrimSpace(itemClass))
+	base := strings.ToLower(strings.TrimSpace(baseType))
+
+	switch {
+	case strings.Contains(cls, "waystone") || cls == "maps" || strings.Contains(base, "waystone"):
+		return GearGroupWaystone
+	case strings.Contains(cls, "tablet") || strings.Contains(base, "precursor tablet"):
+		return GearGroupPrecursorTablet
+	case strings.Contains(cls, "charm") || strings.Contains(base, "charm"):
+		return GearGroupCharm
+	case strings.Contains(cls, "flask") || strings.Contains(base, "flask"):
+		return GearGroupFlask
+	case strings.Contains(cls, "jewel") || strings.Contains(base, "jewel"):
+		return GearGroupJewel
+	case strings.Contains(cls, "ring") || strings.Contains(cls, "amulet") || strings.Contains(cls, "belt"):
+		return GearGroupJewellery
+	case strings.Contains(cls, "armour") || strings.Contains(cls, "helmet") ||
+		strings.Contains(cls, "glove") || strings.Contains(cls, "boot") ||
+		strings.Contains(cls, "shield") || strings.Contains(cls, "buckler") ||
+		strings.Contains(cls, "focus") || strings.Contains(cls, "foci"):
+		return GearGroupArmour
+	case strings.Contains(cls, "sword") || strings.Contains(cls, "axe") ||
+		strings.Contains(cls, "mace") || strings.Contains(cls, "bow") ||
+		strings.Contains(cls, "crossbow") || strings.Contains(cls, "quartersta") ||
+		strings.Contains(cls, "staff") || strings.Contains(cls, "staves") ||
+		strings.Contains(cls, "wand") || strings.Contains(cls, "sceptre") ||
+		strings.Contains(cls, "dagger") || strings.Contains(cls, "claw") ||
+		strings.Contains(cls, "spear") || strings.Contains(cls, "flail") ||
+		strings.Contains(cls, "quiver"):
+		return GearGroupWeapon
+	default:
+		return GearGroupNone
+	}
 }

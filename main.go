@@ -28,6 +28,8 @@ var frontendAssets embed.FS
 const (
 	eventTooltipUpdate = "tooltip:update"
 	eventTooltipHide   = "tooltip:hide"
+	eventGearUpdate    = "gear:update"
+	eventGearHide      = "gear:hide"
 	eventStatusUpdate  = "status:update"
 )
 
@@ -68,9 +70,21 @@ func (b *OverlayBindings) Status() statusPayload {
 	}
 }
 
+// CloseGearPanel hides the Gear Check Panel and restores focus to Path of Exile 2 when requested.
+func (b *OverlayBindings) CloseGearPanel(restoreFocus bool) {
+	if err := b.svc.CloseGearPanel(restoreFocus); err != nil {
+		log.Printf("close gear panel: %v", err)
+	}
+}
+
 type wailsDesktop struct {
 	mu            sync.Mutex
 	tooltipWindow *application.WebviewWindow
+	gearWindow    *application.WebviewWindow
+}
+
+func (d *wailsDesktop) ForegroundWindow() uintptr {
+	return win32.ForegroundWindow()
 }
 
 func (d *wailsDesktop) CursorPos() (overlay.Point, error) {
@@ -128,6 +142,47 @@ func (d *wailsDesktop) HideTooltip() error {
 		if hwnd := uintptr(win.NativeWindow()); hwnd != 0 {
 			_ = win32.HideWindow(hwnd)
 			return
+		}
+		win.Hide()
+	})
+	return nil
+}
+
+func (d *wailsDesktop) ShowGearPanel(pos overlay.Point, size overlay.Size, payload overlay.GearCheckPayload) error {
+	d.mu.Lock()
+	win := d.gearWindow
+	d.mu.Unlock()
+	if win == nil {
+		return fmt.Errorf("gear check window not initialized")
+	}
+
+	application.InvokeAsync(func() {
+		win.EmitEvent(eventGearUpdate, payload)
+		win.SetPhysicalBounds(application.Rect{
+			X:      pos.X,
+			Y:      pos.Y,
+			Width:  size.Width,
+			Height: size.Height,
+		})
+		win.Show()
+		win.Focus()
+	})
+	return nil
+}
+
+func (d *wailsDesktop) HideGearPanel(restoreHWND uintptr) error {
+	d.mu.Lock()
+	win := d.gearWindow
+	d.mu.Unlock()
+	if win == nil {
+		return nil
+	}
+	application.InvokeAsync(func() {
+		win.EmitEvent(eventGearHide)
+		// Restore foreground focus BEFORE hiding so Windows does not transfer foreground ownership
+		// to an unrelated background window and lock out SetForegroundWindow.
+		if restoreHWND != 0 {
+			_ = win32.RestoreForegroundWindow(restoreHWND)
 		}
 		win.Hide()
 	})
@@ -219,6 +274,34 @@ func main() {
 	})
 	desktop.mu.Lock()
 	desktop.tooltipWindow = tooltipWin
+	desktop.mu.Unlock()
+
+	// Step 3b: Create the separate interactive Gear Check Panel window (hidden until Rare/Magic gear is checked).
+	gearWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:          "gear-check-panel",
+		Title:         "Gear Check",
+		Width:         cfg.GearPanelWidth,
+		Height:        cfg.GearPanelHeight,
+		Frameless:     true,
+		AlwaysOnTop:   true,
+		Hidden:        true,
+		DisableResize: false,
+		URL:           "/?view=gear",
+		Windows: application.WindowsWindow{
+			HiddenOnTaskbar: true,
+		},
+	})
+	gearWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		e.Cancel()
+		_ = svc.CloseGearPanel(true)
+	})
+	gearWin.OnWindowEvent(events.Windows.WindowInactive, func(*application.WindowEvent) {
+		// Use WindowInactive (not WindowLostFocus, which also fires on WM_KILLFOCUS into WebView2)
+		// so clicking outside closes the panel without closing on internal checkbox/input clicks.
+		_ = svc.CloseGearPanel(false)
+	})
+	desktop.mu.Lock()
+	desktop.gearWindow = gearWin
 	desktop.mu.Unlock()
 
 	// Step 4: Create the hidden Settings placeholder window (hides back to tray on close).

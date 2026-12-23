@@ -20,6 +20,8 @@ function createFakeBridge() {
         onHide = null;
       };
     },
+    onGearUpdate: () => () => {},
+    onGearHide: () => () => {},
     onStatusUpdate() {
       return () => {};
     },
@@ -33,6 +35,7 @@ function createFakeBridge() {
         configPath: "",
       };
     },
+    async closeGearPanel() {},
   };
 
   return {

@@ -217,23 +217,79 @@ type showCall struct {
 	payload overlay.TooltipPayload
 }
 
+type gearShowCall struct {
+	pos     overlay.Point
+	size    overlay.Size
+	payload overlay.GearCheckPayload
+}
+
 type fakeDesktop struct {
-	mu        sync.Mutex
-	cursor    overlay.Point
-	workArea  overlay.Rect
-	dpiScale  float64
-	shows     []showCall
-	hideCount int
-	hideCh    chan struct{}
+	mu             sync.Mutex
+	cursor         overlay.Point
+	workArea       overlay.Rect
+	dpiScale       float64
+	foregroundHWND uintptr
+	shows          []showCall
+	hideCount      int
+	hideCh         chan struct{}
+	gearShows      []gearShowCall
+	gearHides      []uintptr
 }
 
 func newFakeDesktop(cursor overlay.Point, workArea overlay.Rect) *fakeDesktop {
 	return &fakeDesktop{
-		cursor:   cursor,
-		workArea: workArea,
-		dpiScale: 1.0,
-		hideCh:   make(chan struct{}, 16),
+		cursor:         cursor,
+		workArea:       workArea,
+		dpiScale:       1.0,
+		foregroundHWND: 0xBEEF,
+		hideCh:         make(chan struct{}, 16),
 	}
+}
+
+func (d *fakeDesktop) ForegroundWindow() uintptr {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.foregroundHWND
+}
+
+func (d *fakeDesktop) SetForegroundWindow(hwnd uintptr) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.foregroundHWND = hwnd
+}
+
+func (d *fakeDesktop) ShowGearPanel(pos overlay.Point, size overlay.Size, payload overlay.GearCheckPayload) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.gearShows = append(d.gearShows, gearShowCall{pos: pos, size: size, payload: payload})
+	return nil
+}
+
+func (d *fakeDesktop) HideGearPanel(restoreHWND uintptr) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.gearHides = append(d.gearHides, restoreHWND)
+	return nil
+}
+
+func (d *fakeDesktop) lastGearShow() gearShowCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.gearShows[len(d.gearShows)-1]
+}
+
+func (d *fakeDesktop) gearShowCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.gearShows)
+}
+
+func (d *fakeDesktop) gearHideCalls() []uintptr {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]uintptr, len(d.gearHides))
+	copy(out, d.gearHides)
+	return out
 }
 
 func (d *fakeDesktop) CursorPos() (overlay.Point, error) {
@@ -536,10 +592,12 @@ func TestConfigPersistenceAndDefaults(t *testing.T) {
 		t.Fatalf("expected config file to exist at %s: %v", store.Path(), err)
 	}
 
-	// Saving custom settings persists across reloads, trims whitespace, and clamps unsafe values.
+	// Saving custom settings persists across reloads, trims whitespace, preserves explicit 0% tolerance, and clamps unsafe values.
 	cfg.UnifiedHotkey = " Alt+D "
 	cfg.League = " Dawn of the Hunt "
 	cfg.DisplayCurrency = "divine"
+	cfg.ModTolerancePercent = 0
+	cfg.ModToleranceMode = "symmetric"
 	cfg.TooltipTimeoutMs = 2500
 	cfg.TooltipDismissRadiusPx = 10 // below minimum; should clamp on save/load
 	if err := store.Save(cfg); err != nil {
@@ -553,8 +611,25 @@ func TestConfigPersistenceAndDefaults(t *testing.T) {
 	if reloaded.UnifiedHotkey != "Alt+D" || reloaded.League != "Dawn of the Hunt" || reloaded.DisplayCurrency != "divine" {
 		t.Fatalf("unexpected reloaded config: %+v", reloaded)
 	}
+	if reloaded.ModTolerancePercent != 0 || reloaded.ModToleranceMode != "symmetric" {
+		t.Fatalf("expected explicit 0%% symmetric tolerance preserved, got pct=%v mode=%q", reloaded.ModTolerancePercent, reloaded.ModToleranceMode)
+	}
 	if reloaded.TooltipDismissRadiusPx < 20 {
 		t.Fatalf("expected dismiss radius to clamp >= 20, got %d", reloaded.TooltipDismissRadiusPx)
+	}
+
+	// Out-of-range tolerance clamps cleanly to [0, 50]%.
+	cfg.ModTolerancePercent = 99
+	cfg.ModToleranceMode = "bogus"
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save clamped tolerance: %v", err)
+	}
+	clamped, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load clamped tolerance: %v", err)
+	}
+	if clamped.ModTolerancePercent != 50 || clamped.ModToleranceMode != "min" {
+		t.Fatalf("expected tolerance clamped to 50/min, got pct=%v mode=%q", clamped.ModTolerancePercent, clamped.ModToleranceMode)
 	}
 
 	// Malformed JSON returns an explicit error instead of silently clobbering user data.
@@ -761,13 +836,6 @@ Item Level: 82
 			name:             "Unidentified Rare drop routes to Quick Check with not-found note",
 			snapshot:         unidentifiedRareSnapshot,
 			wantTitle:        "Breach Ring",
-			wantPricePrimary: "",
-			wantNoteNonEmpty: true,
-		},
-		{
-			name:             "Identified Rare gear routes away from Quick Check catalog pricing",
-			snapshot:         identifiedRareGearSnapshot,
-			wantTitle:        "Bramble Pillar",
 			wantPricePrimary: "",
 			wantNoteNonEmpty: true,
 		},
@@ -1381,7 +1449,7 @@ Right click to engrave a Skill Gem
 		t.Fatalf("Requirements Level overwrote GemLevel: got subtitle=%q price=%q", gotGem.Subtitle, gotGem.PricePrimary)
 	}
 
-	// Case B: Identified Rare ring named "Rune Band" must route as Gear, not Rune.
+	// Case B: Identified Rare ring named "Rune Band" must route to Gear Check Panel, not Quick Check Rune.
 	cb.captureText = `Item Class: Rings
 Rarity: Rare
 Rune Band
@@ -1394,12 +1462,11 @@ Item Level: 78
 	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
 		t.Fatalf("HandleUnifiedHotkey Rune Band: %v", err)
 	}
-	gotRare := desktop.lastShow().payload
-	if gotRare.Subtitle != "Gear" || gotRare.PricePrimary != "" {
-		t.Fatalf("Rare Rune Band misclassified: got subtitle=%q price=%q note=%q", gotRare.Subtitle, gotRare.PricePrimary, gotRare.Note)
+	if desktop.gearShowCount() != 1 || desktop.lastGearShow().payload.GearGroup != "Jewellery" {
+		t.Fatalf("Rare Rune Band misrouted: gearShows=%d", desktop.gearShowCount())
 	}
 
-	// Case C: Equipment with Item Class "Rune Daggers" must route as Gear, never as Rune.
+	// Case C: Equipment with Item Class "Rune Daggers" must route to Gear Check Panel, never as Rune.
 	cb.captureText = `Item Class: Rune Daggers
 Rarity: Rare
 Blight Fang
@@ -1412,9 +1479,8 @@ Item Level: 80
 	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
 		t.Fatalf("HandleUnifiedHotkey Rune Daggers: %v", err)
 	}
-	gotDagger := desktop.lastShow().payload
-	if gotDagger.Subtitle != "Gear" || gotDagger.PricePrimary != "" {
-		t.Fatalf("Rune Daggers misclassified: got subtitle=%q price=%q note=%q", gotDagger.Subtitle, gotDagger.PricePrimary, gotDagger.Note)
+	if desktop.gearShowCount() != 2 || desktop.lastGearShow().payload.GearGroup != "Weapon" {
+		t.Fatalf("Rune Daggers misrouted: gearShows=%d group=%q", desktop.gearShowCount(), desktop.lastGearShow().payload.GearGroup)
 	}
 }
 
@@ -1681,5 +1747,504 @@ func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
 	case <-staleSyncedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for immediate startup sync on stale cache")
+	}
+}
+
+func TestGearCheckRoutesAllEightPoE2GearCategories(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cb := &fakeClipboard{captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	fixtures := []struct {
+		name      string
+		wantGroup string
+		snapshot  string
+	}{
+		{"Weapon (Rare Quarterstaff)", "Weapon", identifiedRareGearSnapshot},
+		{"Armour (Rare Body Armour)", "Armour", "Item Class: Body Armours\nRarity: Rare\nDread Coat\nExpert Hexer's Robe\n--------\nEnergy Shield: 350\n--------\nItem Level: 80\n--------\n+85 to Maximum Life\n"},
+		{"Armour (Rare Focus / Foci)", "Armour", "Item Class: Foci\nRarity: Rare\nGrim Gaze\nExpert Plumed Focus\n--------\nEnergy Shield: 180\n--------\nRequires: Level 72, 134 Int\n--------\nItem Level: 80\n--------\n+2 to Level of all Spell Skills\n"},
+		{"Jewellery (Magic Ring)", "Jewellery", "Item Class: Rings\nRarity: Magic\nSanguine Sapphire Ring of the Tempest\n--------\nItem Level: 75\n--------\n+25% to Cold Resistance (implicit)\n--------\n+60 to Maximum Life\n+35% to Lightning Resistance\n"},
+		{"Charm (Magic Charm)", "Charm", "Item Class: Charms\nRarity: Magic\nChemist's Thawing Charm of Refilling\n--------\nItem Level: 78\n--------\n20% reduced Charges used\n"},
+		{"Flask (Magic Life Flask)", "Flask", "Item Class: Life Flasks\nRarity: Magic\nBubbling Ultimate Life Flask of the Alchemist\n--------\nItem Level: 81\n--------\n25% increased Amount Recovered\n"},
+		{"Jewel (Rare Jewel)", "Jewel", "Item Class: Jewels\nRarity: Rare\nMaelstrom Heart\nSapphire\n--------\nItem Level: 80\n--------\n14% increased Maximum Energy Shield\n+12% to All Elemental Resistances\n"},
+		{"Waystone (Rare Waystone)", "Waystone", "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\n--------\nItem Level: 82\n--------\nMonsters deal 35% extra Physical Damage as Cold\n"},
+		{"Precursor Tablet (Magic Tablet)", "Precursor Tablet", "Item Class: Tablet\nRarity: Magic\nBountiful Breach Precursor Tablet of the Hoard\n--------\nItem Level: 80\n--------\n12% increased Quantity of Items found in your Maps\n"},
+	}
+
+	for _, fx := range fixtures {
+		t.Run(fx.name, func(t *testing.T) {
+			cb.captureText = fx.snapshot
+			if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+				t.Fatalf("HandleUnifiedHotkey: %v", err)
+			}
+			got := desktop.lastGearShow().payload
+			if got.GearGroup != fx.wantGroup {
+				t.Fatalf("gear group: got %q, want %q", got.GearGroup, fx.wantGroup)
+			}
+			if desktop.showCount() != 0 {
+				t.Fatalf("expected gear item not to trigger Quick Check Tooltip")
+			}
+		})
+	}
+}
+
+func TestGearCheckParsesAdvancedModsHybridsSocketedAndCtrlCFallback(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cfg, _ := store.Load()
+	cfg.ModTolerancePercent = 5
+	cfg.ModToleranceMode = "min"
+	_ = store.Save(cfg)
+
+	cb := &fakeClipboard{captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Ctrl+Alt+C advanced snapshot with Implicit, Enchant, Fractured, Hybrid Prefix, Suffix, and Socketed Runes.
+	cb.captureText = `Item Class: Body Armours
+Rarity: Rare
+Viper Shell
+Expert Studded Vest
+--------
+Quality: +20% (augmented)
+Evasion Rating: 892 (augmented)
+--------
+Sockets: S S
+--------
+Requirements:
+Level: 72
+--------
+Item Level: 82
+--------
+{ Enchant Modifier }
++15 to Spirit (enchant)
+--------
+{ Implicit Modifier }
++25(20-30) to Maximum Life (implicit)
+--------
+{ Rune Modifier }
+20% increased Armour, Evasion and Energy Shield (rune)
+--------
+{ Fractured Prefix Modifier "Vigorous" (Tier: 1) }
++110(100-119) to Maximum Life (fractured)
+{ Prefix Modifier "Phantom's" (Tier: 2) }
+20(18-24)% increased Evasion Rating
++15(12-18) to Stun Threshold
+{ Suffix Modifier "of the Tempest" (Tier: 2) }
++40(36-41)% to Lightning Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey advanced armour: %v", err)
+	}
+
+	got := desktop.lastGearShow().payload
+	if got.ItemLevel != 82 || got.Sockets != 2 || got.Quality != 20 || got.Corrupted {
+		t.Fatalf("unexpected metadata: iLvl=%d sockets=%d qual=%d corrupted=%v", got.ItemLevel, got.Sockets, got.Quality, got.Corrupted)
+	}
+	if got.DefaultCorruptedFilter != "no" {
+		t.Fatalf("expected DefaultCorruptedFilter='no' for uncorrupted armour, got %q", got.DefaultCorruptedFilter)
+	}
+
+	// Normalized Evasion: 892 * (1.20/1.20) * (1.20/1.40) = 764.57 -> 765 (Socketed 20% rune excluded).
+	if !got.NormalizedStats.HasArmourStats || got.NormalizedStats.Evasion != 765 {
+		t.Fatalf("expected Normalized Evasion=765 (excl. rune), got %+v", got.NormalizedStats)
+	}
+
+	// Verify Socketed Mod separated and unchecked by default.
+	if len(got.SocketedMods) != 1 || got.SocketedMods[0].Checked || got.SocketedMods[0].Text != "20% increased Armour, Evasion and Energy Shield" {
+		t.Fatalf("unexpected socketed mods: %+v", got.SocketedMods)
+	}
+
+	// Verify 5 native mods: Enchant, Implicit, Fractured T1, 2 Hybrid Prefix T2 lines, Suffix T2.
+	if len(got.NativeMods) != 6 {
+		t.Fatalf("expected 6 native mod lines (including 2 split hybrid lines), got %d: %+v", len(got.NativeMods), got.NativeMods)
+	}
+	for _, m := range got.NativeMods {
+		if m.Checked {
+			t.Fatalf("mod %q must default to unchecked so Trade2 is never auto-queried", m.Text)
+		}
+	}
+
+	// Check hybrid split on indices 3 & 4 ("Phantom's", Prefix, Tier 2, IsHybrid=true).
+	if !got.NativeMods[3].IsHybrid || !got.NativeMods[4].IsHybrid || got.NativeMods[3].Tier != 2 || got.NativeMods[3].Affix != "Prefix" {
+		t.Fatalf("hybrid modifier not split properly: %+v / %+v", got.NativeMods[3], got.NativeMods[4])
+	}
+
+	// Check Mod Roll Tolerance (5% min-only) on +40% Lightning Resistance -> Min=38, Max=nil.
+	resMod := got.NativeMods[5]
+	if resMod.Affix != "Suffix" || resMod.Tier != 2 || resMod.Min == nil || *resMod.Min != 38 || resMod.Max != nil {
+		t.Fatalf("unexpected Lightning Res mod/tolerance: %+v", resMod)
+	}
+
+	// Plain Ctrl+C fallback (no "{ ... }" headers) still separates (rune) and (implicit) mods cleanly.
+	cb.captureText = `Item Class: Rings
+Rarity: Rare
+Storm Coil
+Topaz Ring
+--------
+Item Level: 79
+--------
++28% to Lightning Resistance (implicit)
+--------
++80 to Maximum Life
++36% to Fire Resistance
++12% to Cold Resistance (rune)
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey plain Ctrl+C fallback: %v", err)
+	}
+	plain := desktop.lastGearShow().payload
+	if len(plain.NativeMods) != 3 || len(plain.SocketedMods) != 1 {
+		t.Fatalf("Ctrl+C fallback mismatch: native=%d socketed=%d", len(plain.NativeMods), len(plain.SocketedMods))
+	}
+
+	// Real PoE2 Crossbow & Wand metadata (Requires:, Reload Time:, Grants Skill:) must not leak into modifiers.
+	cb.captureText = `Item Class: Crossbows
+Rarity: Rare
+Dread Volley
+Expert Bombard Crossbow
+--------
+Physical Damage: 120-200
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.60
+Reload Time: 0.80 seconds
+--------
+Requires: Level 67, 89 Str, 89 Dex
+--------
+Item Level: 80
+--------
++32% to Cold Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Crossbow: %v", err)
+	}
+	xbow := desktop.lastGearShow().payload
+	if len(xbow.NativeMods) != 1 || xbow.NativeMods[0].Text != "+32% to Cold Resistance" {
+		t.Fatalf("Crossbow metadata leaked into NativeMods: %+v", xbow.NativeMods)
+	}
+
+	cb.captureText = `Item Class: Wands
+Rarity: Rare
+Gloom Spire
+Siphoning Wand
+--------
+Requires: Level 61, 112 Int
+--------
+Grants Skill: Level 18 Power Siphon
+--------
+Item Level: 79
+--------
++4 to Level of all Lightning Spell Skills
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Wand: %v", err)
+	}
+	wand := desktop.lastGearShow().payload
+	if len(wand.NativeMods) != 1 || wand.NativeMods[0].Text != "+4 to Level of all Lightning Spell Skills" {
+		t.Fatalf("Wand metadata leaked into NativeMods: %+v", wand.NativeMods)
+	}
+
+	// Quality Flask & Charm property lines (Recovers / Consumes / Lasts / Used when) must not leak into modifiers.
+	cb.captureText = `Item Class: Life Flasks
+Rarity: Magic
+Bubbling Ultimate Life Flask of the Alchemist
+--------
+Quality: +20% (augmented)
+Recovers 1104 (augmented) Life over 3 Seconds
+Consumes 10 of 75 Charges on use
+Currently has 75 Charges
+--------
+Requires: Level 60
+--------
+Item Level: 81
+--------
+25% increased Amount Recovered
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quality Flask: %v", err)
+	}
+	flask := desktop.lastGearShow().payload
+	if len(flask.NativeMods) != 1 || flask.NativeMods[0].Text != "25% increased Amount Recovered" {
+		t.Fatalf("Quality Flask property lines leaked into NativeMods: %+v", flask.NativeMods)
+	}
+
+	cb.captureText = `Item Class: Charms
+Rarity: Magic
+Chemist's Thawing Charm of Refilling
+--------
+Quality: +20% (augmented)
+Lasts 3.60 (augmented) Seconds
+Consumes 40 of 80 Charges on use
+Used when you become Frozen
+--------
+Item Level: 79
+--------
+20% reduced Charges used
+--------
+Used automatically when condition is met. Can only hold charges while in belt. Refill at Wells or by killing monsters.
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quality Charm: %v", err)
+	}
+	charm := desktop.lastGearShow().payload
+	if len(charm.NativeMods) != 1 || charm.NativeMods[0].Text != "20% reduced Charges used" {
+		t.Fatalf("Quality Charm property/footer lines leaked into NativeMods: %+v", charm.NativeMods)
+	}
+
+	// Time-Lost Jewel "Radius: Medium" section must not leak into modifiers.
+	cb.captureText = `Item Class: Jewels
+Rarity: Rare
+Maelstrom Heart
+Time-Lost Sapphire
+--------
+Radius: Medium
+--------
+Item Level: 81
+--------
+14% increased Maximum Energy Shield
+--------
+Place into an allocated Jewel Socket on the Passive Skill Tree.
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Time-Lost Jewel: %v", err)
+	}
+	jewel := desktop.lastGearShow().payload
+	if len(jewel.NativeMods) != 1 || jewel.NativeMods[0].Text != "14% increased Maximum Energy Shield" {
+		t.Fatalf("Time-Lost Jewel Radius/footer leaked into NativeMods: %+v", jewel.NativeMods)
+	}
+
+	// Catalysed Ring ("Quality (Life Modifiers): +20% (augmented)") must not leak into modifiers.
+	cb.captureText = `Item Class: Rings
+Rarity: Rare
+Blood Loop
+Ruby Ring
+--------
+Quality (Life Modifiers): +20% (augmented)
+--------
+Item Level: 81
+--------
++24% to Fire Resistance (implicit)
+--------
++95 to Maximum Life
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Catalysed Ring: %v", err)
+	}
+	ring := desktop.lastGearShow().payload
+	if len(ring.NativeMods) != 2 {
+		t.Fatalf("Catalysed Quality line leaked into NativeMods: %+v", ring.NativeMods)
+	}
+}
+
+func TestGearCheckWeaponNormalizedDPSCorruptedDefaultAndFocusReturn(t *testing.T) {
+	store, _ := config.NewStore(t.TempDir())
+	cfg, _ := store.Load()
+	cfg.ModTolerancePercent = 5
+	cfg.ModToleranceMode = "symmetric"
+	_ = store.Save(cfg)
+
+	cb := &fakeClipboard{captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+	desktop.SetForegroundWindow(0xBEEF)
+
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Uncorrupted 0% Quality weapon with 100% native phys + 20% Iron Rune + 1-20 Lightning Rune.
+	// Base phys = 100 -> displayed = 100 * 1.0 * 2.2 = 220; normalized @ 20% Q excl. rune = 100 * 1.2 * 2.0 = 240 -> pDPS = 360.0.
+	// Displayed elem avg = 75, minus rune avg 10.5 = 64.5 -> eDPS = 96.75 (~96.8), TotalDPS = 456.8.
+	cb.captureText = `Item Class: Quarterstaves
+Rarity: Rare
+Bramble Pillar
+Gothic Quarterstaff
+--------
+Physical Damage: 220-220 (augmented)
+Elemental Damage: 50-100 (augmented)
+Attacks per Second: 1.50
+--------
+Sockets: S S
+--------
+Item Level: 81
+--------
+20% increased Physical Damage (rune)
+Adds 1 to 20 Lightning Damage (rune)
+--------
+{ Prefix Modifier "Merciless" (Tier: 1) }
+100% increased Physical Damage
+{ Suffix Modifier "of the Tempest" (Tier: 2) }
++40% to Lightning Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey weapon: %v", err)
+	}
+
+	got := desktop.lastGearShow().payload
+	if !got.NormalizedStats.HasWeaponStats || got.NormalizedStats.PDPS != 360.0 || got.NormalizedStats.EDPS != 96.8 || got.NormalizedStats.TotalDPS != 456.8 {
+		t.Fatalf("unexpected weapon Normalized Gear Stats: %+v", got.NormalizedStats)
+	}
+
+	// Symmetric +/-5% tolerance on +40% Lightning Res -> Min=38, Max=42.
+	resMod := got.NativeMods[1]
+	if resMod.Min == nil || *resMod.Min != 38 || resMod.Max == nil || *resMod.Max != 42 {
+		t.Fatalf("expected symmetric bounds [38, 42], got min=%v max=%v", resMod.Min, resMod.Max)
+	}
+
+	// Re-triggering hotkey while Gear Check Panel is already open (foreground is panel 0xCAFE)
+	// must preserve the original PoE2 HWND (0xBEEF) for focus return.
+	desktop.SetForegroundWindow(0xCAFE)
+	cb.captureText = `Item Class: Body Armours
+Rarity: Rare
+Blight Shroud
+Expert Robe
+--------
+Quality: +10% (augmented)
+Energy Shield: 220 (augmented)
+--------
+Item Level: 80
+--------
++50 to Maximum Life
+--------
+Corrupted
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey corrupted armour: %v", err)
+	}
+	corrupted := desktop.lastGearShow().payload
+	if !corrupted.Corrupted || corrupted.DefaultCorruptedFilter != "any" {
+		t.Fatalf("expected corrupted gear to default Corrupted filter to 'any', got corrupted=%v filter=%q", corrupted.Corrupted, corrupted.DefaultCorruptedFilter)
+	}
+	// Corrupted item keeps its 10% quality instead of pretending it can be raised to 20%.
+	if corrupted.NormalizedStats.EnergyShield != 220 {
+		t.Fatalf("corrupted armour quality should not be raised to 20%%: got ES=%d, want 220", corrupted.NormalizedStats.EnergyShield)
+	}
+
+	// Closing with restoreFocus=true (Esc / close button) returns focus to original PoE2 HWND 0xBEEF.
+	if err := svc.CloseGearPanel(true); err != nil {
+		t.Fatalf("CloseGearPanel(true): %v", err)
+	}
+	if svc.IsGearPanelOpen() {
+		t.Fatal("expected Gear Check Panel closed")
+	}
+	hides := desktop.gearHideCalls()
+	if len(hides) != 1 || hides[0] != 0xBEEF {
+		t.Fatalf("expected HideGearPanel(0xBEEF), got %v", hides)
+	}
+
+	// Open again and close with restoreFocus=false (clicking outside) -> passes 0 so focus isn't yanked.
+	desktop.SetForegroundWindow(0xBEEF)
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("re-open Gear Check: %v", err)
+	}
+	if err := svc.CloseGearPanel(false); err != nil {
+		t.Fatalf("CloseGearPanel(false): %v", err)
+	}
+	hides = desktop.gearHideCalls()
+	if len(hides) != 2 || hides[1] != 0 {
+		t.Fatalf("expected HideGearPanel(0) on click-outside dismiss, got %v", hides)
+	}
+
+	// Non-local ES Recharge Rate mod must NOT inflate local % increased Energy Shield when stripping a Rune:
+	// Base ES=400, Quality=+20%, Native 100% inc ES + 20% Iron Rune -> displayed 400*1.2*2.2 = 1056;
+	// Normalized ES excl. rune = 1056 * (2.0/2.2) = 960 (NOT 972 from counting 30% ES Recharge Rate).
+	cb.captureText = `Item Class: Body Armours
+Rarity: Rare
+Aegis Shroud
+Expert Hexer's Robe
+--------
+Quality: +20% (augmented)
+Energy Shield: 1056 (augmented)
+--------
+Item Level: 81
+--------
+20% increased Armour, Evasion and Energy Shield (rune)
+--------
+100% increased Energy Shield
+30% increased Energy Shield Recharge Rate
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey ES recharge armour: %v", err)
+	}
+	if es := desktop.lastGearShow().payload.NormalizedStats.EnergyShield; es != 960 {
+		t.Fatalf("non-local ES Recharge Rate skewed Normalized ES: got %d, want 960", es)
+	}
+
+	// Weapon with flat physical rune + attack speed rune + non-local ally AS mod + spell-only flat rune:
+	// Non-local "Allies in your Presence have 20% increased Attack Speed" and "Adds 5 to 15 Cold Damage to Spells (rune)"
+	// must NOT affect local APS or local eDPS normalization.
+	// Base phys=90 + flat phys rune avg 10 = 100; Quality=+20%, no inc phys -> displayed phys=120;
+	// Base APS=1.0, native 20% inc AS + 10% AS rune -> displayed APS=1.30;
+	// Displayed elem 50-50 (avg 50) must stay untouched by the spell-only Cold rune -> eDPS = 50 * 1.20 = 60.0;
+	// Normalized excl. runes: phys avg = (120/1.2 - 10)*1.2 = 108, APS = 1.30*(1.2/1.3) = 1.20 -> pDPS = 129.6, total = 189.6.
+	cb.captureText = `Item Class: One Hand Maces
+Rarity: Rare
+Iron Crag
+Expert Warhammer
+--------
+Quality: +20% (augmented)
+Physical Damage: 120-120 (augmented)
+Elemental Damage: 50-50 (augmented)
+Attacks per Second: 1.30 (augmented)
+--------
+Item Level: 80
+--------
+Adds 5 to 15 Physical Damage (rune)
+Adds 5 to 15 Cold Damage to Spells (rune)
+10% increased Attack Speed (rune)
+--------
+20% increased Attack Speed
+Allies in your Presence have 20% increased Attack Speed
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey flat phys + AS rune weapon: %v", err)
+	}
+	if gotWep := desktop.lastGearShow().payload.NormalizedStats; gotWep.PDPS != 129.6 || gotWep.EDPS != 60.0 || gotWep.TotalDPS != 189.6 {
+		t.Fatalf("flat phys / AS / spell rune normalization wrong: got %+v, want pDPS=129.6 eDPS=60.0 total=189.6", gotWep)
+	}
+
+	// PoE2 split elemental weapon lines (Fire Damage / Cold Damage / Lightning Damage) compute eDPS and do not leak into mods.
+	cb.captureText = `Item Class: Bows
+Rarity: Rare
+Tempest String
+Expert Dualstring Bow
+--------
+Fire Damage: 20-40 (augmented)
+Lightning Damage: 10-50 (augmented)
+Attacks per Second: 1.50
+--------
+Item Level: 81
+--------
++30% to Fire Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey split elemental weapon: %v", err)
+	}
+	splitElem := desktop.lastGearShow().payload
+	// Fire avg = 30, Lightning avg = 30 -> total elem avg = 60 -> eDPS = 60 * 1.50 = 90.0.
+	if !splitElem.NormalizedStats.HasWeaponStats || splitElem.NormalizedStats.EDPS != 90.0 || splitElem.NormalizedStats.TotalDPS != 90.0 {
+		t.Fatalf("split elemental weapon eDPS mismatch: got %+v, want eDPS=90.0", splitElem.NormalizedStats)
+	}
+	if len(splitElem.NativeMods) != 1 || splitElem.NativeMods[0].Text != "+30% to Fire Resistance" {
+		t.Fatalf("split elemental weapon lines leaked into NativeMods: %+v", splitElem.NativeMods)
+	}
+
+	// Triggering Quick Check on a currency drop while Gear Check Panel is open must close the panel.
+	cb.captureText = divineOrbSnapshot
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quick Check over open Gear Panel: %v", err)
+	}
+	if svc.IsGearPanelOpen() || !svc.IsTooltipVisible() {
+		t.Fatalf("expected Gear Check Panel closed when Quick Check Tooltip opened (gearOpen=%v tooltipVisible=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
 	}
 }

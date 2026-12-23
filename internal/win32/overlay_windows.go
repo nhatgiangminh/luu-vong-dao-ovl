@@ -22,6 +22,9 @@ var (
 	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
 	procSetWindowPos               = user32.NewProc("SetWindowPos")
 	procShowWindow                 = user32.NewProc("ShowWindow")
+	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
+	procSetForegroundWindow        = user32.NewProc("SetForegroundWindow")
+	procIsWindow                   = user32.NewProc("IsWindow")
 	procGetCursorPos               = user32.NewProc("GetCursorPos")
 	procMonitorFromPoint           = user32.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW            = user32.NewProc("GetMonitorInfoW")
@@ -184,6 +187,26 @@ func HideWindow(hwnd uintptr) error {
 		return nil
 	}
 	procShowWindow.Call(hwnd, swHide)
+	return nil
+}
+
+// ForegroundWindow returns the HWND currently holding user focus (typically Path of Exile 2).
+func ForegroundWindow() uintptr {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	return hwnd
+}
+
+// RestoreForegroundWindow returns keyboard/mouse focus to a previously captured HWND
+// if it still exists (used when closing the interactive Gear Check Panel).
+func RestoreForegroundWindow(hwnd uintptr) error {
+	if hwnd == 0 {
+		return nil
+	}
+	valid, _, _ := procIsWindow.Call(hwnd)
+	if valid == 0 {
+		return nil
+	}
+	procSetForegroundWindow.Call(hwnd)
 	return nil
 }
 
