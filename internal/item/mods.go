@@ -327,6 +327,7 @@ func isNonModifierSection(lines []string) bool {
 		strings.HasPrefix(first, "Right click ") || strings.HasPrefix(first, "Can be used in ") ||
 		strings.HasPrefix(first, "Travel to ") || strings.HasPrefix(first, "Recovers ") ||
 		strings.HasPrefix(first, "Consumes ") || strings.HasPrefix(first, "Used when ") ||
+		strings.HasPrefix(first, "Used automatically ") || strings.HasPrefix(first, "Radius:") ||
 		strings.HasPrefix(first, "Lasts ") || strings.HasPrefix(first, "Waystone Tier:") ||
 		strings.HasPrefix(first, "Area Level:") || strings.HasPrefix(first, "Monster Level:") ||
 		strings.HasPrefix(first, "Limited to:") {
@@ -355,8 +356,8 @@ func isMetadataLine(line string) bool {
 		"Waystone Tier:", "Waystone Drop Chance:", "Monster Pack Size:",
 		"Magic Monsters:", "Rare Monsters:", "Item Rarity:", "Item Quantity:",
 		"Remaining Uses:", "Charm Slots:", "Charges:", "Currently has ",
-		"Recovers ", "Consumes ", "Used when ", "Lasts ",
-		"Note:",
+		"Recovers ", "Consumes ", "Used when ", "Used automatically ", "Lasts ",
+		"Radius:", "Note:",
 	}
 	for _, p := range prefixes {
 		if strings.HasPrefix(line, p) {

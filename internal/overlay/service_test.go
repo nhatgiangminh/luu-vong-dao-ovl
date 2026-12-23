@@ -1989,13 +1989,37 @@ Used when you become Frozen
 Item Level: 79
 --------
 20% reduced Charges used
+--------
+Used automatically when condition is met. Can only hold charges while in belt. Refill at Wells or by killing monsters.
 `
 	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
 		t.Fatalf("HandleUnifiedHotkey Quality Charm: %v", err)
 	}
 	charm := desktop.lastGearShow().payload
 	if len(charm.NativeMods) != 1 || charm.NativeMods[0].Text != "20% reduced Charges used" {
-		t.Fatalf("Quality Charm property lines leaked into NativeMods: %+v", charm.NativeMods)
+		t.Fatalf("Quality Charm property/footer lines leaked into NativeMods: %+v", charm.NativeMods)
+	}
+
+	// Time-Lost Jewel "Radius: Medium" section must not leak into modifiers.
+	cb.captureText = `Item Class: Jewels
+Rarity: Rare
+Maelstrom Heart
+Time-Lost Sapphire
+--------
+Radius: Medium
+--------
+Item Level: 81
+--------
+14% increased Maximum Energy Shield
+--------
+Place into an allocated Jewel Socket on the Passive Skill Tree.
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Time-Lost Jewel: %v", err)
+	}
+	jewel := desktop.lastGearShow().payload
+	if len(jewel.NativeMods) != 1 || jewel.NativeMods[0].Text != "14% increased Maximum Energy Shield" {
+		t.Fatalf("Time-Lost Jewel Radius/footer leaked into NativeMods: %+v", jewel.NativeMods)
 	}
 
 	// Catalysed Ring ("Quality (Life Modifiers): +20% (augmented)") must not leak into modifiers.
