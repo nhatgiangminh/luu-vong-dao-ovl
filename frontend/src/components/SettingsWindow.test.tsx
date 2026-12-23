@@ -301,10 +301,20 @@ describe("SettingsWindow", () => {
     );
     expect(fake.updateSettings).not.toHaveBeenCalled();
 
-    // Clear conflict, pick Alt+D -> backend OS conflict error is surfaced cleanly.
-    fireEvent.click(
-      screen.getByRole("button", { name: enStrings.hotkeys.clearButton })
-    );
+    // Clicking Clear while Quick Check field is recording exits recording mode and restores OS hotkeys.
+    await act(async () => {
+      fireEvent.click(rebindButtons[1]);
+    });
+    expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(true);
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: enStrings.hotkeys.clearButton })
+      );
+    });
+    expect(screen.getByLabelText(enStrings.hotkeys.quickCheckLabel)).toHaveValue("");
+    expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(false);
+
+    // Pick Alt+D -> backend OS conflict error is surfaced cleanly.
     fireEvent.change(screen.getByLabelText(enStrings.hotkeys.unifiedLabel), {
       target: { value: "Alt+D" },
     });

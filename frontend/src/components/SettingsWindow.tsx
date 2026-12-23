@@ -493,7 +493,12 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
                   {form.quickCheckHotkey && (
                     <button
                       type="button"
-                      onClick={() => patchForm({ quickCheckHotkey: "" })}
+                      onClick={() => {
+                        if (recordingField === "quickCheckHotkey") {
+                          setRecordingField(null);
+                        }
+                        patchForm({ quickCheckHotkey: "" });
+                      }}
                       className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
                     >
                       {strings.hotkeys.clearButton}
