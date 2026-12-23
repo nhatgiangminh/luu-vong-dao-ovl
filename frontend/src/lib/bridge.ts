@@ -69,9 +69,13 @@ export interface TradeLeague {
 export interface OverlayStatus {
   paused: boolean;
   unifiedHotkey: string;
+  quickCheckHotkey?: string;
   league: string;
   leagues?: TradeLeague[];
-  displayCurrency: string;
+  displayCurrency: "auto" | "chaos" | "exalted" | "divine";
+  modTolerancePercent: number;
+  modToleranceMode: "min" | "symmetric";
+  catalogRefreshMinutes: number;
   catalogEntries: number;
   catalogSource?: string;
   catalogUpdatedAt?: string;
@@ -80,6 +84,16 @@ export interface OverlayStatus {
   tradeUpdatedAt?: string;
   tradeSessionRequired?: boolean;
   configPath: string;
+}
+
+export interface SettingsUpdate {
+  unifiedHotkey: string;
+  quickCheckHotkey: string;
+  league: string;
+  modTolerancePercent: number;
+  modToleranceMode: "min" | "symmetric";
+  displayCurrency: "auto" | "chaos" | "exalted" | "divine";
+  catalogRefreshMinutes: number;
 }
 
 export interface BoundFilter {
@@ -160,7 +174,9 @@ export interface OverlayBridge {
   closeGearPanel(restoreFocus: boolean): Promise<void>;
   openTradeBrowser(): Promise<void>;
   syncTradeMetadata(): Promise<void>;
-  setLeague(league: string): Promise<void>;
+  refreshCatalog(): Promise<void>;
+  setHotkeySuspended(suspended: boolean): Promise<void>;
+  updateSettings(update: SettingsUpdate): Promise<OverlayStatus>;
   searchGear(req: GearSearchRequest): Promise<ListingSummary>;
   openTradeWebURL(url: string): Promise<void>;
 }
@@ -216,8 +232,17 @@ export function createWailsBridge(): OverlayBridge {
     async syncTradeMetadata() {
       await Call.ByName("main.OverlayBindings.SyncTradeMetadata");
     },
-    async setLeague(league: string) {
-      await Call.ByName("main.OverlayBindings.SetLeague", league);
+    async refreshCatalog() {
+      await Call.ByName("main.OverlayBindings.RefreshCatalog");
+    },
+    async setHotkeySuspended(suspended: boolean) {
+      await Call.ByName("main.OverlayBindings.SetHotkeySuspended", suspended);
+    },
+    async updateSettings(update: SettingsUpdate) {
+      return Call.ByName(
+        "main.OverlayBindings.UpdateSettings",
+        update
+      ) as Promise<OverlayStatus>;
     },
     async searchGear(req: GearSearchRequest) {
       return Call.ByName(

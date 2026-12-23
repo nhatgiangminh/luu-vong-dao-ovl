@@ -129,6 +129,29 @@ type Desktop interface {
 	OpenExternalURL(rawURL string) error
 }
 
+// HotkeyRegistrar manages OS-level global shortcut registration for live hotkey rebinding.
+type HotkeyRegistrar interface {
+	Register(accelerator string, onTrigger func()) error
+	Unregister(accelerator string) error
+}
+
+// SettingsUpdate captures user-editable preferences submitted from the Settings window.
+type SettingsUpdate struct {
+	UnifiedHotkey         string  `json:"unifiedHotkey"`
+	QuickCheckHotkey      string  `json:"quickCheckHotkey"`
+	League                string  `json:"league"`
+	ModTolerancePercent   float64 `json:"modTolerancePercent"`
+	ModToleranceMode      string  `json:"modToleranceMode"`
+	DisplayCurrency       string  `json:"displayCurrency"`
+	CatalogRefreshMinutes int     `json:"catalogRefreshMinutes"`
+}
+
+// SettingsUpdateResult reports the persisted config and whether active League changed.
+type SettingsUpdateResult struct {
+	Config        config.Config `json:"config"`
+	LeagueChanged bool          `json:"leagueChanged"`
+}
+
 // Timer is a stoppable one-shot timer used for tooltip auto-dismiss.
 type Timer interface {
 	C() <-chan time.Time
@@ -181,18 +204,25 @@ type Service struct {
 	queryCache   *trade.QueryCache
 
 	captureMu sync.Mutex
-	configMu  sync.Mutex // serializes persisted config mutations (e.g. SetLeague)
+	configMu  sync.Mutex // serializes persisted config mutations and live hotkey swaps
 	displayMu sync.Mutex // always acquired before mu to serialize ShowTooltip and HideTooltip
 
 	mu                   sync.Mutex
 	cfg                  config.Config
 	paused               bool
+	hotkeysSuspended     bool
 	closed               bool
 	visible              bool
 	gearOpen             bool
 	gearPrevHWND         uintptr
 	tradeSessionRequired bool
 	secondaryValuator    trade.SecondaryValuationProvider
+	hotkeys              HotkeyRegistrar
+	onUnifiedTrigger     func()
+	onQuickCheckTrigger  func()
+	registeredUnified    string
+	registeredQuick      string
+	syncResetCh          chan struct{}
 	generation           uint64
 	cancelWatch          context.CancelFunc
 	cancelSync           context.CancelFunc
@@ -256,6 +286,7 @@ func NewService(
 		tradeSearch:  tradeSearch,
 		tradeLimiter: tradeLimiter,
 		queryCache:   trade.NewQueryCache(trade.DefaultQueryCacheTTL, clock.Now),
+		syncResetCh:  make(chan struct{}, 1),
 		cfg:          cfg,
 	}, nil
 }
@@ -364,43 +395,6 @@ func (s *Service) TradeMetadataStatus() TradeMetadataStatus {
 		status.UpdatedAt = s.tradeMeta.UpdatedAt()
 	}
 	return status
-}
-
-// SetLeague updates the active PoE2 league, persists config.json, and switches the
-// local Price Catalog cache so both Price Catalog and Gear Check target the active league.
-func (s *Service) SetLeague(league string) error {
-	trimmed := strings.TrimSpace(league)
-	if trimmed == "" {
-		return fmt.Errorf("league name cannot be empty")
-	}
-
-	// Serialize config writes so rapid league selections cannot overwrite each other out of order.
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-
-	s.mu.Lock()
-	nextCfg := s.cfg
-	s.mu.Unlock()
-
-	if nextCfg.League == trimmed {
-		return nil
-	}
-	nextCfg.League = trimmed
-	nextCfg = nextCfg.Normalize()
-
-	if err := s.store.Save(nextCfg); err != nil {
-		return fmt.Errorf("save league config: %w", err)
-	}
-
-	s.mu.Lock()
-	s.cfg = nextCfg
-	s.mu.Unlock()
-
-	// Switch the local Price Catalog cache to the new league (clears previous league entries if uncached).
-	if s.catalog != nil {
-		_ = s.catalog.LoadCached(nextCfg.League)
-	}
-	return nil
 }
 
 // ResolveStatID maps a parsed modifier line and slot kind to its Official Trade2 stat ID in O(1) time.
@@ -572,12 +566,22 @@ func (s *Service) StartCatalogSync(parentCtx context.Context, onRefreshed func(c
 		}
 
 		ticker := s.clock.NewTicker(interval)
-		defer ticker.Stop()
+		defer func() {
+			ticker.Stop()
+		}()
 
 		for {
 			select {
 			case <-syncCtx.Done():
 				return
+			case <-s.syncResetCh:
+				// Live-apply updated CatalogRefreshMinutes without restarting the app.
+				nextInterval := time.Duration(s.Config().CatalogRefreshMinutes) * time.Minute
+				if nextInterval != interval {
+					ticker.Stop()
+					interval = nextInterval
+					ticker = s.clock.NewTicker(interval)
+				}
 			case <-ticker.C():
 				s.runPeriodicRefresh(syncCtx, onRefreshed)
 			}
@@ -595,17 +599,302 @@ func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catal
 	}
 }
 
-// SetPaused updates paused state and hides any active overlay windows when pausing.
-func (s *Service) SetPaused(paused bool) error {
+// SetHotkeyRegistrar wires the OS global shortcut registrar and callbacks so Pause/Resume
+// and live Settings hotkey rebinding stay synchronized with the active config.
+func (s *Service) SetHotkeyRegistrar(reg HotkeyRegistrar, onUnified, onQuickCheck func()) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	s.mu.Lock()
-	s.paused = paused
+	s.hotkeys = reg
+	s.onUnifiedTrigger = onUnified
+	s.onQuickCheckTrigger = onQuickCheck
+	s.mu.Unlock()
+}
+
+// RegisterHotkeys registers the currently configured Unified Hotkey and optional Quick Check
+// shortcut with the OS registrar (no-op when paused, suspended, or no registrar is configured).
+func (s *Service) RegisterHotkeys() error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	cfg := s.cfg
+	paused := s.paused
+	suspended := s.hotkeysSuspended
+	s.mu.Unlock()
+	if paused || suspended {
+		return nil
+	}
+	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+}
+
+// SetHotkeySuspended temporarily unregisters OS global shortcuts while the Settings window is
+// recording a new key combo (without altering the user's Paused state), then restores them.
+func (s *Service) SetHotkeySuspended(suspended bool) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	if s.hotkeysSuspended == suspended {
+		s.mu.Unlock()
+		return nil
+	}
+	s.hotkeysSuspended = suspended
+	paused := s.paused
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	if suspended {
+		return s.unregisterHotkeysLocked()
+	}
+	if paused {
+		return nil
+	}
+	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+}
+
+// UpdateSettings validates, live-applies (including atomic hotkey re-registration with rollback
+// on conflict and live catalog sync interval reset), and persists user settings to config.json.
+func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, error) {
+	// Step 1: Validate all user-facing preferences before mutating OS hotkeys or config.json.
+	unified, err := NormalizeHotkey(update.UnifiedHotkey)
+	if err != nil {
+		return SettingsUpdateResult{}, fmt.Errorf("invalid Unified Hotkey: %w", err)
+	}
+	quick := ""
+	if strings.TrimSpace(update.QuickCheckHotkey) != "" {
+		quick, err = NormalizeHotkey(update.QuickCheckHotkey)
+		if err != nil {
+			return SettingsUpdateResult{}, fmt.Errorf("invalid Quick Check Hotkey: %w", err)
+		}
+		if strings.EqualFold(unified, quick) {
+			return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Unified Hotkey and Quick Check Hotkey cannot both be %s", unified)
+		}
+	}
+
+	league := strings.TrimSpace(update.League)
+	if league == "" {
+		return SettingsUpdateResult{}, fmt.Errorf("league name cannot be empty")
+	}
+
+	displayCurrency := strings.ToLower(strings.TrimSpace(update.DisplayCurrency))
+	switch displayCurrency {
+	case "auto", "chaos", "exalted", "divine":
+	default:
+		return SettingsUpdateResult{}, fmt.Errorf("unsupported display currency %q", update.DisplayCurrency)
+	}
+
+	toleranceMode := strings.ToLower(strings.TrimSpace(update.ModToleranceMode))
+	switch toleranceMode {
+	case "min", "symmetric":
+	default:
+		return SettingsUpdateResult{}, fmt.Errorf("unsupported Mod Roll Tolerance mode %q", update.ModToleranceMode)
+	}
+
+	if math.IsNaN(update.ModTolerancePercent) || math.IsInf(update.ModTolerancePercent, 0) ||
+		update.ModTolerancePercent < 0 || update.ModTolerancePercent > 50 {
+		return SettingsUpdateResult{}, fmt.Errorf("Mod Roll Tolerance must be between 0%% and 50%%")
+	}
+
+	if update.CatalogRefreshMinutes < 5 || update.CatalogRefreshMinutes > 240 {
+		return SettingsUpdateResult{}, fmt.Errorf("Price Catalog refresh interval must be between 5 and 240 minutes")
+	}
+
+	// Step 2: Serialize config + OS hotkey updates so concurrent saves never race.
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	prevCfg := s.cfg
+	paused := s.paused
+	wasSuspended := s.hotkeysSuspended
+	s.hotkeysSuspended = false
+	regUnified := s.registeredUnified
+	regQuick := s.registeredQuick
+	s.mu.Unlock()
+
+	nextCfg := prevCfg
+	nextCfg.UnifiedHotkey = unified
+	nextCfg.QuickCheckHotkey = quick
+	nextCfg.League = league
+	nextCfg.DisplayCurrency = displayCurrency
+	nextCfg.ModToleranceMode = toleranceMode
+	nextCfg.ModTolerancePercent = update.ModTolerancePercent
+	nextCfg.CatalogRefreshMinutes = update.CatalogRefreshMinutes
+	nextCfg = nextCfg.Normalize()
+
+	// Compare against actually registered OS shortcuts (and re-apply if hotkeys were suspended
+	// during recording) so saving ALWAYS enforces OS conflict checks and activates shortcuts.
+	needsHotkeyApply := !paused && (wasSuspended ||
+		!strings.EqualFold(regUnified, nextCfg.UnifiedHotkey) ||
+		!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey))
+
+	// Step 3: Live re-register global hotkeys BEFORE persisting so OS conflicts abort cleanly.
+	if needsHotkeyApply {
+		if err := s.applyHotkeysLocked(nextCfg.UnifiedHotkey, nextCfg.QuickCheckHotkey); err != nil {
+			// Restore previous saved shortcuts if hotkeys were suspended prior to this failed save.
+			if wasSuspended && regUnified == "" && regQuick == "" {
+				_ = s.applyHotkeysLocked(prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey)
+			}
+			return SettingsUpdateResult{}, err
+		}
+	}
+
+	// Step 4: Persist atomically to config.json; roll back hotkeys if disk save fails.
+	if err := s.store.Save(nextCfg); err != nil {
+		if needsHotkeyApply {
+			rollbackUnified, rollbackQuick := regUnified, regQuick
+			if wasSuspended && rollbackUnified == "" && rollbackQuick == "" {
+				rollbackUnified, rollbackQuick = prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey
+			}
+			_ = s.applyHotkeysLocked(rollbackUnified, rollbackQuick)
+		}
+		return SettingsUpdateResult{}, fmt.Errorf("save settings: %w", err)
+	}
+
+	s.mu.Lock()
+	s.cfg = nextCfg
+	s.mu.Unlock()
+
+	leagueChanged := !strings.EqualFold(prevCfg.League, nextCfg.League)
+	if leagueChanged && s.catalog != nil {
+		_ = s.catalog.LoadCached(nextCfg.League)
+	}
+
+	if prevCfg.CatalogRefreshMinutes != nextCfg.CatalogRefreshMinutes {
+		select {
+		case s.syncResetCh <- struct{}{}:
+		default:
+		}
+	}
+
+	return SettingsUpdateResult{
+		Config:        nextCfg,
+		LeagueChanged: leagueChanged,
+	}, nil
+}
+
+// applyHotkeysLocked atomically swaps OS global shortcuts with full rollback on conflict.
+func (s *Service) applyHotkeysLocked(unified, quick string) error {
+	s.mu.Lock()
+	reg := s.hotkeys
+	onUnified := s.onUnifiedTrigger
+	onQuick := s.onQuickCheckTrigger
+	oldUnified := s.registeredUnified
+	oldQuick := s.registeredQuick
+	s.mu.Unlock()
+
+	if reg == nil {
+		return nil
+	}
+
+	// Unregister old shortcuts first so rebinding e.g. Unified <-> Quick Check does not self-conflict.
+	if oldUnified != "" {
+		_ = reg.Unregister(oldUnified)
+	}
+	if oldQuick != "" {
+		_ = reg.Unregister(oldQuick)
+	}
+
+	restoreOld := func() {
+		var restoredUnified, restoredQuick string
+		if oldUnified != "" && onUnified != nil {
+			if err := reg.Register(oldUnified, onUnified); err == nil {
+				restoredUnified = oldUnified
+			}
+		}
+		if oldQuick != "" && onQuick != nil {
+			if err := reg.Register(oldQuick, onQuick); err == nil {
+				restoredQuick = oldQuick
+			}
+		}
+		// Record ONLY the shortcuts that actually re-registered so future saves can recover failures.
+		s.mu.Lock()
+		s.registeredUnified = restoredUnified
+		s.registeredQuick = restoredQuick
+		s.mu.Unlock()
+	}
+
+	if unified != "" && onUnified != nil {
+		if err := reg.Register(unified, onUnified); err != nil {
+			restoreOld()
+			return fmt.Errorf("register Unified Hotkey %q failed (may conflict with another app): %w", unified, err)
+		}
+	}
+	if quick != "" && onQuick != nil {
+		if err := reg.Register(quick, onQuick); err != nil {
+			if unified != "" {
+				_ = reg.Unregister(unified)
+			}
+			restoreOld()
+			return fmt.Errorf("register Quick Check Hotkey %q failed (may conflict with another app): %w", quick, err)
+		}
+	}
+
+	s.mu.Lock()
+	s.registeredUnified = unified
+	s.registeredQuick = quick
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) unregisterHotkeysLocked() error {
+	s.mu.Lock()
+	reg := s.hotkeys
+	oldUnified := s.registeredUnified
+	oldQuick := s.registeredQuick
+	s.registeredUnified = ""
+	s.registeredQuick = ""
+	s.mu.Unlock()
+
+	if reg == nil {
+		return nil
+	}
+	var firstErr error
+	if oldUnified != "" {
+		if err := reg.Unregister(oldUnified); err != nil {
+			firstErr = err
+		}
+	}
+	if oldQuick != "" {
+		if err := reg.Unregister(oldQuick); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SetPaused updates paused state, unregisters/re-registers global hotkeys when a registrar is
+// wired (rolling paused back to true if OS re-registration fails on resume), and hides active windows.
+func (s *Service) SetPaused(paused bool) error {
+	s.configMu.Lock()
+	s.mu.Lock()
+	prevPaused := s.paused
+	suspended := s.hotkeysSuspended
+	cfg := s.cfg
 	shouldHideTooltip := paused && s.visible
 	shouldHideGear := paused && s.gearOpen
+	s.paused = paused
 	s.mu.Unlock()
 
 	var firstErr error
+	if paused {
+		firstErr = s.unregisterHotkeysLocked()
+	} else if !suspended {
+		if err := s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey); err != nil {
+			// Roll back paused state so the tray/UI never displays "Active" with zero registered hotkeys.
+			s.mu.Lock()
+			s.paused = prevPaused
+			s.mu.Unlock()
+			firstErr = err
+		}
+	}
+	s.configMu.Unlock()
+
 	if shouldHideTooltip {
-		firstErr = s.HideTooltip()
+		if err := s.HideTooltip(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if shouldHideGear {
 		if err := s.CloseGearPanel(false); err != nil && firstErr == nil {
@@ -615,21 +904,31 @@ func (s *Service) SetPaused(paused bool) error {
 	return firstErr
 }
 
-// TogglePaused flips paused state and returns the new value.
+// TogglePaused flips paused state and returns the actual resulting paused value.
 func (s *Service) TogglePaused() (bool, error) {
 	s.mu.Lock()
 	next := !s.paused
 	s.mu.Unlock()
 	if err := s.SetPaused(next); err != nil {
-		return next, err
+		return s.IsPaused(), err
 	}
-	return next, nil
+	return s.IsPaused(), nil
 }
 
 // HandleUnifiedHotkey captures an Item Snapshot while preserving prior clipboard
-// text, resolves Quick Check valuation locally, and shows the Quick Check Tooltip
-// clamped inside the active monitor.
+// text, routes Rare/Magic gear to Gear Check Panel, and routes standardized drops
+// to the non-activating Quick Check Tooltip clamped inside the active monitor.
 func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
+	return s.handleHotkeyCapture(ctx, true)
+}
+
+// HandleQuickCheckHotkey captures an Item Snapshot and always displays the non-activating
+// Quick Check Tooltip without ever opening the interactive Gear Check Panel.
+func (s *Service) HandleQuickCheckHotkey(ctx context.Context) error {
+	return s.handleHotkeyCapture(ctx, false)
+}
+
+func (s *Service) handleHotkeyCapture(ctx context.Context, allowGearPanel bool) error {
 	// Prevent overlapping hotkey presses from racing on the shared OS clipboard.
 	if !s.captureMu.TryLock() {
 		return nil
@@ -690,10 +989,10 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 		Y: scalePx(defaultCursorOffsetY, scale),
 	}
 
-	// Step 4: Parse the Item Snapshot and route identified Rare/Magic gear to Gear Check Panel,
-	// or standardized drops to Quick Check Tooltip.
+	// Step 4: Parse the Item Snapshot and route identified Rare/Magic gear to Gear Check Panel
+	// when invoked via Unified Hotkey, or standardized drops to Quick Check Tooltip.
 	parsed := item.Parse(snapshot)
-	if parsed.IsGearCheckable() {
+	if allowGearPanel && parsed.IsGearCheckable() {
 		if err := s.openGearPanel(parsed, cfg, cursor, mon.WorkArea, scale, offset, prevForeground); err != nil {
 			return err
 		}
@@ -995,6 +1294,12 @@ func buildTooltipPayload(parsed item.Snapshot, cfg config.Config, cat *catalog.S
 		Subtitle:   formatItemSubtitle(parsed),
 		Snapshot:   parsed.Raw,
 		CapturedAt: now,
+	}
+
+	// Rare/Magic gear triggered via the dedicated Quick Check shortcut points the user to Unified Hotkey.
+	if parsed.IsGearCheckable() {
+		payload.Note = fmt.Sprintf("Rare/Magic gear — press %s for Gear Check", cfg.UnifiedHotkey)
+		return payload
 	}
 
 	// Normal white gear items are neither standardized drops nor mod-bearing Gear Check items.

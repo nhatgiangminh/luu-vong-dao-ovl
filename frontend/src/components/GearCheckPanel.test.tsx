@@ -75,6 +75,9 @@ function createFakeBridge(
         unifiedHotkey: "Ctrl+D",
         league: "Dawn of the Hunt",
         displayCurrency: "auto",
+        modTolerancePercent: 10,
+        modToleranceMode: "min",
+        catalogRefreshMinutes: 20,
         catalogEntries: 0,
         configPath: "",
       };
@@ -82,7 +85,21 @@ function createFakeBridge(
     closeGearPanel,
     openTradeBrowser,
     async syncTradeMetadata() {},
-    async setLeague() {},
+    async refreshCatalog() {},
+    async setHotkeySuspended() {},
+    async updateSettings() {
+      return {
+        paused: false,
+        unifiedHotkey: "Ctrl+D",
+        league: "Dawn of the Hunt",
+        displayCurrency: "auto",
+        modTolerancePercent: 10,
+        modToleranceMode: "min",
+        catalogRefreshMinutes: 20,
+        catalogEntries: 0,
+        configPath: "",
+      };
+    },
     searchGear,
     openTradeWebURL,
   };

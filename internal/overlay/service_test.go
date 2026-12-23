@@ -2366,6 +2366,22 @@ func sampleTradeMetadataResponse(req trade.Request) (trade.Response, error) {
 	}
 }
 
+func setTestLeague(t *testing.T, svc *overlay.Service, league string) {
+	t.Helper()
+	cfg := svc.Config()
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         cfg.UnifiedHotkey,
+		QuickCheckHotkey:      cfg.QuickCheckHotkey,
+		League:                league,
+		ModTolerancePercent:   cfg.ModTolerancePercent,
+		ModToleranceMode:      cfg.ModToleranceMode,
+		DisplayCurrency:       cfg.DisplayCurrency,
+		CatalogRefreshMinutes: cfg.CatalogRefreshMinutes,
+	}); err != nil {
+		t.Fatalf("UpdateSettings(league=%q) failed: %v", league, err)
+	}
+}
+
 func TestTradeMetadataSyncStartupHydrationAndActiveLeagueWiring(t *testing.T) {
 	dir := t.TempDir()
 	store, err := config.NewStore(dir)
@@ -2428,9 +2444,7 @@ func TestTradeMetadataSyncStartupHydrationAndActiveLeagueWiring(t *testing.T) {
 
 	// Step 2: Switch active league to a live league fetched from Trade2 metadata and verify
 	// it drives both Price Catalog refreshes and Gear Check payloads.
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague failed: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
 		t.Fatalf("RefreshCatalog for active league failed: %v", err)
 	}
@@ -2594,9 +2608,7 @@ func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *te
 	<-started
 
 	// Switch active league to "Dawn of the Hunt" while "Standard" HTTP fetch is still in flight.
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague failed: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 
 	// Release the in-flight "Standard" fetch and wait for it to finish.
 	close(release)
@@ -2619,9 +2631,7 @@ func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *te
 	if err := os.WriteFile(priceCatalog.CachePath("Corrupt League"), []byte("{not-json"), 0o644); err != nil {
 		t.Fatalf("write corrupt cache: %v", err)
 	}
-	if err := svc.SetLeague("Corrupt League"); err != nil {
-		t.Fatalf("SetLeague(Corrupt League) failed: %v", err)
-	}
+	setTestLeague(t, svc, "Corrupt League")
 	if count, _, _ := svc.CatalogStatus(); count != 0 {
 		t.Fatalf("expected corrupt league cache to clear previous league entries, got %d", count)
 	}
@@ -2710,9 +2720,7 @@ func TestGearCheckSearchEndToEndSummaryCurrencyAndTradeWebURL(t *testing.T) {
 	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
 		t.Fatalf("SyncTradeMetadata: %v", err)
 	}
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
 		t.Fatalf("RefreshCatalog: %v", err)
 	}
@@ -3075,5 +3083,272 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 	}
 	if desktop.tradeBrowserOpenCount() != 1 {
 		t.Fatalf("expected OpenTradeBrowser called once, got %d", desktop.tradeBrowserOpenCount())
+	}
+}
+
+type fakeHotkeyRegistrar struct {
+	mu           sync.Mutex
+	registered   map[string]func()
+	conflictKeys map[string]error
+}
+
+func newFakeHotkeyRegistrar() *fakeHotkeyRegistrar {
+	return &fakeHotkeyRegistrar{
+		registered:   make(map[string]func()),
+		conflictKeys: make(map[string]error),
+	}
+}
+
+func (f *fakeHotkeyRegistrar) Register(accel string, fn func()) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err, blocked := f.conflictKeys[accel]; blocked {
+		return err
+	}
+	if _, exists := f.registered[accel]; exists {
+		return errors.New("hotkey already registered")
+	}
+	f.registered[accel] = fn
+	return nil
+}
+
+func (f *fakeHotkeyRegistrar) Unregister(accel string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.registered, accel)
+	return nil
+}
+
+func (f *fakeHotkeyRegistrar) has(accel string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.registered[accel]
+	return ok
+}
+
+func TestSettingsLiveHotkeyRebindRollbackToleranceCurrencyIntervalAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	clk := newFakeClock()
+	var hitCount atomic.Int32
+	srv := newMockPoeNinjaServer(t, &hitCount)
+	defer srv.Close()
+
+	priceCatalog := catalog.NewService(dir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
+	cb := &fakeClipboard{captureText: identifiedRareGearSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 250, Y: 250}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	reg := newFakeHotkeyRegistrar()
+	reg.conflictKeys["Alt+D"] = errors.New("already in use by another app")
+	svc.SetHotkeyRegistrar(reg, func() {}, func() {})
+	if err := svc.RegisterHotkeys(); err != nil {
+		t.Fatalf("RegisterHotkeys: %v", err)
+	}
+	if !reg.has("Ctrl+D") {
+		t.Fatalf("expected default Ctrl+D registered")
+	}
+
+	// Start periodic catalog sync so we can verify live refresh interval reset.
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	defer cancelSync()
+	svc.StartCatalogSync(syncCtx, nil)
+	// Wait for the initial ticker created on startup.
+	select {
+	case <-clk.tickCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial catalog sync ticker")
+	}
+
+	// Step 1: Reject self-conflicting hotkeys and reserved PoE2 Ctrl+C cleanly.
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+D",
+		QuickCheckHotkey:      "ctrl+d",
+		League:                "Standard",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err == nil {
+		t.Fatalf("expected conflict error when UnifiedHotkey == QuickCheckHotkey")
+	}
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+C",
+		League:                "Standard",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err == nil {
+		t.Fatalf("expected error for reserved PoE2 shortcut Ctrl+C")
+	}
+
+	// Step 2: OS registration conflict rolls back cleanly to Ctrl+D without mutating config.json.
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Alt+D",
+		QuickCheckHotkey:      "F4",
+		League:                "Dawn of the Hunt",
+		ModTolerancePercent:   5,
+		ModToleranceMode:      "symmetric",
+		DisplayCurrency:       "chaos",
+		CatalogRefreshMinutes: 15,
+	}); err == nil {
+		t.Fatalf("expected OS registration conflict error for Alt+D")
+	}
+	if !reg.has("Ctrl+D") || reg.has("Alt+D") || reg.has("F4") {
+		t.Fatalf("expected rollback to Ctrl+D after conflict")
+	}
+	if svc.Config().UnifiedHotkey != "Ctrl+D" || svc.Config().League != "Standard" {
+		t.Fatalf("config must remain unchanged after failed hotkey swap: %+v", svc.Config())
+	}
+
+	// Step 3: Valid Settings update live-rebinds hotkeys, switches league/tolerance/currency,
+	// resets the running Price Catalog sync ticker, and persists to config.json.
+	res, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "ctrl+shift+q",
+		QuickCheckHotkey:      "alt+f2",
+		League:                "Dawn of the Hunt",
+		ModTolerancePercent:   5,
+		ModToleranceMode:      "symmetric",
+		DisplayCurrency:       "chaos",
+		CatalogRefreshMinutes: 15,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+	if !res.LeagueChanged {
+		t.Fatalf("expected LeagueChanged=true")
+	}
+	if reg.has("Ctrl+D") || !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
+		t.Fatalf("expected live hotkey swap to Ctrl+Shift+Q + Alt+F2")
+	}
+
+	// Verify StartCatalogSync live-recreated its ticker for the new 15-minute interval.
+	select {
+	case <-clk.tickCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected StartCatalogSync to create a new ticker when CatalogRefreshMinutes changed")
+	}
+
+	// Verify updated Mod Roll Tolerance defaults (5%, symmetric) immediately reflect in Gear Check Panel.
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey after UpdateSettings: %v", err)
+	}
+	gear := desktop.lastGearShow().payload
+	if gear.League != "Dawn of the Hunt" || gear.TolerancePercent != 5 || gear.ToleranceMode != "symmetric" {
+		t.Fatalf("expected live Settings defaults on GearCheckPayload, got league=%q tol=%v mode=%q", gear.League, gear.TolerancePercent, gear.ToleranceMode)
+	}
+	// +36% to Lightning Resistance with symmetric +/-5% -> floor(34.2)=34, ceil(37.8)=38.
+	if len(gear.NativeMods) < 2 || gear.NativeMods[1].Min == nil || *gear.NativeMods[1].Min != 34 || gear.NativeMods[1].Max == nil || *gear.NativeMods[1].Max != 38 {
+		t.Fatalf("expected symmetric +/-5%% bounds [34,38] on +36%% Lightning Res, got %+v", gear.NativeMods)
+	}
+
+	// Verify dedicated Quick Check hotkey shows non-activating tooltip without opening Gear Check Panel.
+	_ = svc.CloseGearPanel(false)
+	if err := svc.HandleQuickCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleQuickCheckHotkey: %v", err)
+	}
+	if svc.IsGearPanelOpen() || !svc.IsTooltipVisible() {
+		t.Fatalf("expected Quick Check hotkey to show tooltip only (gearOpen=%v tooltip=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
+	}
+
+	// Verify SetHotkeySuspended temporarily unregisters and restores OS shortcuts without changing paused state,
+	// and that UpdateSettings while suspended still enforces OS conflict checks and activates shortcuts.
+	if err := svc.SetHotkeySuspended(true); err != nil {
+		t.Fatalf("SetHotkeySuspended(true): %v", err)
+	}
+	if reg.has("Ctrl+Shift+Q") || reg.has("Alt+F2") || svc.IsPaused() {
+		t.Fatalf("expected hotkeys suspended while IsPaused stays false")
+	}
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Alt+D",
+		QuickCheckHotkey:      "Alt+F2",
+		League:                "Dawn of the Hunt",
+		ModTolerancePercent:   5,
+		ModToleranceMode:      "symmetric",
+		DisplayCurrency:       "chaos",
+		CatalogRefreshMinutes: 15,
+	}); err == nil {
+		t.Fatalf("expected UpdateSettings while suspended to still catch OS conflict for Alt+D")
+	}
+	// Failed save while suspended must restore the previous valid hotkeys cleanly.
+	if !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
+		t.Fatalf("expected previous valid hotkeys restored after failed save from suspended state")
+	}
+	// Repeating SetHotkeySuspended(false) when already unsuspended is a safe no-op.
+	if err := svc.SetHotkeySuspended(false); err != nil {
+		t.Fatalf("SetHotkeySuspended(false) no-op: %v", err)
+	}
+
+	// Verify Pause/Resume unregisters & re-registers the NEW rebound hotkeys, and rolls paused
+	// back to true if an OS conflict prevents re-registration on resume.
+	if err := svc.SetPaused(true); err != nil {
+		t.Fatalf("SetPaused(true): %v", err)
+	}
+	if reg.has("Ctrl+Shift+Q") || reg.has("Alt+F2") {
+		t.Fatalf("expected rebound hotkeys unregistered when paused")
+	}
+	reg.conflictKeys["Ctrl+Shift+Q"] = errors.New("stolen while paused")
+	if paused, err := svc.TogglePaused(); err == nil || !paused || !svc.IsPaused() {
+		t.Fatalf("expected resume conflict to keep paused=true, got paused=%v err=%v", paused, err)
+	}
+	delete(reg.conflictKeys, "Ctrl+Shift+Q")
+	if paused, err := svc.TogglePaused(); err != nil || paused || !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
+		t.Fatalf("expected resume after conflict cleared to re-register hotkeys, got paused=%v err=%v", paused, err)
+	}
+
+	// Step 4: Simulate app restart and confirm all persisted settings reload accurately from config.json.
+	svc2, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, nil)
+	if err != nil {
+		t.Fatalf("NewService (restart): %v", err)
+	}
+	defer svc2.Close()
+	reloaded := svc2.Config()
+	if reloaded.UnifiedHotkey != "Ctrl+Shift+Q" ||
+		reloaded.QuickCheckHotkey != "Alt+F2" ||
+		reloaded.League != "Dawn of the Hunt" ||
+		reloaded.ModTolerancePercent != 5 ||
+		reloaded.ModToleranceMode != "symmetric" ||
+		reloaded.DisplayCurrency != "chaos" ||
+		reloaded.CatalogRefreshMinutes != 15 {
+		t.Fatalf("reloaded config mismatch after restart: %+v", reloaded)
+	}
+}
+
+func TestNormalizeHotkeyValidationRules(t *testing.T) {
+	valid := map[string]string{
+		"ctrl+d":       "Ctrl+D",
+		"ctrl+shift+1": "Ctrl+Shift+1",
+		"f4":           "F4",
+		"alt+space":    "Alt+Space",
+	}
+	for raw, want := range valid {
+		got, err := overlay.NormalizeHotkey(raw)
+		if err != nil || got != want {
+			t.Errorf("NormalizeHotkey(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		"d",
+		"Ctrl+",
+		"Meta+D",
+		"Ctrl+Alt+C",
+		"Ctrl+NotAKey",
+		"Ctrl+Shift",
+	} {
+		if got, err := overlay.NormalizeHotkey(invalid); err == nil {
+			t.Errorf("NormalizeHotkey(%q) unexpectedly succeeded with %q", invalid, got)
+		}
 	}
 }
