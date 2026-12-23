@@ -169,10 +169,9 @@ func (l *RateLimiter) releaseInFlight(bucket string) {
 // observe updates window timestamps (sliding reservedAt forward to response arrival time
 // so network latency cannot cause premature pacing wakeups) and returns any active 429 lockout.
 func (l *RateLimiter) observe(bucket string, resp Response, reservedAt time.Time) (time.Time, time.Time, bool) {
-	now := l.now()
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.now()
 
 	st := l.bucketLocked(bucket)
 	if st.inFlight > 0 {
@@ -249,30 +248,44 @@ func (l *RateLimiter) observe(bucket string, resp Response, reservedAt time.Time
 	return now, st.blockedUntil, false
 }
 
-// RetryAfterSeconds returns the longest remaining 429 cooldown across Gear Check buckets
-// ("search" and "fetch"), ignoring unrelated "metadata" sync lockouts.
-func (l *RateLimiter) RetryAfterSeconds() int {
+// GearCheckCooldown returns a *RateLimitedError if either the "search" or "fetch" bucket
+// is currently in an active HTTP 429 lockout (nil otherwise). Used to short-circuit uncached
+// Gear Check searches before wasting a POST /search call during a /fetch cooldown.
+func (l *RateLimiter) GearCheckCooldown() *RateLimitedError {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := l.now()
-	var maxRem time.Duration
+	var (
+		maxRem  time.Duration
+		retryAt time.Time
+	)
 	for _, name := range []string{"search", "fetch"} {
 		st := l.buckets[name]
 		if st != nil && now.Before(st.blockedUntil) {
 			if rem := st.blockedUntil.Sub(now); rem > maxRem {
 				maxRem = rem
+				retryAt = st.blockedUntil
 			}
 		}
 	}
 	if maxRem <= 0 {
-		return 0
+		return nil
 	}
-	secs := int(math.Ceil(maxRem.Seconds()))
-	if secs < 1 {
-		return 1
+	return &RateLimitedError{
+		RetryAfter: maxRem,
+		RetryAt:    retryAt,
+		StatusCode: http.StatusTooManyRequests,
 	}
-	return secs
+}
+
+// RetryAfterSeconds returns the longest remaining 429 cooldown across Gear Check buckets
+// ("search" and "fetch"), ignoring unrelated "metadata" sync lockouts.
+func (l *RateLimiter) RetryAfterSeconds() int {
+	if err := l.GearCheckCooldown(); err != nil {
+		return err.RetrySeconds()
+	}
+	return 0
 }
 
 func (l *RateLimiter) bucketLocked(name string) *bucketState {

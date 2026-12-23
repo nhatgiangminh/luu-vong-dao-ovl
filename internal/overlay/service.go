@@ -467,8 +467,15 @@ func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (
 		}
 	}
 
-	// Step 2: On cache miss, execute live Official Trade2 search + batched fetch (rate-limited).
+	// Step 2: On cache miss, short-circuit immediately if either search or fetch is in an active
+	// 429 cooldown (prevents wasting POST /search during a /fetch lockout), then execute live search.
 	if !fromCache {
+		if s.tradeLimiter != nil {
+			if cooldownErr := s.tradeLimiter.GearCheckCooldown(); cooldownErr != nil {
+				return trade.ListingSummary{}, cooldownErr
+			}
+		}
+
 		var err error
 		res, err = s.tradeSearch.Search(ctx, league, input)
 		if err != nil {

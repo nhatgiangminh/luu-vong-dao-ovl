@@ -2792,11 +2792,12 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 
 	clk := newFakeClock()
 	var (
-		mu          sync.Mutex
-		searchCalls int
-		fetchCalls  int
-		slept       []time.Duration
-		forceStatus int
+		mu             sync.Mutex
+		searchCalls    int
+		fetchCalls     int
+		slept          []time.Duration
+		forceStatus    int
+		forceFetch429  bool
 	)
 
 	rawTransport := &fakeTradeTransport{
@@ -2846,8 +2847,20 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 			}
 
 			mu.Lock()
+			fetch429 := forceFetch429
 			fetchCalls++
 			mu.Unlock()
+			if fetch429 {
+				return trade.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Headers: map[string]string{
+						"retry-after":           "20",
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "5:10:60",
+						"x-rate-limit-ip-state": "6:10:20",
+					},
+				}, nil
+			}
 			body, _ := json.Marshal(map[string]any{
 				"result": []map[string]any{
 					{
@@ -3006,9 +3019,52 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 		t.Fatalf("expected GearCheckPayload.RateLimitRetrySeconds=25, got %d", gotRetry)
 	}
 
-	// Step 6: After cooldown ends, HTTP 403 surfaces ErrSessionRequired and OpenTradeBrowser recovers.
+	// Step 6: A /fetch HTTP 429 lockout must short-circuit subsequent uncached searches BEFORE
+	// firing any wasted POST /search calls, while still allowing cached searches to succeed.
 	clk.Advance(26 * time.Second)
 	mu.Lock()
+	forceStatus = 0
+	forceFetch429 = true
+	mu.Unlock()
+
+	minResFetch429 := 15.0
+	queryFetch429 := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minResFetch429},
+		},
+	}
+	_, err = svc.SearchGear(context.Background(), queryFetch429)
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 20 {
+		t.Fatalf("expected 20s RateLimitedError on /fetch 429, got %v", err)
+	}
+	mu.Lock()
+	searchCallsAfterFetch429 := searchCalls
+	mu.Unlock()
+
+	// Another distinct uncached search during the /fetch lockout must fail fast with 0 POST /search calls.
+	minResBlocked := 10.0
+	_, err = svc.SearchGear(context.Background(), trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minResBlocked},
+		},
+	})
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 20 {
+		t.Fatalf("expected fast-fail 20s RateLimitedError during /fetch lockout, got %v", err)
+	}
+	mu.Lock()
+	if searchCalls != searchCallsAfterFetch429 {
+		t.Fatalf("expected 0 wasted POST /search calls during /fetch 429 lockout, got %d extra", searchCalls-searchCallsAfterFetch429)
+	}
+	mu.Unlock()
+
+	// Step 7: After cooldown ends, HTTP 403 surfaces ErrSessionRequired and OpenTradeBrowser recovers.
+	clk.Advance(21 * time.Second)
+	mu.Lock()
+	forceFetch429 = false
 	forceStatus = http.StatusForbidden
 	mu.Unlock()
 	if _, err := svc.SearchGear(context.Background(), query429); !errors.Is(err, trade.ErrSessionRequired) {
