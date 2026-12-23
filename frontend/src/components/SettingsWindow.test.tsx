@@ -117,12 +117,22 @@ describe("SettingsWindow", () => {
       "Dawn of the Hunt"
     );
 
-    // Record Ctrl+Shift+1 (browser reports key:"!" with code:"Digit1"); also verify OS hotkeys suspend/resume.
+    // Record Ctrl+Shift+1 (browser reports key:"!" with code:"Digit1"); also verify OS hotkeys suspend/resume
+    // and switching Rebind directly between fields does not bounce setHotkeySuspended(false).
     const rebindButtons = screen.getAllByRole("button", {
       name: enStrings.hotkeys.recordButton,
     });
-    fireEvent.click(rebindButtons[0]);
+    await act(async () => {
+      fireEvent.click(rebindButtons[1]);
+    });
+    expect(fake.setHotkeySuspended).toHaveBeenCalledTimes(1);
     expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      fireEvent.click(rebindButtons[0]);
+    });
+    // Still recording -> no spurious unsuspend bounce on field switch.
+    expect(fake.setHotkeySuspended).toHaveBeenCalledTimes(1);
 
     // Pressing Win+F4 is rejected while recording.
     fireEvent.keyDown(window, { key: "F4", code: "F4", metaKey: true });
@@ -130,11 +140,13 @@ describe("SettingsWindow", () => {
       enStrings.hotkeys.recordingHint
     );
 
-    fireEvent.keyDown(window, {
-      key: "!",
-      code: "Digit1",
-      ctrlKey: true,
-      shiftKey: true,
+    await act(async () => {
+      fireEvent.keyDown(window, {
+        key: "!",
+        code: "Digit1",
+        ctrlKey: true,
+        shiftKey: true,
+      });
     });
     expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
       "Ctrl+Shift+1"
@@ -142,8 +154,12 @@ describe("SettingsWindow", () => {
     expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(false);
 
     // Record an optional Quick Check shortcut (Alt+F2).
-    fireEvent.click(rebindButtons[1]);
-    fireEvent.keyDown(window, { key: "F2", code: "F2", altKey: true });
+    await act(async () => {
+      fireEvent.click(rebindButtons[1]);
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "F2", code: "F2", altKey: true });
+    });
     expect(screen.getByLabelText(enStrings.hotkeys.quickCheckLabel)).toHaveValue(
       "Alt+F2"
     );
@@ -241,8 +257,12 @@ describe("SettingsWindow", () => {
     const rebindButtons = screen.getAllByRole("button", {
       name: enStrings.hotkeys.recordButton,
     });
-    fireEvent.click(rebindButtons[0]);
-    fireEvent.keyDown(window, { key: "Escape" });
+    await act(async () => {
+      fireEvent.click(rebindButtons[0]);
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
     expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
       "Ctrl+D"
     );

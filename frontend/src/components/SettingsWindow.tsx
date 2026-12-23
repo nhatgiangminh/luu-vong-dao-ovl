@@ -152,6 +152,15 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const suspendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isRecording = recordingField !== null;
+
+  const enqueueSuspend = (suspended: boolean) => {
+    suspendQueueRef.current = suspendQueueRef.current
+      .then(() => bridge.setHotkeySuspended(suspended))
+      .catch(() => {});
+    return suspendQueueRef.current;
+  };
 
   // Load initial overlay status/config once on mount and subscribe to live backend status updates.
   // Never depend on `dirty` here — otherwise the user's first edit would re-fetch and overwrite form state.
@@ -183,12 +192,19 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
     };
   }, [bridge, strings.errors.loadFailed]);
 
-  // Capture key combinations while a hotkey field is in recording mode, suspending active OS
-  // global hotkeys so pressing the currently bound shortcut reaches the recorder instead of firing.
+  // Suspend active OS global hotkeys strictly while recording is active (serialized on a single
+  // promise chain so field switches or rapid Rebind -> Save never execute out of order).
+  useEffect(() => {
+    if (!isRecording) return;
+    enqueueSuspend(true);
+    return () => {
+      enqueueSuspend(false);
+    };
+  }, [bridge, isRecording]);
+
+  // Capture key combinations while a hotkey field is in recording mode.
   useEffect(() => {
     if (!recordingField) return;
-
-    void bridge.setHotkeySuspended(true).catch(() => {});
 
     const cancelRecording = () => setRecordingField(null);
     const onVisibilityChange = () => {
@@ -219,9 +235,8 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", cancelRecording);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      void bridge.setHotkeySuspended(false).catch(() => {});
     };
-  }, [bridge, recordingField]);
+  }, [recordingField]);
 
   const patchForm = (patch: Partial<FormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -233,6 +248,11 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form || saving) return;
+
+    // Exit recording mode immediately so stale hotkey suspension cannot race with UpdateSettings.
+    if (recordingField !== null) {
+      setRecordingField(null);
+    }
 
     const unified = form.unifiedHotkey.trim();
     const quick = form.quickCheckHotkey.trim();
@@ -277,6 +297,8 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
     setError(null);
     setNotice(null);
     try {
+      // Wait for any in-flight suspend/unsuspend RPCs to finish before applying new hotkeys.
+      await suspendQueueRef.current;
       const updated = await bridge.updateSettings(payload);
       setStatus(updated);
       setForm(formFromStatus(updated));

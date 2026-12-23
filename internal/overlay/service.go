@@ -672,6 +672,10 @@ func (s *Service) SetHotkeySuspended(suspended bool) error {
 	defer s.configMu.Unlock()
 
 	s.mu.Lock()
+	if s.hotkeysSuspended == suspended {
+		s.mu.Unlock()
+		return nil
+	}
 	s.hotkeysSuspended = suspended
 	paused := s.paused
 	cfg := s.cfg
@@ -684,13 +688,6 @@ func (s *Service) SetHotkeySuspended(suspended bool) error {
 		return nil
 	}
 	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
-}
-
-// UnregisterHotkeys unregisters any currently registered global hotkeys.
-func (s *Service) UnregisterHotkeys() error {
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	return s.unregisterHotkeysLocked()
 }
 
 // UpdateSettings validates, live-applies (including atomic hotkey re-registration with rollback
@@ -747,7 +744,8 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	s.mu.Lock()
 	prevCfg := s.cfg
 	paused := s.paused
-	suspended := s.hotkeysSuspended
+	wasSuspended := s.hotkeysSuspended
+	s.hotkeysSuspended = false
 	regUnified := s.registeredUnified
 	regQuick := s.registeredQuick
 	s.mu.Unlock()
@@ -762,15 +760,19 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	nextCfg.CatalogRefreshMinutes = update.CatalogRefreshMinutes
 	nextCfg = nextCfg.Normalize()
 
-	// Compare against actually registered OS shortcuts (not only prevCfg) so re-saving after
-	// resolving an external hotkey conflict still re-registers the shortcuts cleanly.
-	needsHotkeyApply := !paused && !suspended &&
-		(!strings.EqualFold(regUnified, nextCfg.UnifiedHotkey) ||
-			!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey))
+	// Compare against actually registered OS shortcuts (and re-apply if hotkeys were suspended
+	// during recording) so saving ALWAYS enforces OS conflict checks and activates shortcuts.
+	needsHotkeyApply := !paused && (wasSuspended ||
+		!strings.EqualFold(regUnified, nextCfg.UnifiedHotkey) ||
+		!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey))
 
 	// Step 3: Live re-register global hotkeys BEFORE persisting so OS conflicts abort cleanly.
 	if needsHotkeyApply {
 		if err := s.applyHotkeysLocked(nextCfg.UnifiedHotkey, nextCfg.QuickCheckHotkey); err != nil {
+			// Restore previous saved shortcuts if hotkeys were suspended prior to this failed save.
+			if wasSuspended && regUnified == "" && regQuick == "" {
+				_ = s.applyHotkeysLocked(prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey)
+			}
 			return SettingsUpdateResult{}, err
 		}
 	}
@@ -778,7 +780,11 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	// Step 4: Persist atomically to config.json; roll back hotkeys if disk save fails.
 	if err := s.store.Save(nextCfg); err != nil {
 		if needsHotkeyApply {
-			_ = s.applyHotkeysLocked(regUnified, regQuick)
+			rollbackUnified, rollbackQuick := regUnified, regQuick
+			if wasSuspended && rollbackUnified == "" && rollbackQuick == "" {
+				rollbackUnified, rollbackQuick = prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey
+			}
+			_ = s.applyHotkeysLocked(rollbackUnified, rollbackQuick)
 		}
 		return SettingsUpdateResult{}, fmt.Errorf("save settings: %w", err)
 	}
@@ -828,12 +834,22 @@ func (s *Service) applyHotkeysLocked(unified, quick string) error {
 	}
 
 	restoreOld := func() {
+		var restoredUnified, restoredQuick string
 		if oldUnified != "" && onUnified != nil {
-			_ = reg.Register(oldUnified, onUnified)
+			if err := reg.Register(oldUnified, onUnified); err == nil {
+				restoredUnified = oldUnified
+			}
 		}
 		if oldQuick != "" && onQuick != nil {
-			_ = reg.Register(oldQuick, onQuick)
+			if err := reg.Register(oldQuick, onQuick); err == nil {
+				restoredQuick = oldQuick
+			}
 		}
+		// Record ONLY the shortcuts that actually re-registered so future saves can recover failures.
+		s.mu.Lock()
+		s.registeredUnified = restoredUnified
+		s.registeredQuick = restoredQuick
+		s.mu.Unlock()
 	}
 
 	if unified != "" && onUnified != nil {

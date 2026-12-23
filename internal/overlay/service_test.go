@@ -3253,18 +3253,32 @@ func TestSettingsLiveHotkeyRebindRollbackToleranceCurrencyIntervalAndPersistence
 		t.Fatalf("expected Quick Check hotkey to show tooltip only (gearOpen=%v tooltip=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
 	}
 
-	// Verify SetHotkeySuspended temporarily unregisters and restores OS shortcuts without changing paused state.
+	// Verify SetHotkeySuspended temporarily unregisters and restores OS shortcuts without changing paused state,
+	// and that UpdateSettings while suspended still enforces OS conflict checks and activates shortcuts.
 	if err := svc.SetHotkeySuspended(true); err != nil {
 		t.Fatalf("SetHotkeySuspended(true): %v", err)
 	}
 	if reg.has("Ctrl+Shift+Q") || reg.has("Alt+F2") || svc.IsPaused() {
 		t.Fatalf("expected hotkeys suspended while IsPaused stays false")
 	}
-	if err := svc.SetHotkeySuspended(false); err != nil {
-		t.Fatalf("SetHotkeySuspended(false): %v", err)
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Alt+D",
+		QuickCheckHotkey:      "Alt+F2",
+		League:                "Dawn of the Hunt",
+		ModTolerancePercent:   5,
+		ModToleranceMode:      "symmetric",
+		DisplayCurrency:       "chaos",
+		CatalogRefreshMinutes: 15,
+	}); err == nil {
+		t.Fatalf("expected UpdateSettings while suspended to still catch OS conflict for Alt+D")
 	}
+	// Failed save while suspended must restore the previous valid hotkeys cleanly.
 	if !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
-		t.Fatalf("expected hotkeys restored after SetHotkeySuspended(false)")
+		t.Fatalf("expected previous valid hotkeys restored after failed save from suspended state")
+	}
+	// Repeating SetHotkeySuspended(false) when already unsuspended is a safe no-op.
+	if err := svc.SetHotkeySuspended(false); err != nil {
+		t.Fatalf("SetHotkeySuspended(false) no-op: %v", err)
 	}
 
 	// Verify Pause/Resume unregisters & re-registers the NEW rebound hotkeys, and rolls paused

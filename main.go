@@ -776,9 +776,13 @@ func main() {
 	})
 	tray.SetMenu(trayMenu)
 
-	if err := svc.RegisterHotkeys(); err != nil {
-		log.Printf("register initial hotkeys: %v", err)
-	}
+	// Register OS global shortcuts only after Wails marks GlobalShortcut started (inside
+	// ApplicationStarted) so startup OS conflicts return real errors instead of silently queueing.
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		if err := svc.RegisterHotkeys(); err != nil {
+			log.Printf("register initial hotkeys: %v", err)
+		}
+	})
 
 	// Start periodic background Price Catalog sync (also handles initial sync when cache is empty/stale).
 	svc.StartCatalogSync(appCtx, func(snap catalog.Snapshot, err error) {
