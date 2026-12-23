@@ -183,9 +183,15 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 		}
 
 		statID := strings.TrimSpace(st.StatID)
-		if statID == "" && meta != nil && strings.TrimSpace(st.Text) != "" {
+		statTemplate := ""
+		if statID != "" && meta != nil {
+			if existing, ok := meta.LookupStatByID(statID); ok {
+				statTemplate = existing.Text
+			}
+		} else if statID == "" && meta != nil && strings.TrimSpace(st.Text) != "" {
 			if resolved, ok := meta.ResolveStatID(st.Kind, st.Text); ok {
 				statID = resolved.ID
+				statTemplate = resolved.Text
 			}
 		}
 		if statID == "" {
@@ -197,7 +203,13 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 
 		entry := StatQueryEntry{ID: statID}
 		if st.Min != nil || st.Max != nil {
-			entry.Value = cloneBound(&BoundFilter{Min: st.Min, Max: st.Max})
+			bound := cloneBound(&BoundFilter{Min: st.Min, Max: st.Max})
+			// When a negative-worded mod ("12% reduced ...") maps onto an inverted positive Trade2
+			// stat ("#% increased ..."), negate and swap min/max (min: 10 -> max: -10).
+			if needsPolarityNegation(st.Text, statTemplate) {
+				bound = negateBoundFilter(bound)
+			}
+			entry.Value = bound
 		}
 		statFilters = append(statFilters, entry)
 	}
@@ -546,6 +558,32 @@ func cloneBound(b *BoundFilter) *BoundFilter {
 		cp.Max = &v
 	}
 	return cp
+}
+
+func needsPolarityNegation(modText, statTemplate string) bool {
+	if modText == "" || statTemplate == "" {
+		return false
+	}
+	if reducedWordRe.MatchString(modText) && increasedWordRe.MatchString(statTemplate) {
+		return true
+	}
+	return lessWordRe.MatchString(modText) && moreWordRe.MatchString(statTemplate)
+}
+
+func negateBoundFilter(b *BoundFilter) *BoundFilter {
+	if b == nil {
+		return nil
+	}
+	out := &BoundFilter{}
+	if b.Min != nil {
+		v := -(*b.Min)
+		out.Max = &v
+	}
+	if b.Max != nil {
+		v := -(*b.Max)
+		out.Min = &v
+	}
+	return out
 }
 
 // tradeCategoryForItemClass maps English PoE2 Item Class headers to Official Trade2 category options.

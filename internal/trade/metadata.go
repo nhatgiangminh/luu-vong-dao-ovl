@@ -63,16 +63,19 @@ type MetadataService struct {
 	snapshot                MetadataSnapshot
 	statsByTemplate         map[string][]StatEntry
 	statsByUnsignedTemplate map[string][]StatEntry
+	statsByID               map[string]StatEntry
 	itemsByBase             map[string]ItemEntry
 	baseTypesByLen          []string // non-unique base types sorted longest-first for Magic title matching
 }
 
 // Matches numeric roll values inside modifier lines so concrete rolls become Trade2 "#" templates.
 var (
-	signedNumberRe = regexp.MustCompile(`[+-]?\d+(?:\.\d+)?`)
-	multiSpaceRe   = regexp.MustCompile(`\s+`)
-	reducedWordRe  = regexp.MustCompile(`(?i)\breduced\b`)
-	lessWordRe     = regexp.MustCompile(`(?i)\bless\b`)
+	signedNumberRe  = regexp.MustCompile(`[+-]?\d+(?:\.\d+)?`)
+	multiSpaceRe    = regexp.MustCompile(`\s+`)
+	reducedWordRe   = regexp.MustCompile(`(?i)\breduced\b`)
+	increasedWordRe = regexp.MustCompile(`(?i)\bincreased\b`)
+	lessWordRe      = regexp.MustCompile(`(?i)\bless\b`)
+	moreWordRe      = regexp.MustCompile(`(?i)\bmore\b`)
 )
 
 // NewMetadataService creates a Trade2 metadata store backed by dataDir and transport.
@@ -86,6 +89,7 @@ func NewMetadataService(dataDir string, transport Transport, now func() time.Tim
 		now:                     now,
 		statsByTemplate:         make(map[string][]StatEntry),
 		statsByUnsignedTemplate: make(map[string][]StatEntry),
+		statsByID:               make(map[string]StatEntry),
 		itemsByBase:             make(map[string]ItemEntry),
 	}
 }
@@ -243,6 +247,18 @@ func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (Stat
 	return bestMatch, found
 }
 
+// LookupStatByID returns a cached Trade2 StatEntry by its exact Trade2 stat ID in O(1) time.
+func (s *MetadataService) LookupStatByID(id string) (StatEntry, bool) {
+	key := strings.TrimSpace(id)
+	if key == "" {
+		return StatEntry{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.statsByID[key]
+	return entry, ok
+}
+
 // LookupBaseType resolves a PoE2 item base type from the cached /data/items index.
 func (s *MetadataService) LookupBaseType(baseType string) (ItemEntry, bool) {
 	key := normalizeLookupKey(baseType)
@@ -256,14 +272,15 @@ func (s *MetadataService) LookupBaseType(baseType string) (ItemEntry, bool) {
 }
 
 // ResolveBaseTypeFromTitle extracts the canonical PoE2 base type from an affix-decorated
-// Magic item title (e.g. "Sanguine Sapphire Ring of the Tempest" -> "Sapphire Ring")
-// by matching the longest known non-unique base type on word boundaries.
+// Magic item title (e.g. "Sanguine Sapphire Ring of the Tempest" -> "Sapphire Ring",
+// "Blistering Ring" -> "Ring") by matching the longest known non-unique base type on word boundaries.
 func (s *MetadataService) ResolveBaseTypeFromTitle(title string) (string, bool) {
 	trimmed := strings.TrimSpace(title)
 	if trimmed == "" {
 		return "", false
 	}
 	lowerTitle := strings.ToLower(trimmed)
+	paddedTitle := " " + lowerTitle + " "
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -272,14 +289,8 @@ func (s *MetadataService) ResolveBaseTypeFromTitle(title string) (string, bool) 
 		return exact.Type, true
 	}
 	for _, base := range s.baseTypesByLen {
-		lowerBase := strings.ToLower(base)
-		if idx := strings.Index(lowerTitle, lowerBase); idx >= 0 {
-			beforeOK := idx == 0 || lowerTitle[idx-1] == ' '
-			afterIdx := idx + len(lowerBase)
-			afterOK := afterIdx == len(lowerTitle) || lowerTitle[afterIdx] == ' '
-			if beforeOK && afterOK {
-				return base, true
-			}
+		if strings.Contains(paddedTitle, " "+strings.ToLower(base)+" ") {
+			return base, true
 		}
 	}
 	return "", false
@@ -438,7 +449,11 @@ func (s *MetadataService) fetchItems(ctx context.Context) ([]ItemEntry, error) {
 func (s *MetadataService) applySnapshot(snap MetadataSnapshot) {
 	statsByTemplate := make(map[string][]StatEntry, len(snap.Stats))
 	statsByUnsignedTemplate := make(map[string][]StatEntry, len(snap.Stats))
+	statsByID := make(map[string]StatEntry, len(snap.Stats))
 	for _, st := range snap.Stats {
+		if st.ID != "" {
+			statsByID[st.ID] = st
+		}
 		key := normalizeStatTemplate(st.Text)
 		if key == "" {
 			continue
@@ -478,6 +493,7 @@ func (s *MetadataService) applySnapshot(snap MetadataSnapshot) {
 	s.snapshot = snap
 	s.statsByTemplate = statsByTemplate
 	s.statsByUnsignedTemplate = statsByUnsignedTemplate
+	s.statsByID = statsByID
 	s.itemsByBase = itemsByBase
 	s.baseTypesByLen = baseTypesByLen
 	s.mu.Unlock()

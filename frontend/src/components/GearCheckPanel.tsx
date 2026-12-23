@@ -169,6 +169,13 @@ export function GearCheckPanel({ bridge }: Props) {
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
   const searchingRef = useRef(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  const scrollBodyToTop = useCallback(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, []);
 
   useEffect(() => {
     const offUpdate = bridge.onGearUpdate((next) => {
@@ -246,6 +253,7 @@ export function GearCheckPanel({ bridge }: Props) {
       };
     } catch (err: unknown) {
       setSearchError(err instanceof Error ? err.message : "Invalid filter bounds");
+      scrollBodyToTop();
       return;
     }
 
@@ -258,10 +266,12 @@ export function GearCheckPanel({ bridge }: Props) {
       const result = await bridge.searchGear(req);
       if (searchSeqRef.current !== seq) return;
       setSummary(result);
+      scrollBodyToTop();
     } catch (err: unknown) {
       if (searchSeqRef.current !== seq) return;
       setSummary(null);
       setSearchError(err instanceof Error ? err.message : "Trade2 search failed");
+      scrollBodyToTop();
     } finally {
       if (searchSeqRef.current === seq) {
         searchingRef.current = false;
@@ -276,6 +286,7 @@ export function GearCheckPanel({ bridge }: Props) {
     matchBaseType,
     nativeRows,
     payload,
+    scrollBodyToTop,
     socketedRows,
     statRows,
   ]);
@@ -503,7 +514,7 @@ export function GearCheckPanel({ bridge }: Props) {
       </div>
 
       {/* Scrollable body: Listing Summary (when searched), Normalized Gear Stats, Native Modifiers, and Socketed Mods */}
-      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-xs">
+      <div ref={bodyRef} className="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-xs">
         {searchError && (
           <div
             role="alert"

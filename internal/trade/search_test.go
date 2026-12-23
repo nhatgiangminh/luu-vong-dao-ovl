@@ -129,6 +129,44 @@ func TestBuildSearchPayloadMapsModsNormalizedStatsAndMetadata(t *testing.T) {
 	if magicUnknownPayload.Query.Type != "" {
 		t.Fatalf("expected empty query.type for unmapped Magic title, got %q", magicUnknownPayload.Query.Type)
 	}
+
+	// Prefix containing base name as a substring ("Blistering Ring") must still match standalone word "Ring".
+	magicSubstr := trade.GearSearchInput{
+		Rarity:        "Magic",
+		ItemClass:     "Rings",
+		BaseType:      "Blistering Ring",
+		MatchBaseType: true,
+	}
+	magicSubstrPayload, _, err := trade.BuildSearchPayload(magicSubstr, meta, trade.StatusSecurable)
+	if err != nil {
+		t.Fatalf("BuildSearchPayload Blistering Ring failed: %v", err)
+	}
+	if magicSubstrPayload.Query.Type != "Ring" {
+		t.Fatalf("expected Blistering Ring -> Ring, got %q", magicSubstrPayload.Query.Type)
+	}
+
+	// Polarity-swapped reduced/less mods mapped to increased/more Trade2 stats negate and swap bounds.
+	polarityInput := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "12% reduced Attribute Requirements", Min: f64Ptr(10)},
+			{StatID: "explicit.stat_attr_req", Kind: item.ModExplicit, Text: "12% reduced Attribute Requirements", Min: f64Ptr(10), Max: f64Ptr(14)},
+		},
+	}
+	polarityPayload, _, err := trade.BuildSearchPayload(polarityInput, meta, trade.StatusSecurable)
+	if err != nil {
+		t.Fatalf("BuildSearchPayload polarity swap failed: %v", err)
+	}
+	filters := polarityPayload.Query.Stats[0].Filters
+	if len(filters) != 2 {
+		t.Fatalf("expected 2 polarity-swapped filters, got %+v", filters)
+	}
+	if filters[0].Value.Min != nil || filters[0].Value.Max == nil || *filters[0].Value.Max != -10 {
+		t.Fatalf("expected min:10 -> max:-10, got %+v", filters[0].Value)
+	}
+	if filters[1].Value.Min == nil || *filters[1].Value.Min != -14 || filters[1].Value.Max == nil || *filters[1].Value.Max != -10 {
+		t.Fatalf("expected [10,14] -> [-14,-10], got %+v", filters[1].Value)
+	}
 }
 
 func TestSearchClientBatchesFetchAndFallsBackFromSecurable(t *testing.T) {
