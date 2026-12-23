@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -293,14 +294,15 @@ func (d *wailsDesktop) OpenTradeBrowser() error {
 }
 
 func (d *wailsDesktop) OpenExternalURL(rawURL string) error {
-	if !trade.IsOfficialTradeWebURL(rawURL) {
+	trimmed := strings.TrimSpace(rawURL)
+	if !trade.IsOfficialTradeWebURL(trimmed) {
 		return fmt.Errorf("refusing to open non-official trade url %q", rawURL)
 	}
 	current := application.Get()
 	if current == nil {
 		return fmt.Errorf("wails application is not initialized")
 	}
-	return current.Browser.OpenURL(rawURL)
+	return current.Browser.OpenURL(trimmed)
 }
 
 func (d *wailsDesktop) evalTradeJS(js string) error {

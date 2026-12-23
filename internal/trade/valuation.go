@@ -48,6 +48,7 @@ type ListingSummary struct {
 	League            string              `json:"league"`
 	TotalMatches      int                 `json:"totalMatches"`
 	FetchedCount      int                 `json:"fetchedCount"`
+	UnconvertedCount  int                 `json:"unconvertedCount,omitempty"`
 	TrimmedOutliers   int                 `json:"trimmedOutliers"`
 	InstantBuyoutOnly bool                `json:"instantBuyoutOnly"`
 	MedianPrice       string              `json:"medianPrice,omitempty"`
@@ -103,6 +104,8 @@ func SummarizeListings(
 			buyoutPool = append(buyoutPool, item)
 		}
 	}
+
+	summary.UnconvertedCount = len(res.Listings) - len(allPool)
 
 	// Step 2: Prioritize Instant Buyout / Merchant Tab listings when a meaningful pool exists;
 	// otherwise use the full pool with Instant Buyout listings ordered first for equal prices.
@@ -232,15 +235,18 @@ func trimPriceOutliers(sorted []pricedListing) ([]pricedListing, int) {
 		q3 := percentileSorted(vals, 0.75)
 		iqr := q3 - q1
 
-		lowerFence = q1 - 1.5*iqr
-		// Even when IQR is wide, protect against blatant price-fixers listed below 25% of median.
-		if minFloor := median * 0.25; lowerFence < minFloor {
-			lowerFence = minFloor
-		}
 		if iqr == 0 {
-			// When >= 50% of listings share the exact same price, allow modest spread before fencing.
+			// When >= 50% of listings share the exact same round price (e.g. 50 ex or 1 div),
+			// widen both lower and upper fences so legitimate slightly-cheaper listings are kept
+			// while extreme price-fixers (< 40%) and trolls (> 250%) are still trimmed.
+			lowerFence = q1 * 0.4
 			upperFence = q3 * 2.5
 		} else {
+			lowerFence = q1 - 1.5*iqr
+			// Even when IQR is wide, protect against blatant price-fixers listed below 25% of median.
+			if minFloor := median * 0.25; lowerFence < minFloor {
+				lowerFence = minFloor
+			}
 			upperFence = q3 + 1.5*iqr
 		}
 	}

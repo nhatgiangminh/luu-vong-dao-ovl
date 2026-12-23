@@ -233,7 +233,7 @@ func NewService(
 	if tradeMeta != nil {
 		_ = tradeMeta.LoadCached()
 		if tradeMeta.Transport() != nil {
-			tradeSearch = trade.NewSearchClient(tradeMeta.Transport(), tradeMeta, clock.Now)
+			tradeSearch = trade.NewSearchClient(tradeMeta.Transport(), tradeMeta)
 		}
 	}
 
@@ -482,10 +482,11 @@ func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (
 // OpenTradeWebURL validates that rawURL targets the official PoE2 Trade Web search path
 // before opening it in the user's default browser.
 func (s *Service) OpenTradeWebURL(rawURL string) error {
-	if !trade.IsOfficialTradeWebURL(rawURL) {
+	trimmed := strings.TrimSpace(rawURL)
+	if !trade.IsOfficialTradeWebURL(trimmed) {
 		return fmt.Errorf("refusing to open non-official trade url %q", rawURL)
 	}
-	return s.desktop.OpenExternalURL(rawURL)
+	return s.desktop.OpenExternalURL(trimmed)
 }
 
 // StartCatalogSync starts periodic background Price Catalog refreshes on the configured

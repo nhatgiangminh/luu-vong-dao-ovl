@@ -123,10 +123,13 @@ func TradeWebSearchURL(league, searchID string) string {
 	return fmt.Sprintf("%s/trade2/search/poe2/%s/%s", OfficialTradeBaseURL, url.PathEscape(lg), url.PathEscape(id))
 }
 
-// IsOfficialTradeWebURL validates that rawURL is an HTTPS Official PoE2 Trade Web search URL
-// before handing it off to the OS default browser.
+// IsOfficialTradeWebURL validates that rawURL is a clean HTTPS Official PoE2 Trade Web search URL
+// with exactly two non-empty {league}/{searchID} path segments and no query/fragment injection.
 func IsOfficialTradeWebURL(rawURL string) bool {
 	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return false
@@ -134,10 +137,19 @@ func IsOfficialTradeWebURL(rawURL string) bool {
 	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "www.pathofexile.com") || u.User != nil {
 		return false
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
 	if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "\\") {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/trade2/search/poe2/") && len(u.Path) > len("/trade2/search/poe2/")
+	const prefix = "/trade2/search/poe2/"
+	if !strings.HasPrefix(u.Path, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(u.Path, prefix)
+	parts := strings.Split(rest, "/")
+	return len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != ""
 }
 
 // decodeTradeJSON validates an Official Trade2 HTTP response and unmarshals JSON into dst.

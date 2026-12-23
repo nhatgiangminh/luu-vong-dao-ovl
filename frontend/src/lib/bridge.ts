@@ -136,6 +136,7 @@ export interface ListingSummary {
   league: string;
   totalMatches: number;
   fetchedCount: number;
+  unconvertedCount?: number;
   trimmedOutliers: number;
   instantBuyoutOnly: boolean;
   medianPrice?: string;

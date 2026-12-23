@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +64,7 @@ type MetadataService struct {
 	statsByTemplate         map[string][]StatEntry
 	statsByUnsignedTemplate map[string][]StatEntry
 	itemsByBase             map[string]ItemEntry
+	baseTypesByLen          []string // non-unique base types sorted longest-first for Magic title matching
 }
 
 // Matches numeric roll values inside modifier lines so concrete rolls become Trade2 "#" templates.
@@ -253,6 +255,36 @@ func (s *MetadataService) LookupBaseType(baseType string) (ItemEntry, bool) {
 	return entry, ok
 }
 
+// ResolveBaseTypeFromTitle extracts the canonical PoE2 base type from an affix-decorated
+// Magic item title (e.g. "Sanguine Sapphire Ring of the Tempest" -> "Sapphire Ring")
+// by matching the longest known non-unique base type on word boundaries.
+func (s *MetadataService) ResolveBaseTypeFromTitle(title string) (string, bool) {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return "", false
+	}
+	lowerTitle := strings.ToLower(trimmed)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if exact, ok := s.itemsByBase[lowerTitle]; ok && !exact.Unique {
+		return exact.Type, true
+	}
+	for _, base := range s.baseTypesByLen {
+		lowerBase := strings.ToLower(base)
+		if idx := strings.Index(lowerTitle, lowerBase); idx >= 0 {
+			beforeOK := idx == 0 || lowerTitle[idx-1] == ' '
+			afterIdx := idx + len(lowerBase)
+			afterOK := afterIdx == len(lowerTitle) || lowerTitle[afterIdx] == ' '
+			if beforeOK && afterOK {
+				return base, true
+			}
+		}
+	}
+	return "", false
+}
+
 // fetchJSON executes a GET request through the Trade Session transport with a descriptive
 // User-Agent and classifies HTTP 401/403 or HTML Cloudflare/login challenges as SessionRequired.
 func (s *MetadataService) fetchJSON(ctx context.Context, path string, dst any) error {
@@ -429,11 +461,25 @@ func (s *MetadataService) applySnapshot(snap MetadataSnapshot) {
 		itemsByBase[key] = it
 	}
 
+	baseTypesByLen := make([]string, 0, len(itemsByBase))
+	for _, it := range itemsByBase {
+		if !it.Unique && it.Type != "" {
+			baseTypesByLen = append(baseTypesByLen, it.Type)
+		}
+	}
+	sort.Slice(baseTypesByLen, func(i, j int) bool {
+		if len(baseTypesByLen[i]) != len(baseTypesByLen[j]) {
+			return len(baseTypesByLen[i]) > len(baseTypesByLen[j])
+		}
+		return baseTypesByLen[i] < baseTypesByLen[j]
+	})
+
 	s.mu.Lock()
 	s.snapshot = snap
 	s.statsByTemplate = statsByTemplate
 	s.statsByUnsignedTemplate = statsByUnsignedTemplate
 	s.itemsByBase = itemsByBase
+	s.baseTypesByLen = baseTypesByLen
 	s.mu.Unlock()
 }
 

@@ -276,4 +276,40 @@ describe("GearCheckPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Trade Browser" }));
     expect(fake.openTradeBrowser).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores Enter on select controls, deduplicates rapid double-Enter, and warns on unconverted currencies", async () => {
+    let resolveSearch!: (s: ListingSummary) => void;
+    const fake = createFakeBridge(
+      () =>
+        new Promise<ListingSummary>((resolve) => {
+          resolveSearch = resolve;
+        })
+    );
+    render(<GearCheckPanel bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitGearUpdate(sampleWeaponPayload);
+    });
+
+    // Pressing Enter while focused on the Corrupted <select> must NOT trigger a search.
+    const corruptedSelect = screen.getByLabelText("Corrupted filter");
+    fireEvent.keyDown(corruptedSelect, { key: "Enter" });
+    expect(fake.searchGear).not.toHaveBeenCalled();
+
+    // Rapid double-Enter before React re-renders must fire only a single Trade2 search.
+    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(fake.searchGear).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSearch({
+        ...defaultSummary,
+        unconvertedCount: 4,
+      });
+    });
+
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /Skipped 4 listings in unconverted currencies/i
+    );
+  });
 });

@@ -87,6 +87,48 @@ func TestBuildSearchPayloadMapsModsNormalizedStatsAndMetadata(t *testing.T) {
 	if _, _, err := trade.BuildSearchPayload(invalid, meta, trade.StatusSecurable); err == nil {
 		t.Fatalf("expected error for min > max bound")
 	}
+
+	// Unresolved checked modifiers must still fail even when default Corrupted:"no" is set.
+	allUnresolved := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "Completely Unknown Mod"},
+		},
+	}
+	if _, _, err := trade.BuildSearchPayload(allUnresolved, meta, trade.StatusSecurable); err == nil {
+		t.Fatalf("expected unresolved-mods error even when Corrupted:no is set")
+	}
+
+	// Magic item with MatchBaseType extracts canonical base type ("Sapphire Ring") from affix-decorated title,
+	// and omits query.type when no canonical base matches rather than sending the raw Magic title.
+	magicKnown := trade.GearSearchInput{
+		Rarity:        "Magic",
+		ItemClass:     "Rings",
+		BaseType:      "Sanguine Sapphire Ring of the Tempest",
+		MatchBaseType: true,
+	}
+	magicPayload, _, err := trade.BuildSearchPayload(magicKnown, meta, trade.StatusSecurable)
+	if err != nil {
+		t.Fatalf("BuildSearchPayload magic known base failed: %v", err)
+	}
+	if magicPayload.Query.Type != "Sapphire Ring" {
+		t.Fatalf("expected canonical Magic base type Sapphire Ring, got %q", magicPayload.Query.Type)
+	}
+
+	magicUnknown := trade.GearSearchInput{
+		Rarity:        "Magic",
+		ItemClass:     "Rings",
+		BaseType:      "Arcane Unlisted Band of Speed",
+		MatchBaseType: true,
+	}
+	magicUnknownPayload, _, err := trade.BuildSearchPayload(magicUnknown, meta, trade.StatusSecurable)
+	if err != nil {
+		t.Fatalf("BuildSearchPayload magic unknown base failed: %v", err)
+	}
+	if magicUnknownPayload.Query.Type != "" {
+		t.Fatalf("expected empty query.type for unmapped Magic title, got %q", magicUnknownPayload.Query.Type)
+	}
 }
 
 func TestSearchClientBatchesFetchAndFallsBackFromSecurable(t *testing.T) {
@@ -133,7 +175,7 @@ func TestSearchClientBatchesFetchAndFallsBackFromSecurable(t *testing.T) {
 			},
 		}
 
-		client := trade.NewSearchClient(tr, nil, func() time.Time { return now })
+		client := trade.NewSearchClient(tr, nil)
 		res, err := client.Search(context.Background(), "Dawn of the Hunt", trade.GearSearchInput{ItemClass: "Quarterstaves"})
 		if err != nil {
 			t.Fatalf("Search failed: %v", err)
@@ -170,7 +212,7 @@ func TestSearchClientBatchesFetchAndFallsBackFromSecurable(t *testing.T) {
 			},
 		}
 
-		client := trade.NewSearchClient(tr, nil, func() time.Time { return now })
+		client := trade.NewSearchClient(tr, nil)
 		res, err := client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"})
 		if err != nil {
 			t.Fatalf("Search fallback failed: %v", err)
@@ -253,6 +295,48 @@ func TestSummarizeListingsPrioritizesBuyoutTrimsOutliersAndConvertsCurrency(t *t
 	if chaosSummary.MedianPrice != "255 chaos" || chaosSummary.Currency != "chaos" {
 		t.Fatalf("unexpected chaos display currency median: %+v", chaosSummary)
 	}
+
+	// Flat market (IQR == 0): legitimate slightly-cheaper listing (45 ex) must be kept alongside 50 ex cluster,
+	// while a blatant price-fixer (5 ex) and troll (500 ex) are still trimmed.
+	flatRes := trade.SearchResult{
+		SearchID:     "q-flat",
+		SearchURL:    trade.TradeWebSearchURL("Standard", "q-flat"),
+		League:       "Standard",
+		TotalMatches: 9,
+		Listings: []trade.RawListing{
+			{ID: "f0", Amount: 5, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-1 * time.Minute)},
+			{ID: "f1", Amount: 45, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-2 * time.Minute)},
+			{ID: "f2", Amount: 50, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-3 * time.Minute)},
+			{ID: "f3", Amount: 50, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-4 * time.Minute)},
+			{ID: "f4", Amount: 50, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-5 * time.Minute)},
+			{ID: "f5", Amount: 50, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-6 * time.Minute)},
+			{ID: "f6", Amount: 50, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-7 * time.Minute)},
+			{ID: "f7", Amount: 55, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-8 * time.Minute)},
+			{ID: "f8", Amount: 500, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-9 * time.Minute)},
+		},
+	}
+	flatSummary := trade.SummarizeListings(flatRes, rates, "exalted", nil, now)
+	if flatSummary.TrimmedOutliers != 2 || len(flatSummary.Listings) != 7 || flatSummary.Listings[0].PricePrimary != "45 ex" {
+		t.Fatalf("flat market over-trimmed legitimate cheaper buyout: trimmed=%d listings=%+v", flatSummary.TrimmedOutliers, flatSummary.Listings)
+	}
+
+	// Missing exchange rates (unsynced Price Catalog): Divine listings are reported in UnconvertedCount
+	// rather than silently vanishing behind a lone Exalted listing.
+	mixedRes := trade.SearchResult{
+		SearchID:     "q-mixed",
+		SearchURL:    trade.TradeWebSearchURL("Standard", "q-mixed"),
+		League:       "Standard",
+		TotalMatches: 3,
+		Listings: []trade.RawListing{
+			{ID: "m1", Amount: 5, Currency: "exalted", InstantBuyout: true, IndexedAt: now.Add(-1 * time.Minute)},
+			{ID: "m2", Amount: 2, Currency: "divine", InstantBuyout: true, IndexedAt: now.Add(-2 * time.Minute)},
+			{ID: "m3", Amount: 3, Currency: "divine", InstantBuyout: true, IndexedAt: now.Add(-3 * time.Minute)},
+		},
+	}
+	mixedSummary := trade.SummarizeListings(mixedRes, catalog.Rates{}, "auto", nil, now)
+	if mixedSummary.UnconvertedCount != 2 || len(mixedSummary.Listings) != 1 {
+		t.Fatalf("expected UnconvertedCount=2 with unsynced rates, got %+v", mixedSummary)
+	}
 }
 
 func TestIsOfficialTradeWebURL(t *testing.T) {
@@ -266,6 +350,10 @@ func TestIsOfficialTradeWebURL(t *testing.T) {
 		"https://evil.example/trade2/search/poe2/Standard/abc",
 		"https://user@www.pathofexile.com/trade2/search/poe2/Standard/abc",
 		"https://www.pathofexile.com/trade2/search/poe2/../account",
+		"https://www.pathofexile.com/trade2/search/poe2/Standard/abc?extra=1",
+		"https://www.pathofexile.com/trade2/search/poe2/Standard/abc#frag",
+		"https://www.pathofexile.com/trade2/search/poe2/Standard/",
+		"https://www.pathofexile.com/trade2/search/poe2/Dawn of the Hunt/abc",
 		"file:///C:/Windows/System32/cmd.exe",
 	} {
 		if trade.IsOfficialTradeWebURL(bad) {

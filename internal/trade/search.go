@@ -156,18 +156,13 @@ type SearchResult struct {
 type SearchClient struct {
 	transport Transport
 	meta      *MetadataService
-	now       func() time.Time
 }
 
 // NewSearchClient creates a SearchClient backed by transport and optional cached Trade2 metadata.
-func NewSearchClient(transport Transport, meta *MetadataService, now func() time.Time) *SearchClient {
-	if now == nil {
-		now = time.Now
-	}
+func NewSearchClient(transport Transport, meta *MetadataService) *SearchClient {
 	return &SearchClient{
 		transport: transport,
 		meta:      meta,
-		now:       now,
 	}
 }
 
@@ -223,9 +218,19 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 	}
 
 	// Only lock exact BaseType when explicitly requested or when item class has no known Trade2 category.
+	// Magic items carry affix-decorated titles (e.g. "Sanguine Sapphire Ring of the Tempest"), so
+	// extract the canonical base type from cached /data/items metadata or omit query.type to avoid HTTP 400.
 	baseType := ""
 	if trimmedBase := strings.TrimSpace(input.BaseType); trimmedBase != "" && (input.MatchBaseType || categoryOpt == "") {
-		baseType = trimmedBase
+		if strings.EqualFold(strings.TrimSpace(input.Rarity), "Magic") {
+			if meta != nil {
+				if canonical, ok := meta.ResolveBaseTypeFromTitle(trimmedBase); ok {
+					baseType = canonical
+				}
+			}
+		} else {
+			baseType = trimmedBase
+		}
 	}
 
 	// Step 4: Populate misc_filters (item level and corrupted status).
@@ -245,8 +250,9 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 		hasMisc = true
 	}
 
-	// Reject queries where every checked modifier failed to resolve and no other filter narrowed the search.
-	if len(input.Stats) > 0 && len(statFilters) == 0 && !hasEquip && !hasMisc && baseType == "" {
+	// Reject queries where every checked modifier failed to resolve and no equipment stat narrowed
+	// the search (do not let default Corrupted:"no" silently run an unfiltered floor-price query).
+	if len(input.Stats) > 0 && len(statFilters) == 0 && !hasEquip {
 		return SearchPayload{}, skippedMods, fmt.Errorf("checked modifiers could not be resolved to Trade2 stat IDs — sync Trade2 metadata first")
 	}
 

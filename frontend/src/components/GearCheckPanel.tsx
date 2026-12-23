@@ -168,10 +168,12 @@ export function GearCheckPanel({ bridge }: Props) {
   const [summary, setSummary] = useState<ListingSummary | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
+  const searchingRef = useRef(false);
 
   useEffect(() => {
     const offUpdate = bridge.onGearUpdate((next) => {
       searchSeqRef.current += 1;
+      searchingRef.current = false;
       setPayload(next);
       setTolerancePct(next.tolerancePercent);
       setToleranceMode(next.toleranceMode);
@@ -188,6 +190,7 @@ export function GearCheckPanel({ bridge }: Props) {
     });
     const offHide = bridge.onGearHide(() => {
       searchSeqRef.current += 1;
+      searchingRef.current = false;
       setPayload(null);
       setSearching(false);
       setSummary(null);
@@ -201,7 +204,7 @@ export function GearCheckPanel({ bridge }: Props) {
 
   // Build the explicit GearSearchRequest from currently checked filters and invoke backend Trade2 search.
   const handleSearch = useCallback(async () => {
-    if (!payload || searching) return;
+    if (!payload || searchingRef.current) return;
 
     let req: GearSearchRequest;
     try {
@@ -247,6 +250,7 @@ export function GearCheckPanel({ bridge }: Props) {
     }
 
     const seq = ++searchSeqRef.current;
+    searchingRef.current = true;
     setSearching(true);
     setSearchError(null);
 
@@ -260,6 +264,7 @@ export function GearCheckPanel({ bridge }: Props) {
       setSearchError(err instanceof Error ? err.message : "Trade2 search failed");
     } finally {
       if (searchSeqRef.current === seq) {
+        searchingRef.current = false;
         setSearching(false);
       }
     }
@@ -271,12 +276,12 @@ export function GearCheckPanel({ bridge }: Props) {
     matchBaseType,
     nativeRows,
     payload,
-    searching,
     socketedRows,
     statRows,
   ]);
 
-  // Keyboard shortcuts: Escape closes panel & restores PoE2 focus; Enter triggers live search.
+  // Keyboard shortcuts: Escape closes panel & restores PoE2 focus; Enter triggers live search
+  // (skipping buttons, select dropdowns, IME composition, and key repeats).
   useEffect(() => {
     if (!payload) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -285,7 +290,13 @@ export function GearCheckPanel({ bridge }: Props) {
         void bridge.closeGearPanel(true);
         return;
       }
-      if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) {
+      if (
+        e.key === "Enter" &&
+        !e.isComposing &&
+        !e.repeat &&
+        !(e.target instanceof HTMLButtonElement) &&
+        !(e.target instanceof HTMLSelectElement)
+      ) {
         e.preventDefault();
         void handleSearch();
       }
@@ -558,9 +569,11 @@ export function GearCheckPanel({ bridge }: Props) {
               )}
             </div>
 
-            {summary.fetchedCount > 0 && summary.listings.length === 0 && (
-              <p className="mt-2 text-[11px] text-amber-300/90">
-                Found {summary.fetchedCount} listings, but Price Catalog exchange rates are not synced yet to convert them.
+            {(summary.unconvertedCount ?? 0) > 0 && (
+              <p role="note" className="mt-2 text-[11px] text-amber-300/90">
+                Skipped {summary.unconvertedCount} listing
+                {summary.unconvertedCount === 1 ? "" : "s"} in unconverted
+                currencies — refresh Price Catalog to include Divine/Chaos rates.
               </p>
             )}
 
