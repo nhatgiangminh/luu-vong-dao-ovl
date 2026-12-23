@@ -1952,6 +1952,51 @@ Item Level: 79
 	if len(wand.NativeMods) != 1 || wand.NativeMods[0].Text != "+4 to Level of all Lightning Spell Skills" {
 		t.Fatalf("Wand metadata leaked into NativeMods: %+v", wand.NativeMods)
 	}
+
+	// Quality Flask & Charm property lines (Recovers / Consumes / Lasts / Used when) must not leak into modifiers.
+	cb.captureText = `Item Class: Life Flasks
+Rarity: Magic
+Bubbling Ultimate Life Flask of the Alchemist
+--------
+Quality: +20% (augmented)
+Recovers 1104 (augmented) Life over 3 Seconds
+Consumes 10 of 75 Charges on use
+Currently has 75 Charges
+--------
+Requires: Level 60
+--------
+Item Level: 81
+--------
+25% increased Amount Recovered
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quality Flask: %v", err)
+	}
+	flask := desktop.lastGearShow().payload
+	if len(flask.NativeMods) != 1 || flask.NativeMods[0].Text != "25% increased Amount Recovered" {
+		t.Fatalf("Quality Flask property lines leaked into NativeMods: %+v", flask.NativeMods)
+	}
+
+	cb.captureText = `Item Class: Charms
+Rarity: Magic
+Chemist's Thawing Charm of Refilling
+--------
+Quality: +20% (augmented)
+Lasts 3.60 (augmented) Seconds
+Consumes 40 of 80 Charges on use
+Used when you become Frozen
+--------
+Item Level: 79
+--------
+20% reduced Charges used
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quality Charm: %v", err)
+	}
+	charm := desktop.lastGearShow().payload
+	if len(charm.NativeMods) != 1 || charm.NativeMods[0].Text != "20% reduced Charges used" {
+		t.Fatalf("Quality Charm property lines leaked into NativeMods: %+v", charm.NativeMods)
+	}
 }
 
 func TestGearCheckWeaponNormalizedDPSCorruptedDefaultAndFocusReturn(t *testing.T) {
@@ -2089,10 +2134,13 @@ Item Level: 81
 		t.Fatalf("non-local ES Recharge Rate skewed Normalized ES: got %d, want 960", es)
 	}
 
-	// Weapon with flat physical rune + attack speed rune:
+	// Weapon with flat physical rune + attack speed rune + non-local ally AS mod + spell-only flat rune:
+	// Non-local "Allies in your Presence have 20% increased Attack Speed" and "Adds 5 to 15 Cold Damage to Spells (rune)"
+	// must NOT affect local APS or local eDPS normalization.
 	// Base phys=90 + flat phys rune avg 10 = 100; Quality=+20%, no inc phys -> displayed phys=120;
 	// Base APS=1.0, native 20% inc AS + 10% AS rune -> displayed APS=1.30;
-	// Normalized excl. runes: phys avg = (120/1.2 - 10)*1.2 = 108, APS = 1.30*(1.2/1.3) = 1.20 -> pDPS = 129.6.
+	// Displayed elem 50-50 (avg 50) must stay untouched by the spell-only Cold rune -> eDPS = 50 * 1.20 = 60.0;
+	// Normalized excl. runes: phys avg = (120/1.2 - 10)*1.2 = 108, APS = 1.30*(1.2/1.3) = 1.20 -> pDPS = 129.6, total = 189.6.
 	cb.captureText = `Item Class: One Hand Maces
 Rarity: Rare
 Iron Crag
@@ -2100,20 +2148,23 @@ Expert Warhammer
 --------
 Quality: +20% (augmented)
 Physical Damage: 120-120 (augmented)
+Elemental Damage: 50-50 (augmented)
 Attacks per Second: 1.30 (augmented)
 --------
 Item Level: 80
 --------
 Adds 5 to 15 Physical Damage (rune)
+Adds 5 to 15 Cold Damage to Spells (rune)
 10% increased Attack Speed (rune)
 --------
 20% increased Attack Speed
+Allies in your Presence have 20% increased Attack Speed
 `
 	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
 		t.Fatalf("HandleUnifiedHotkey flat phys + AS rune weapon: %v", err)
 	}
-	if gotWep := desktop.lastGearShow().payload.NormalizedStats; gotWep.PDPS != 129.6 || gotWep.TotalDPS != 129.6 {
-		t.Fatalf("flat phys / AS rune normalization wrong: got %+v, want pDPS=129.6", gotWep)
+	if gotWep := desktop.lastGearShow().payload.NormalizedStats; gotWep.PDPS != 129.6 || gotWep.EDPS != 60.0 || gotWep.TotalDPS != 189.6 {
+		t.Fatalf("flat phys / AS / spell rune normalization wrong: got %+v, want pDPS=129.6 eDPS=60.0 total=189.6", gotWep)
 	}
 
 	// Triggering Quick Check on a currency drop while Gear Check Panel is open must close the panel.

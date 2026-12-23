@@ -354,6 +354,7 @@ func isMetadataLine(line string) bool {
 		"Waystone Tier:", "Waystone Drop Chance:", "Monster Pack Size:",
 		"Magic Monsters:", "Rare Monsters:", "Item Rarity:", "Item Quantity:",
 		"Remaining Uses:", "Charm Slots:", "Charges:", "Currently has ",
+		"Recovers ", "Consumes ", "Used when ", "Lasts ",
 		"Note:",
 	}
 	for _, p := range prefixes {

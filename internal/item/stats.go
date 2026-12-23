@@ -43,8 +43,8 @@ type rawGearProperties struct {
 var (
 	damagePairRe  = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)`)
 	floatTokenRe  = regexp.MustCompile(`\d+(?:\.\d+)?`)
-	incPctModRe   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)%\s+increased\s+(.+)`)
-	flatAddsModRe = regexp.MustCompile(`(?i)adds\s+(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)\s+(physical|fire|cold|lightning|chaos)\s+damage`)
+	incPctModRe   = regexp.MustCompile(`(?i)^\+?(\d+(?:\.\d+)?)%\s+increased\s+(.+)$`)
+	flatAddsModRe = regexp.MustCompile(`(?i)^adds\s+(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)\s+(physical|fire|cold|lightning|chaos)\s+damage$`)
 )
 
 func parseRawStatLine(line string, out *rawGearProperties) {
