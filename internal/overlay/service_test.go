@@ -2366,6 +2366,22 @@ func sampleTradeMetadataResponse(req trade.Request) (trade.Response, error) {
 	}
 }
 
+func setTestLeague(t *testing.T, svc *overlay.Service, league string) {
+	t.Helper()
+	cfg := svc.Config()
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         cfg.UnifiedHotkey,
+		QuickCheckHotkey:      cfg.QuickCheckHotkey,
+		League:                league,
+		ModTolerancePercent:   cfg.ModTolerancePercent,
+		ModToleranceMode:      cfg.ModToleranceMode,
+		DisplayCurrency:       cfg.DisplayCurrency,
+		CatalogRefreshMinutes: cfg.CatalogRefreshMinutes,
+	}); err != nil {
+		t.Fatalf("UpdateSettings(league=%q) failed: %v", league, err)
+	}
+}
+
 func TestTradeMetadataSyncStartupHydrationAndActiveLeagueWiring(t *testing.T) {
 	dir := t.TempDir()
 	store, err := config.NewStore(dir)
@@ -2428,9 +2444,7 @@ func TestTradeMetadataSyncStartupHydrationAndActiveLeagueWiring(t *testing.T) {
 
 	// Step 2: Switch active league to a live league fetched from Trade2 metadata and verify
 	// it drives both Price Catalog refreshes and Gear Check payloads.
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague failed: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
 		t.Fatalf("RefreshCatalog for active league failed: %v", err)
 	}
@@ -2594,9 +2608,7 @@ func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *te
 	<-started
 
 	// Switch active league to "Dawn of the Hunt" while "Standard" HTTP fetch is still in flight.
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague failed: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 
 	// Release the in-flight "Standard" fetch and wait for it to finish.
 	close(release)
@@ -2619,9 +2631,7 @@ func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *te
 	if err := os.WriteFile(priceCatalog.CachePath("Corrupt League"), []byte("{not-json"), 0o644); err != nil {
 		t.Fatalf("write corrupt cache: %v", err)
 	}
-	if err := svc.SetLeague("Corrupt League"); err != nil {
-		t.Fatalf("SetLeague(Corrupt League) failed: %v", err)
-	}
+	setTestLeague(t, svc, "Corrupt League")
 	if count, _, _ := svc.CatalogStatus(); count != 0 {
 		t.Fatalf("expected corrupt league cache to clear previous league entries, got %d", count)
 	}
@@ -2710,9 +2720,7 @@ func TestGearCheckSearchEndToEndSummaryCurrencyAndTradeWebURL(t *testing.T) {
 	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
 		t.Fatalf("SyncTradeMetadata: %v", err)
 	}
-	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
-		t.Fatalf("SetLeague: %v", err)
-	}
+	setTestLeague(t, svc, "Dawn of the Hunt")
 	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
 		t.Fatalf("RefreshCatalog: %v", err)
 	}

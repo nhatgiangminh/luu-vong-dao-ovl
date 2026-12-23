@@ -397,43 +397,6 @@ func (s *Service) TradeMetadataStatus() TradeMetadataStatus {
 	return status
 }
 
-// SetLeague updates the active PoE2 league, persists config.json, and switches the
-// local Price Catalog cache so both Price Catalog and Gear Check target the active league.
-func (s *Service) SetLeague(league string) error {
-	trimmed := strings.TrimSpace(league)
-	if trimmed == "" {
-		return fmt.Errorf("league name cannot be empty")
-	}
-
-	// Serialize config writes so rapid league selections cannot overwrite each other out of order.
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-
-	s.mu.Lock()
-	nextCfg := s.cfg
-	s.mu.Unlock()
-
-	if nextCfg.League == trimmed {
-		return nil
-	}
-	nextCfg.League = trimmed
-	nextCfg = nextCfg.Normalize()
-
-	if err := s.store.Save(nextCfg); err != nil {
-		return fmt.Errorf("save league config: %w", err)
-	}
-
-	s.mu.Lock()
-	s.cfg = nextCfg
-	s.mu.Unlock()
-
-	// Switch the local Price Catalog cache to the new league (clears previous league entries if uncached).
-	if s.catalog != nil {
-		_ = s.catalog.LoadCached(nextCfg.League)
-	}
-	return nil
-}
-
 // ResolveStatID maps a parsed modifier line and slot kind to its Official Trade2 stat ID in O(1) time.
 func (s *Service) ResolveStatID(kind item.ModKind, modText string) (trade.StatEntry, bool) {
 	if s.tradeMeta == nil {
