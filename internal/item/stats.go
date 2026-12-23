@@ -55,6 +55,12 @@ func parseRawStatLine(line string, out *rawGearProperties) {
 		}
 	case strings.HasPrefix(line, "Elemental Damage:"):
 		out.elemDamages = append(out.elemDamages, parseDamagePairs(strings.TrimPrefix(line, "Elemental Damage:"))...)
+	case strings.HasPrefix(line, "Fire Damage:"):
+		out.elemDamages = append(out.elemDamages, parseDamagePairs(strings.TrimPrefix(line, "Fire Damage:"))...)
+	case strings.HasPrefix(line, "Cold Damage:"):
+		out.elemDamages = append(out.elemDamages, parseDamagePairs(strings.TrimPrefix(line, "Cold Damage:"))...)
+	case strings.HasPrefix(line, "Lightning Damage:"):
+		out.elemDamages = append(out.elemDamages, parseDamagePairs(strings.TrimPrefix(line, "Lightning Damage:"))...)
 	case strings.HasPrefix(line, "Chaos Damage:"):
 		if pairs := parseDamagePairs(strings.TrimPrefix(line, "Chaos Damage:")); len(pairs) > 0 {
 			out.chaosDamage = pairs[0]

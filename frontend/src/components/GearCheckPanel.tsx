@@ -87,7 +87,7 @@ function buildNormalizedStatRows(
     const bounds = computeBounds(val, isFloat, tolerancePct, mode);
     rows.push({
       id,
-      label,
+      label: `${label}: ${val}`,
       value: val,
       isFloat,
       checked: false,
@@ -212,7 +212,9 @@ export function GearCheckPanel({ bridge }: Props) {
             {payload.title}
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
-            <span className="truncate">{payload.baseType}</span>
+            {payload.baseType && payload.baseType !== payload.title && (
+              <span className="truncate">{payload.baseType}</span>
+            )}
             {payload.gearGroup && (
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
                 {payload.gearGroup}

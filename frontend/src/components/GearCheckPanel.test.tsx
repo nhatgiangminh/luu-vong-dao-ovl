@@ -121,7 +121,8 @@ describe("GearCheckPanel", () => {
     expect(screen.getByText("P1")).toBeInTheDocument();
     expect(screen.getByText("Hybrid")).toBeInTheDocument();
     expect(screen.getByText("Socketed Mods (1)")).toBeInTheDocument();
-    expect(screen.getByText("Total DPS")).toBeInTheDocument();
+    expect(screen.getByText("Total DPS: 456.8")).toBeInTheDocument();
+    expect(screen.getByText("Physical DPS (pDPS): 360")).toBeInTheDocument();
 
     // Uncorrupted gear defaults Corrupted filter to "no".
     expect(screen.getByLabelText("Corrupted filter")).toHaveValue("no");

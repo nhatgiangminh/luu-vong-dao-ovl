@@ -1997,6 +1997,28 @@ Item Level: 79
 	if len(charm.NativeMods) != 1 || charm.NativeMods[0].Text != "20% reduced Charges used" {
 		t.Fatalf("Quality Charm property lines leaked into NativeMods: %+v", charm.NativeMods)
 	}
+
+	// Catalysed Ring ("Quality (Life Modifiers): +20% (augmented)") must not leak into modifiers.
+	cb.captureText = `Item Class: Rings
+Rarity: Rare
+Blood Loop
+Ruby Ring
+--------
+Quality (Life Modifiers): +20% (augmented)
+--------
+Item Level: 81
+--------
++24% to Fire Resistance (implicit)
+--------
++95 to Maximum Life
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Catalysed Ring: %v", err)
+	}
+	ring := desktop.lastGearShow().payload
+	if len(ring.NativeMods) != 2 {
+		t.Fatalf("Catalysed Quality line leaked into NativeMods: %+v", ring.NativeMods)
+	}
 }
 
 func TestGearCheckWeaponNormalizedDPSCorruptedDefaultAndFocusReturn(t *testing.T) {
@@ -2165,6 +2187,32 @@ Allies in your Presence have 20% increased Attack Speed
 	}
 	if gotWep := desktop.lastGearShow().payload.NormalizedStats; gotWep.PDPS != 129.6 || gotWep.EDPS != 60.0 || gotWep.TotalDPS != 189.6 {
 		t.Fatalf("flat phys / AS / spell rune normalization wrong: got %+v, want pDPS=129.6 eDPS=60.0 total=189.6", gotWep)
+	}
+
+	// PoE2 split elemental weapon lines (Fire Damage / Cold Damage / Lightning Damage) compute eDPS and do not leak into mods.
+	cb.captureText = `Item Class: Bows
+Rarity: Rare
+Tempest String
+Expert Dualstring Bow
+--------
+Fire Damage: 20-40 (augmented)
+Lightning Damage: 10-50 (augmented)
+Attacks per Second: 1.50
+--------
+Item Level: 81
+--------
++30% to Fire Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey split elemental weapon: %v", err)
+	}
+	splitElem := desktop.lastGearShow().payload
+	// Fire avg = 30, Lightning avg = 30 -> total elem avg = 60 -> eDPS = 60 * 1.50 = 90.0.
+	if !splitElem.NormalizedStats.HasWeaponStats || splitElem.NormalizedStats.EDPS != 90.0 || splitElem.NormalizedStats.TotalDPS != 90.0 {
+		t.Fatalf("split elemental weapon eDPS mismatch: got %+v, want eDPS=90.0", splitElem.NormalizedStats)
+	}
+	if len(splitElem.NativeMods) != 1 || splitElem.NativeMods[0].Text != "+30% to Fire Resistance" {
+		t.Fatalf("split elemental weapon lines leaked into NativeMods: %+v", splitElem.NativeMods)
 	}
 
 	// Triggering Quick Check on a currency drop while Gear Check Panel is open must close the panel.
