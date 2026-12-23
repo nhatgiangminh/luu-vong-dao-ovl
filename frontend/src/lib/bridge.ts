@@ -175,7 +175,7 @@ export interface OverlayBridge {
   openTradeBrowser(): Promise<void>;
   syncTradeMetadata(): Promise<void>;
   refreshCatalog(): Promise<void>;
-  setLeague(league: string): Promise<void>;
+  setHotkeySuspended(suspended: boolean): Promise<void>;
   updateSettings(update: SettingsUpdate): Promise<OverlayStatus>;
   searchGear(req: GearSearchRequest): Promise<ListingSummary>;
   openTradeWebURL(url: string): Promise<void>;
@@ -235,8 +235,8 @@ export function createWailsBridge(): OverlayBridge {
     async refreshCatalog() {
       await Call.ByName("main.OverlayBindings.RefreshCatalog");
     },
-    async setLeague(league: string) {
-      await Call.ByName("main.OverlayBindings.SetLeague", league);
+    async setHotkeySuspended(suspended: boolean) {
+      await Call.ByName("main.OverlayBindings.SetHotkeySuspended", suspended);
     },
     async updateSettings(update: SettingsUpdate) {
       return Call.ByName(

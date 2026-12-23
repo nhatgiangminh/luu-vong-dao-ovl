@@ -3253,18 +3253,35 @@ func TestSettingsLiveHotkeyRebindRollbackToleranceCurrencyIntervalAndPersistence
 		t.Fatalf("expected Quick Check hotkey to show tooltip only (gearOpen=%v tooltip=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
 	}
 
-	// Verify Pause/Resume unregisters & re-registers the NEW rebound hotkeys (not stale Ctrl+D).
+	// Verify SetHotkeySuspended temporarily unregisters and restores OS shortcuts without changing paused state.
+	if err := svc.SetHotkeySuspended(true); err != nil {
+		t.Fatalf("SetHotkeySuspended(true): %v", err)
+	}
+	if reg.has("Ctrl+Shift+Q") || reg.has("Alt+F2") || svc.IsPaused() {
+		t.Fatalf("expected hotkeys suspended while IsPaused stays false")
+	}
+	if err := svc.SetHotkeySuspended(false); err != nil {
+		t.Fatalf("SetHotkeySuspended(false): %v", err)
+	}
+	if !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
+		t.Fatalf("expected hotkeys restored after SetHotkeySuspended(false)")
+	}
+
+	// Verify Pause/Resume unregisters & re-registers the NEW rebound hotkeys, and rolls paused
+	// back to true if an OS conflict prevents re-registration on resume.
 	if err := svc.SetPaused(true); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 	if reg.has("Ctrl+Shift+Q") || reg.has("Alt+F2") {
 		t.Fatalf("expected rebound hotkeys unregistered when paused")
 	}
-	if err := svc.SetPaused(false); err != nil {
-		t.Fatalf("SetPaused(false): %v", err)
+	reg.conflictKeys["Ctrl+Shift+Q"] = errors.New("stolen while paused")
+	if paused, err := svc.TogglePaused(); err == nil || !paused || !svc.IsPaused() {
+		t.Fatalf("expected resume conflict to keep paused=true, got paused=%v err=%v", paused, err)
 	}
-	if !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
-		t.Fatalf("expected rebound hotkeys re-registered on resume")
+	delete(reg.conflictKeys, "Ctrl+Shift+Q")
+	if paused, err := svc.TogglePaused(); err != nil || paused || !reg.has("Ctrl+Shift+Q") || !reg.has("Alt+F2") {
+		t.Fatalf("expected resume after conflict cleared to re-register hotkeys, got paused=%v err=%v", paused, err)
 	}
 
 	// Step 4: Simulate app restart and confirm all persisted settings reload accurately from config.json.
@@ -3282,5 +3299,34 @@ func TestSettingsLiveHotkeyRebindRollbackToleranceCurrencyIntervalAndPersistence
 		reloaded.DisplayCurrency != "chaos" ||
 		reloaded.CatalogRefreshMinutes != 15 {
 		t.Fatalf("reloaded config mismatch after restart: %+v", reloaded)
+	}
+}
+
+func TestNormalizeHotkeyValidationRules(t *testing.T) {
+	valid := map[string]string{
+		"ctrl+d":       "Ctrl+D",
+		"ctrl+shift+1": "Ctrl+Shift+1",
+		"f4":           "F4",
+		"alt+space":    "Alt+Space",
+	}
+	for raw, want := range valid {
+		got, err := overlay.NormalizeHotkey(raw)
+		if err != nil || got != want {
+			t.Errorf("NormalizeHotkey(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		"d",
+		"Ctrl+",
+		"Meta+D",
+		"Ctrl+Alt+C",
+		"Ctrl+NotAKey",
+		"Ctrl+Shift",
+	} {
+		if got, err := overlay.NormalizeHotkey(invalid); err == nil {
+			t.Errorf("NormalizeHotkey(%q) unexpectedly succeeded with %q", invalid, got)
+		}
 	}
 }

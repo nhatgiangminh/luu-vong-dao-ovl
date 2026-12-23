@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { enStrings, type UIStrings } from "../i18n/en";
 import type {
   OverlayBridge,
@@ -35,9 +35,14 @@ function formFromStatus(status: OverlayStatus): FormState {
   };
 }
 
-// Convert a DOM KeyboardEvent into a Wails v3 Windows accelerator string (e.g. "Ctrl+Shift+D", "F4").
-// Returns null for bare modifier presses or unsupported keys so the recorder waits for a full combo.
+// Convert a DOM KeyboardEvent into a Wails v3 Windows accelerator string (e.g. "Ctrl+Shift+1", "F4").
+// Uses physical e.code for digits, OEM punctuation, and non-Latin/AltGr letters so shifted keys
+// (e.g. Shift+1 -> "!") record accurately, and rejects Win/Meta and bare modifier presses.
 function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
+  if (e.metaKey) {
+    return null;
+  }
+
   const key = e.key;
   if (
     key === "Control" ||
@@ -50,13 +55,49 @@ function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
     return null;
   }
 
+  const codeMap: Record<string, string> = {
+    Space: "Space",
+    Tab: "Tab",
+    Backspace: "Backspace",
+    Delete: "Delete",
+    Home: "Home",
+    End: "End",
+    PageUp: "Page Up",
+    PageDown: "Page Down",
+    ArrowLeft: "Left",
+    ArrowUp: "Up",
+    ArrowRight: "Right",
+    ArrowDown: "Down",
+    Semicolon: ";",
+    Equal: "=",
+    Comma: ",",
+    Minus: "-",
+    Period: ".",
+    Slash: "/",
+    Backquote: "`",
+    BracketLeft: "[",
+    Backslash: "\\",
+    BracketRight: "]",
+    Quote: "'",
+  };
+
   let mainKey: string | null = null;
-  if (/^[a-zA-Z0-9]$/.test(key)) {
+  const code = e.code ?? "";
+  if (/^Digit[0-9]$/.test(code)) {
+    mainKey = code.slice(5);
+  } else if (/^Key[A-Z]$/.test(code)) {
+    mainKey = code.slice(3);
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+    mainKey = code;
+  } else if (codeMap[code]) {
+    mainKey = codeMap[code];
+  } else if (/^[a-zA-Z0-9]$/.test(key)) {
+    // Fallback to e.key when synthetic keyboard events omit e.code.
     mainKey = key.toUpperCase();
   } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
     mainKey = key.toUpperCase();
   } else {
-    const namedMap: Record<string, string> = {
+    const keyFallbackMap: Record<string, string> = {
       " ": "Space",
       Tab: "Tab",
       Backspace: "Backspace",
@@ -81,7 +122,7 @@ function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
       "]": "]",
       "'": "'",
     };
-    mainKey = namedMap[key] ?? null;
+    mainKey = keyFallbackMap[key] ?? null;
   }
 
   if (!mainKey) {
@@ -105,12 +146,15 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
   const [status, setStatus] = useState<OverlayStatus | null>(null);
   const [form, setForm] = useState<FormState | null>(null);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
   const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Load initial overlay status/config and subscribe to live backend status updates.
+  // Load initial overlay status/config once on mount and subscribe to live backend status updates.
+  // Never depend on `dirty` here — otherwise the user's first edit would re-fetch and overwrite form state.
   useEffect(() => {
     let active = true;
     bridge
@@ -118,7 +162,7 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       .then((next) => {
         if (!active) return;
         setStatus(next);
-        setForm(formFromStatus(next));
+        setForm((prev) => (prev === null || !dirtyRef.current ? formFromStatus(next) : prev));
       })
       .catch((err: unknown) => {
         if (active) {
@@ -130,23 +174,33 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       if (!active) return;
       setStatus(next);
       // Only overwrite form inputs from background status ticks when the user has no unsaved edits.
-      setForm((prev) => (prev === null || !dirty ? formFromStatus(next) : prev));
+      setForm((prev) => (prev === null || !dirtyRef.current ? formFromStatus(next) : prev));
     });
 
     return () => {
       active = false;
       offStatus();
     };
-  }, [bridge, dirty, strings.errors.loadFailed]);
+  }, [bridge, strings.errors.loadFailed]);
 
-  // Capture key combinations while a hotkey field is in recording mode.
+  // Capture key combinations while a hotkey field is in recording mode, suspending active OS
+  // global hotkeys so pressing the currently bound shortcut reaches the recorder instead of firing.
   useEffect(() => {
     if (!recordingField) return;
+
+    void bridge.setHotkeySuspended(true).catch(() => {});
+
+    const cancelRecording = () => setRecordingField(null);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        cancelRecording();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") {
-        setRecordingField(null);
+        cancelRecording();
         return;
       }
       const accel = formatAcceleratorFromKeyEvent(e);
@@ -157,9 +211,17 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       setNotice(null);
       setRecordingField(null);
     };
+
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingField]);
+    window.addEventListener("blur", cancelRecording);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", cancelRecording);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      void bridge.setHotkeySuspended(false).catch(() => {});
+    };
+  }, [bridge, recordingField]);
 
   const patchForm = (patch: Partial<FormState>) => {
     setForm((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -180,15 +242,22 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       return;
     }
 
-    const tolPct = Number(form.modTolerancePercent);
-    if (!Number.isFinite(tolPct) || tolPct < 0 || tolPct > 50) {
+    const rawTol = form.modTolerancePercent.trim();
+    const tolPct = Number(rawTol);
+    if (rawTol === "" || !Number.isFinite(tolPct) || tolPct < 0 || tolPct > 50) {
       setError(strings.errors.invalidTolerance);
       setNotice(null);
       return;
     }
 
-    const refreshMins = Number(form.catalogRefreshMinutes);
-    if (!Number.isInteger(refreshMins) || refreshMins < 5 || refreshMins > 240) {
+    const rawRefresh = form.catalogRefreshMinutes.trim();
+    const refreshMins = Number(rawRefresh);
+    if (
+      rawRefresh === "" ||
+      !Number.isInteger(refreshMins) ||
+      refreshMins < 5 ||
+      refreshMins > 240
+    ) {
       setError(strings.errors.invalidInterval);
       setNotice(null);
       return;
@@ -494,7 +563,7 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
                   type="number"
                   min={0}
                   max={50}
-                  step={1}
+                  step="any"
                   value={form.modTolerancePercent}
                   onChange={(e) =>
                     patchForm({ modTolerancePercent: e.target.value })
@@ -599,15 +668,16 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
             <dd className="text-zinc-200">
               {status.catalogEntries > 0 ? (
                 <span>
-                  {status.catalogEntries} items indexed
+                  {status.catalogEntries} {strings.status.catalogIndexedSuffix}
                   {status.catalogSource && (
                     <span className="ml-1 text-zinc-400">
-                      via {status.catalogSource}
+                      {strings.status.catalogViaPrefix} {status.catalogSource}
                     </span>
                   )}
                   {status.catalogUpdatedAt && (
                     <span className="ml-1.5 text-zinc-400">
-                      (updated {status.catalogUpdatedAt})
+                      ({strings.status.catalogUpdatedPrefix}{" "}
+                      {status.catalogUpdatedAt})
                     </span>
                   )}
                 </span>
@@ -620,8 +690,9 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
             <dd className="text-zinc-200">
               {(status.tradeStatsCount ?? 0) > 0 ? (
                 <span>
-                  {status.tradeStatsCount} stats · {status.tradeItemsCount ?? 0}{" "}
-                  items
+                  {status.tradeStatsCount} {strings.status.tradeMetaStatsSuffix} ·{" "}
+                  {status.tradeItemsCount ?? 0}{" "}
+                  {strings.status.tradeMetaItemsSuffix}
                 </span>
               ) : (
                 strings.status.tradeMetaNotSynced

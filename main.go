@@ -148,18 +148,9 @@ func (b *OverlayBindings) SyncTradeMetadata() {
 	}
 }
 
-// SetLeague updates the active league for both Price Catalog and Gear Check, then refreshes catalog prices.
-func (b *OverlayBindings) SetLeague(league string) error {
-	if err := b.svc.SetLeague(league); err != nil {
-		return err
-	}
-	if b.onStatusChanged != nil {
-		b.onStatusChanged()
-	}
-	if b.triggerCatalogRefresh != nil {
-		b.triggerCatalogRefresh()
-	}
-	return nil
+// SetHotkeySuspended temporarily suspends OS global hotkeys while Settings records a new shortcut.
+func (b *OverlayBindings) SetHotkeySuspended(suspended bool) error {
+	return b.svc.SetHotkeySuspended(suspended)
 }
 
 // SearchGear runs an explicit live Official Trade2 search from Gear Check Panel and returns
@@ -524,6 +515,10 @@ func main() {
 	})
 	settingsWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel()
+		// Always resume global hotkeys if the player closes Settings mid-recording.
+		if err := svc.SetHotkeySuspended(false); err != nil {
+			log.Printf("restore hotkeys on settings close: %v", err)
+		}
 		settingsWin.Hide()
 	})
 	emitStatus := func() {

@@ -13,10 +13,11 @@ function createFakeBridge(
   updateImpl?: (u: SettingsUpdate) => Promise<OverlayStatus>
 ) {
   let onStatus: ((s: OverlayStatus) => void) | null = null;
+  const getStatus = vi.fn(async () => initial);
   const openTradeBrowser = vi.fn(async () => {});
   const syncTradeMetadata = vi.fn(async () => {});
   const refreshCatalog = vi.fn(async () => {});
-  const setLeague = vi.fn(async () => {});
+  const setHotkeySuspended = vi.fn(async () => {});
   const updateSettings = vi.fn(
     updateImpl ??
       (async (u: SettingsUpdate): Promise<OverlayStatus> => ({
@@ -42,14 +43,12 @@ function createFakeBridge(
         onStatus = null;
       };
     },
-    async getStatus() {
-      return initial;
-    },
+    getStatus,
     async closeGearPanel() {},
     openTradeBrowser,
     syncTradeMetadata,
     refreshCatalog,
-    setLeague,
+    setHotkeySuspended,
     updateSettings,
     async searchGear() {
       return {
@@ -68,9 +67,11 @@ function createFakeBridge(
 
   return {
     bridge,
+    getStatus,
     openTradeBrowser,
     syncTradeMetadata,
     refreshCatalog,
+    setHotkeySuspended,
     updateSettings,
     emitStatus: (next: OverlayStatus) => onStatus?.(next),
   };
@@ -98,39 +99,58 @@ const baseStatus: OverlayStatus = {
 };
 
 describe("SettingsWindow", () => {
-  it("loads settings, records hotkeys, customizes league/tolerance/currency/interval, saves live, and reflects status updates", async () => {
+  it("loads settings once, preserves unsaved edits across async ticks, records shifted/physical hotkeys, saves live, and reflects status updates", async () => {
     const fake = createFakeBridge(baseStatus);
     render(<SettingsWindow bridge={fake.bridge} />);
 
     expect(await screen.findByText(enStrings.app.stateActive)).toBeInTheDocument();
-    expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
-      "Ctrl+D"
-    );
-    expect(screen.getByLabelText(enStrings.league.label)).toHaveValue("Standard");
+    expect(fake.getStatus).toHaveBeenCalledTimes(1);
 
-    // Record a new Unified Hotkey (Ctrl+Shift+Q) via the Rebind recorder.
+    // First edit must survive microtasks and NOT re-fetch/wipe back to saved values.
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText(enStrings.league.label), {
+        target: { value: "Dawn of the Hunt" },
+      });
+    });
+    expect(fake.getStatus).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText(enStrings.league.label)).toHaveValue(
+      "Dawn of the Hunt"
+    );
+
+    // Record Ctrl+Shift+1 (browser reports key:"!" with code:"Digit1"); also verify OS hotkeys suspend/resume.
     const rebindButtons = screen.getAllByRole("button", {
       name: enStrings.hotkeys.recordButton,
     });
     fireEvent.click(rebindButtons[0]);
-    fireEvent.keyDown(window, { key: "q", ctrlKey: true, shiftKey: true });
+    expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(true);
+
+    // Pressing Win+F4 is rejected while recording.
+    fireEvent.keyDown(window, { key: "F4", code: "F4", metaKey: true });
     expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
-      "Ctrl+Shift+Q"
+      enStrings.hotkeys.recordingHint
     );
+
+    fireEvent.keyDown(window, {
+      key: "!",
+      code: "Digit1",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
+      "Ctrl+Shift+1"
+    );
+    expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(false);
 
     // Record an optional Quick Check shortcut (Alt+F2).
     fireEvent.click(rebindButtons[1]);
-    fireEvent.keyDown(window, { key: "F2", altKey: true });
+    fireEvent.keyDown(window, { key: "F2", code: "F2", altKey: true });
     expect(screen.getByLabelText(enStrings.hotkeys.quickCheckLabel)).toHaveValue(
       "Alt+F2"
     );
 
-    // Customize Active League, Mod Roll Tolerance, Display Currency, and Catalog Refresh Interval.
-    fireEvent.change(screen.getByLabelText(enStrings.league.label), {
-      target: { value: "Dawn of the Hunt" },
-    });
+    // Customize Mod Roll Tolerance (including decimal support), Display Currency, and Catalog Refresh Interval.
     fireEvent.change(screen.getByLabelText(enStrings.tolerance.percentLabel), {
-      target: { value: "5" },
+      target: { value: "7.5" },
     });
     fireEvent.change(screen.getByLabelText(enStrings.tolerance.modeLabel), {
       target: { value: "symmetric" },
@@ -150,10 +170,10 @@ describe("SettingsWindow", () => {
     });
 
     expect(fake.updateSettings).toHaveBeenCalledWith({
-      unifiedHotkey: "Ctrl+Shift+Q",
+      unifiedHotkey: "Ctrl+Shift+1",
       quickCheckHotkey: "Alt+F2",
       league: "Dawn of the Hunt",
-      modTolerancePercent: 5,
+      modTolerancePercent: 7.5,
       modToleranceMode: "symmetric",
       displayCurrency: "chaos",
       catalogRefreshMinutes: 15,
@@ -167,7 +187,7 @@ describe("SettingsWindow", () => {
       fake.emitStatus({
         ...baseStatus,
         paused: true,
-        unifiedHotkey: "Ctrl+Shift+Q",
+        unifiedHotkey: "Ctrl+Shift+1",
         quickCheckHotkey: "Alt+F2",
         league: "Dawn of the Hunt",
         catalogEntries: 412,
@@ -207,7 +227,7 @@ describe("SettingsWindow", () => {
     expect(screen.queryByText(/POESESSID/i)).not.toBeInTheDocument();
   });
 
-  it("blocks conflicting hotkeys locally and surfaces OS registration conflict errors from backend", async () => {
+  it("validates blank tolerance, supports Escape cancel & Reset Unsaved, blocks conflicting hotkeys, and surfaces OS conflict errors", async () => {
     const fake = createFakeBridge(baseStatus, async () => {
       throw new Error(
         'register Unified Hotkey "Alt+D" failed (may conflict with another app)'
@@ -216,6 +236,37 @@ describe("SettingsWindow", () => {
     render(<SettingsWindow bridge={fake.bridge} />);
 
     await screen.findByText(enStrings.app.stateActive);
+
+    // Escape cancels hotkey recording and restores OS hotkeys without changing the field.
+    const rebindButtons = screen.getAllByRole("button", {
+      name: enStrings.hotkeys.recordButton,
+    });
+    fireEvent.click(rebindButtons[0]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
+      "Ctrl+D"
+    );
+    expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(false);
+
+    // Clearing tolerance must show validation error instead of silently saving 0%.
+    fireEvent.change(screen.getByLabelText(enStrings.tolerance.percentLabel), {
+      target: { value: "" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: enStrings.actions.save })
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      enStrings.errors.invalidTolerance
+    );
+    expect(fake.updateSettings).not.toHaveBeenCalled();
+
+    // Reset Unsaved reverts dirty edits back to saved status.
+    fireEvent.click(
+      screen.getByRole("button", { name: enStrings.actions.reset })
+    );
+    expect(screen.getByLabelText(enStrings.tolerance.percentLabel)).toHaveValue(
+      10
+    );
 
     // Setting Quick Check shortcut equal to Unified Hotkey fails locally without calling backend.
     fireEvent.change(screen.getByLabelText(enStrings.hotkeys.quickCheckLabel), {

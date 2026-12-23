@@ -57,11 +57,15 @@ export const enStrings = {
     optionChaos: "Chaos Orb (chaos)",
   },
   status: {
-    stateLabel: "Overlay State",
     catalogLabel: "Price Catalog",
     catalogNotSynced: "Not synced yet",
+    catalogIndexedSuffix: "items indexed",
+    catalogViaPrefix: "via",
+    catalogUpdatedPrefix: "updated",
     tradeMetaLabel: "Trade2 Metadata",
     tradeMetaNotSynced: "Not synced",
+    tradeMetaStatsSuffix: "stats",
+    tradeMetaItemsSuffix: "items",
     configPathLabel: "Config File",
   },
   actions: {

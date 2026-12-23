@@ -42,7 +42,7 @@ function createFakeBridge() {
     async openTradeBrowser() {},
     async syncTradeMetadata() {},
     async refreshCatalog() {},
-    async setLeague() {},
+    async setHotkeySuspended() {},
     async updateSettings() {
       return {
         paused: false,

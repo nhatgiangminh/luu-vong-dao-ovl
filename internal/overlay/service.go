@@ -210,6 +210,7 @@ type Service struct {
 	mu                   sync.Mutex
 	cfg                  config.Config
 	paused               bool
+	hotkeysSuspended     bool
 	closed               bool
 	visible              bool
 	gearOpen             bool
@@ -648,7 +649,7 @@ func (s *Service) SetHotkeyRegistrar(reg HotkeyRegistrar, onUnified, onQuickChec
 }
 
 // RegisterHotkeys registers the currently configured Unified Hotkey and optional Quick Check
-// shortcut with the OS registrar (no-op when paused or no registrar is configured).
+// shortcut with the OS registrar (no-op when paused, suspended, or no registrar is configured).
 func (s *Service) RegisterHotkeys() error {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
@@ -656,7 +657,29 @@ func (s *Service) RegisterHotkeys() error {
 	s.mu.Lock()
 	cfg := s.cfg
 	paused := s.paused
+	suspended := s.hotkeysSuspended
 	s.mu.Unlock()
+	if paused || suspended {
+		return nil
+	}
+	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+}
+
+// SetHotkeySuspended temporarily unregisters OS global shortcuts while the Settings window is
+// recording a new key combo (without altering the user's Paused state), then restores them.
+func (s *Service) SetHotkeySuspended(suspended bool) error {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	s.mu.Lock()
+	s.hotkeysSuspended = suspended
+	paused := s.paused
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	if suspended {
+		return s.unregisterHotkeysLocked()
+	}
 	if paused {
 		return nil
 	}
@@ -724,6 +747,9 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	s.mu.Lock()
 	prevCfg := s.cfg
 	paused := s.paused
+	suspended := s.hotkeysSuspended
+	regUnified := s.registeredUnified
+	regQuick := s.registeredQuick
 	s.mu.Unlock()
 
 	nextCfg := prevCfg
@@ -736,11 +762,14 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	nextCfg.CatalogRefreshMinutes = update.CatalogRefreshMinutes
 	nextCfg = nextCfg.Normalize()
 
-	hotkeysChanged := !strings.EqualFold(prevCfg.UnifiedHotkey, nextCfg.UnifiedHotkey) ||
-		!strings.EqualFold(prevCfg.QuickCheckHotkey, nextCfg.QuickCheckHotkey)
+	// Compare against actually registered OS shortcuts (not only prevCfg) so re-saving after
+	// resolving an external hotkey conflict still re-registers the shortcuts cleanly.
+	needsHotkeyApply := !paused && !suspended &&
+		(!strings.EqualFold(regUnified, nextCfg.UnifiedHotkey) ||
+			!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey))
 
 	// Step 3: Live re-register global hotkeys BEFORE persisting so OS conflicts abort cleanly.
-	if hotkeysChanged && !paused {
+	if needsHotkeyApply {
 		if err := s.applyHotkeysLocked(nextCfg.UnifiedHotkey, nextCfg.QuickCheckHotkey); err != nil {
 			return SettingsUpdateResult{}, err
 		}
@@ -748,8 +777,8 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 
 	// Step 4: Persist atomically to config.json; roll back hotkeys if disk save fails.
 	if err := s.store.Save(nextCfg); err != nil {
-		if hotkeysChanged && !paused {
-			_ = s.applyHotkeysLocked(prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey)
+		if needsHotkeyApply {
+			_ = s.applyHotkeysLocked(regUnified, regQuick)
 		}
 		return SettingsUpdateResult{}, fmt.Errorf("save settings: %w", err)
 	}
@@ -857,21 +886,29 @@ func (s *Service) unregisterHotkeysLocked() error {
 }
 
 // SetPaused updates paused state, unregisters/re-registers global hotkeys when a registrar is
-// wired, and hides any active overlay windows when pausing.
+// wired (rolling paused back to true if OS re-registration fails on resume), and hides active windows.
 func (s *Service) SetPaused(paused bool) error {
 	s.configMu.Lock()
 	s.mu.Lock()
-	s.paused = paused
+	prevPaused := s.paused
+	suspended := s.hotkeysSuspended
 	cfg := s.cfg
 	shouldHideTooltip := paused && s.visible
 	shouldHideGear := paused && s.gearOpen
+	s.paused = paused
 	s.mu.Unlock()
 
 	var firstErr error
 	if paused {
 		firstErr = s.unregisterHotkeysLocked()
-	} else {
-		firstErr = s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+	} else if !suspended {
+		if err := s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey); err != nil {
+			// Roll back paused state so the tray/UI never displays "Active" with zero registered hotkeys.
+			s.mu.Lock()
+			s.paused = prevPaused
+			s.mu.Unlock()
+			firstErr = err
+		}
 	}
 	s.configMu.Unlock()
 
@@ -888,15 +925,15 @@ func (s *Service) SetPaused(paused bool) error {
 	return firstErr
 }
 
-// TogglePaused flips paused state and returns the new value.
+// TogglePaused flips paused state and returns the actual resulting paused value.
 func (s *Service) TogglePaused() (bool, error) {
 	s.mu.Lock()
 	next := !s.paused
 	s.mu.Unlock()
 	if err := s.SetPaused(next); err != nil {
-		return next, err
+		return s.IsPaused(), err
 	}
-	return next, nil
+	return s.IsPaused(), nil
 }
 
 // HandleUnifiedHotkey captures an Item Snapshot while preserving prior clipboard
