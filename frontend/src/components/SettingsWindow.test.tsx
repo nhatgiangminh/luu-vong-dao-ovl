@@ -134,8 +134,9 @@ describe("SettingsWindow", () => {
     // Still recording -> no spurious unsuspend bounce on field switch.
     expect(fake.setHotkeySuspended).toHaveBeenCalledTimes(1);
 
-    // Pressing Win+F4 is rejected while recording.
+    // Pressing Win+F4 or unsupported Numpad keys (Ctrl+Numpad1) is ignored while recording.
     fireEvent.keyDown(window, { key: "F4", code: "F4", metaKey: true });
+    fireEvent.keyDown(window, { key: "1", code: "Numpad1", ctrlKey: true });
     expect(screen.getByLabelText(enStrings.hotkeys.unifiedLabel)).toHaveValue(
       enStrings.hotkeys.recordingHint
     );

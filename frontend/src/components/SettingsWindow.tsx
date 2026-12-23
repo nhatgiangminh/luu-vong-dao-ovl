@@ -91,38 +91,41 @@ function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
     mainKey = code;
   } else if (codeMap[code]) {
     mainKey = codeMap[code];
-  } else if (/^[a-zA-Z0-9]$/.test(key)) {
-    // Fallback to e.key when synthetic keyboard events omit e.code.
-    mainKey = key.toUpperCase();
-  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
-    mainKey = key.toUpperCase();
-  } else {
-    const keyFallbackMap: Record<string, string> = {
-      " ": "Space",
-      Tab: "Tab",
-      Backspace: "Backspace",
-      Delete: "Delete",
-      Home: "Home",
-      End: "End",
-      PageUp: "Page Up",
-      PageDown: "Page Down",
-      ArrowLeft: "Left",
-      ArrowUp: "Up",
-      ArrowRight: "Right",
-      ArrowDown: "Down",
-      ";": ";",
-      "=": "=",
-      ",": ",",
-      "-": "-",
-      ".": ".",
-      "/": "/",
-      "`": "`",
-      "[": "[",
-      "\\": "\\",
-      "]": "]",
-      "'": "'",
-    };
-    mainKey = keyFallbackMap[key] ?? null;
+  } else if (code === "") {
+    // Only fall back to e.key when synthetic keyboard events omit e.code (never let unsupported
+    // physical keys such as Numpad1 silently misbind to top-row Digit1 / VK_1).
+    if (/^[a-zA-Z0-9]$/.test(key)) {
+      mainKey = key.toUpperCase();
+    } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
+      mainKey = key.toUpperCase();
+    } else {
+      const keyFallbackMap: Record<string, string> = {
+        " ": "Space",
+        Tab: "Tab",
+        Backspace: "Backspace",
+        Delete: "Delete",
+        Home: "Home",
+        End: "End",
+        PageUp: "Page Up",
+        PageDown: "Page Down",
+        ArrowLeft: "Left",
+        ArrowUp: "Up",
+        ArrowRight: "Right",
+        ArrowDown: "Down",
+        ";": ";",
+        "=": "=",
+        ",": ",",
+        "-": "-",
+        ".": ".",
+        "/": "/",
+        "`": "`",
+        "[": "[",
+        "\\": "\\",
+        "]": "]",
+        "'": "'",
+      };
+      mainKey = keyFallbackMap[key] ?? null;
+    }
   }
 
   if (!mainKey) {
