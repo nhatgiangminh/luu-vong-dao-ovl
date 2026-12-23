@@ -405,7 +405,7 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       )}
 
       {form && status && (
-        <form onSubmit={handleSave} className="flex flex-col gap-4">
+        <form noValidate onSubmit={handleSave} className="flex flex-col gap-4">
           {/* Section 1: Global Hotkeys */}
           <section className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5">
             <h2 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-zinc-400">
