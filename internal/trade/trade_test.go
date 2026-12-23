@@ -77,7 +77,14 @@ func sampleMetadataHandler(req trade.Request) (trade.Response, error) {
 					{
 						"label": "Rune",
 						"entries": [
-							{"id": "rune.stat_inc_phys", "text": "#% increased Physical Damage", "type": "rune"}
+							{"id": "rune.stat_inc_phys", "text": "#% increased Physical Damage", "type": "rune"},
+							{"id": "rune.stat_fire_res", "text": "#% to Fire Resistance", "type": "rune"}
+						]
+					},
+					{
+						"label": "Sanctum",
+						"entries": [
+							{"id": "sanctum.stat_fire_res", "text": "#% to Fire Resistance", "type": "sanctum"}
 						]
 					}
 				]
@@ -157,6 +164,7 @@ func TestMetadataSyncCachesHydratesAndResolvesStats(t *testing.T) {
 		{item.ModImplicit, "+7 to all Attributes", "implicit.stat_all_attr"},
 		{item.ModExplicit, "75% increased Physical Damage", "explicit.stat_inc_phys"},
 		{item.ModSocketed, "20% increased Physical Damage", "rune.stat_inc_phys"},
+		{item.ModSocketed, "+12% to Fire Resistance", "rune.stat_fire_res"},
 	}
 	for _, tc := range cases {
 		got, ok := hydrated.ResolveStatID(tc.kind, tc.text)

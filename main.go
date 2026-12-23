@@ -431,6 +431,8 @@ func main() {
 
 	// Step 4b: Create the hidden embedded WebView2 Trade Browser window pointing to official PoE2 Trade.
 	// Closing the window only hides it so the Trade Session and cookies remain active in memory and on disk.
+	// Explicitly deny sensitive browser permissions because Wails v3 grants all permissions by default
+	// when the Permissions map is empty — critical for a window that loads external web pages/OAuth flows.
 	tradeWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   trade.TradeBrowserWindowName,
 		Title:  "Path of Exile 2 — Trade Browser",
@@ -438,6 +440,13 @@ func main() {
 		Height: 780,
 		Hidden: true,
 		URL:    trade.OfficialTradeURL,
+		Permissions: map[application.PermissionType]application.Permission{
+			application.PermissionCamera:        application.PermissionDeny,
+			application.PermissionMicrophone:    application.PermissionDeny,
+			application.PermissionGeolocation:   application.PermissionDeny,
+			application.PermissionNotifications: application.PermissionDeny,
+			application.PermissionClipboardRead: application.PermissionDeny,
+		},
 	})
 	tradeWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel()

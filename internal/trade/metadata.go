@@ -196,34 +196,45 @@ func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (Stat
 	}
 
 	preferredTypes := preferredStatTypesForKind(kind)
+	bestRank := len(preferredTypes) + 1
+	var (
+		bestMatch StatEntry
+		found     bool
+	)
+
+	consider := func(entries []StatEntry) bool {
+		if len(entries) == 0 {
+			return false
+		}
+		entry, rank := pickBestStatEntry(entries, preferredTypes)
+		if !found || rank < bestRank {
+			bestMatch = entry
+			bestRank = rank
+			found = true
+		}
+		// Rank 0 means an exact slot-kind match (e.g., explicit -> explicit, socketed -> rune).
+		return bestRank == 0
+	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	// First pass: check exact normalized templates (preserving "+#" signs).
 	for _, tmpl := range candidates {
-		entries := s.statsByTemplate[tmpl]
-		if len(entries) == 0 {
-			continue
-		}
-		if match, ok := pickBestStatEntry(entries, preferredTypes); ok {
-			return match, true
+		if consider(s.statsByTemplate[tmpl]) {
+			return bestMatch, true
 		}
 	}
 
 	// Second pass: sign-insensitive fallback so negative rolls (e.g. "-10% to Fire Resistance")
-	// still match positive Trade2 templates ("+#% to Fire Resistance").
+	// still prefer the matching slot kind (e.g. explicit "+#% to Fire Resistance") over an
+	// unrelated stat group (e.g. sanctum "#% to Fire Resistance") found in pass 1.
 	for _, tmpl := range candidates {
-		unsigned := stripTemplateSign(tmpl)
-		entries := s.statsByUnsignedTemplate[unsigned]
-		if len(entries) == 0 {
-			continue
-		}
-		if match, ok := pickBestStatEntry(entries, preferredTypes); ok {
-			return match, true
+		if consider(s.statsByUnsignedTemplate[stripTemplateSign(tmpl)]) {
+			return bestMatch, true
 		}
 	}
-	return StatEntry{}, false
+	return bestMatch, found
 }
 
 // LookupBaseType resolves a PoE2 item base type from the cached /data/items index.
@@ -567,18 +578,17 @@ func preferredStatTypesForKind(kind item.ModKind) []string {
 	}
 }
 
-func pickBestStatEntry(entries []StatEntry, preferredTypes []string) (StatEntry, bool) {
-	if len(entries) == 0 {
-		return StatEntry{}, false
-	}
-	for _, wanted := range preferredTypes {
+// pickBestStatEntry selects the highest-priority stat entry for preferredTypes and returns
+// its priority rank (0 = exact slot kind match, len(preferredTypes) = non-preferred fallback).
+func pickBestStatEntry(entries []StatEntry, preferredTypes []string) (StatEntry, int) {
+	for rank, wanted := range preferredTypes {
 		for _, e := range entries {
 			if strings.EqualFold(e.Type, wanted) {
-				return e, true
+				return e, rank
 			}
 		}
 	}
-	return entries[0], true
+	return entries[0], len(preferredTypes)
 }
 
 func isHTMLChallenge(contentType string, body []byte) bool {
