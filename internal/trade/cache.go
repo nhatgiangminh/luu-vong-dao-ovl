@@ -110,11 +110,12 @@ func (c *QueryCache) Set(key string, res SearchResult, secondary *SecondaryValua
 }
 
 // BuildQueryCacheKey produces a canonical, order-independent cache signature for a Gear Check
-// search so identical filters (regardless of modifier check order or whitespace) share one cache entry.
-func BuildQueryCacheKey(league string, input GearSearchInput, meta *MetadataService) (string, error) {
-	payload, _, err := BuildSearchPayload(input, meta, StatusSecurable)
+// search so identical filters (regardless of modifier check order or whitespace) share one cache entry,
+// while also returning any unresolved checked modifiers for accurate per-query warnings.
+func BuildQueryCacheKey(league string, input GearSearchInput, meta *MetadataService) (string, []string, error) {
+	payload, skippedMods, err := BuildSearchPayload(input, meta, StatusSecurable)
 	if err != nil {
-		return "", err
+		return "", skippedMods, err
 	}
 
 	// Sort stat filters deterministically so checking Mod A + Mod B matches Mod B + Mod A.
@@ -137,9 +138,9 @@ func BuildQueryCacheKey(league string, input GearSearchInput, meta *MetadataServ
 	}
 	encoded, err := json.Marshal(keyObj)
 	if err != nil {
-		return "", err
+		return "", skippedMods, err
 	}
-	return string(encoded), nil
+	return string(encoded), skippedMods, nil
 }
 
 func boundSortKey(b *BoundFilter) string {

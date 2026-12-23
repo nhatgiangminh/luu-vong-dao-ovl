@@ -2913,7 +2913,8 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 		t.Fatalf("expected live search #1, got cached=%v search=%d fetch=%d", sum1.Cached, searchCalls, fetchCalls)
 	}
 
-	// Step 2: Reordered identical filters 2 minutes later hit the 4-minute in-memory cache with 0 API calls.
+	// Step 2: Reordered identical filters 2 minutes later hit the 4-minute in-memory cache with 0 API calls,
+	// while still reporting accurate per-query SkippedMods if an unresolved mod was also checked.
 	clk.Advance(2 * time.Minute)
 	query1Reordered := trade.GearSearchInput{
 		ItemClass: "Quarterstaves",
@@ -2921,6 +2922,7 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 		Stats: []trade.StatFilterInput{
 			{Kind: item.ModExplicit, Text: "Adds 24 to 42 Physical Damage", Min: &minPhys},
 			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minRes},
+			{Kind: item.ModExplicit, Text: "Unresolved Future Mod", Min: &minRes},
 		},
 	}
 	sum2, err := svc.SearchGear(context.Background(), query1Reordered)
@@ -2929,6 +2931,9 @@ func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
 	}
 	if !sum2.Cached || searchCalls != 1 || fetchCalls != 1 {
 		t.Fatalf("expected cache hit with 0 new API calls, got cached=%v search=%d fetch=%d", sum2.Cached, searchCalls, fetchCalls)
+	}
+	if len(sum2.SkippedMods) != 1 || sum2.SkippedMods[0] != "Unresolved Future Mod" {
+		t.Fatalf("expected per-query SkippedMods on cache hit, got %v", sum2.SkippedMods)
 	}
 	if len(sum2.Listings) != 1 || sum2.Listings[0].Age != "7m ago" {
 		t.Fatalf("expected cached listing age refreshed to 7m ago, got %+v", sum2.Listings)

@@ -19,7 +19,7 @@ const (
 )
 
 // ErrRateLimited signals that the Official Trade2 API rate-limited this client (HTTP 429)
-// or a rule penalty is currently active. Callers must NOT blindly retry during cooldown.
+// or a rule penalty/window wait exceeds the request budget. Callers must NOT blindly retry.
 var ErrRateLimited = errors.New("trade2 rate limited")
 
 // RateLimitedError wraps ErrRateLimited with the remaining cooldown duration so UI layers
@@ -52,13 +52,11 @@ func IsRateLimited(err error) bool {
 	return errors.Is(err, ErrRateLimited)
 }
 
-// rateWindow tracks one (maxHits, periodSec, penaltySec) rule tuple reported by GGG headers
-// alongside reconciled request timestamps for proactive pacing before hitting a lockout.
+// rateWindow tracks one (maxHits, period) rule tuple reported by GGG headers alongside
+// chronological (oldest-first) request timestamps for proactive pacing before hitting a lockout.
 type rateWindow struct {
-	rule    string
 	maxHits int
 	period  time.Duration
-	penalty time.Duration
 	hits    []time.Time
 }
 
@@ -98,6 +96,11 @@ func NewRateLimiter(now func() time.Time, sleep func(ctx context.Context, d time
 // *RateLimitedError) or whether any tracked X-Rate-Limit window is at capacity (proactively
 // pacing until the oldest hit rolls off the window before reserving a slot).
 func (l *RateLimiter) Acquire(ctx context.Context, bucket string) error {
+	_, err := l.acquireReserved(ctx, bucket)
+	return err
+}
+
+func (l *RateLimiter) acquireReserved(ctx context.Context, bucket string) (time.Time, error) {
 	for {
 		l.mu.Lock()
 		now := l.now()
@@ -108,7 +111,7 @@ func (l *RateLimiter) Acquire(ctx context.Context, bucket string) error {
 			remaining := st.blockedUntil.Sub(now)
 			retryAt := st.blockedUntil
 			l.mu.Unlock()
-			return &RateLimitedError{
+			return time.Time{}, &RateLimitedError{
 				RetryAfter: remaining,
 				RetryAt:    retryAt,
 				StatusCode: http.StatusTooManyRequests,
@@ -133,13 +136,25 @@ func (l *RateLimiter) Acquire(ctx context.Context, bucket string) error {
 				w.hits = append(w.hits, now)
 			}
 			l.mu.Unlock()
-			return nil
+			return now, nil
+		}
+
+		// Step 4: If the required pacing wait would exceed the caller's deadline (e.g. a 60s/300s
+		// GGG window against a 25s search timeout), fail fast with a live countdown error instead
+		// of freezing the UI until context deadline exceeded.
+		if deadline, ok := ctx.Deadline(); ok && now.Add(wait).After(deadline) {
+			l.mu.Unlock()
+			return time.Time{}, &RateLimitedError{
+				RetryAfter: wait,
+				RetryAt:    now.Add(wait),
+				StatusCode: http.StatusTooManyRequests,
+			}
 		}
 		l.mu.Unlock()
 
 		// Release lock while pacing so concurrent buckets or UI status queries never stall.
 		if err := l.sleep(ctx, wait); err != nil {
-			return err
+			return time.Time{}, err
 		}
 	}
 }
@@ -147,6 +162,12 @@ func (l *RateLimiter) Acquire(ctx context.Context, bucket string) error {
 // Observe ingests Trade2 response headers (X-Rate-Limit-Rules, X-Rate-Limit-*-State,
 // Retry-After) and HTTP 429 status to update per-bucket windows and lockout timers.
 func (l *RateLimiter) Observe(bucket string, resp Response) {
+	_, _, _ = l.observeReserved(bucket, resp, time.Time{})
+}
+
+// observeReserved updates window timestamps (sliding reservedAt forward to response arrival time
+// so network latency cannot cause premature pacing wakeups) and returns any active 429 lockout.
+func (l *RateLimiter) observeReserved(bucket string, resp Response, reservedAt time.Time) (time.Time, time.Time, bool) {
 	now := l.now()
 
 	l.mu.Lock()
@@ -169,7 +190,6 @@ func (l *RateLimiter) Observe(bucket string, resp Response) {
 			w := st.windows[key]
 			if w == nil {
 				w = &rateWindow{
-					rule:   strings.ToLower(rule),
 					period: time.Duration(state.periodSec) * time.Second,
 				}
 				st.windows[key] = w
@@ -177,9 +197,14 @@ func (l *RateLimiter) Observe(bucket string, resp Response) {
 			// Match corresponding limit tuple by same period (or positional index fallback).
 			if lim, ok := findMatchingLimit(limits, state.periodSec, i); ok {
 				w.maxHits = lim.hits
-				w.penalty = time.Duration(lim.penaltySec) * time.Second
 			}
 			w.period = time.Duration(state.periodSec) * time.Second
+
+			// Replace the pre-flight reservation timestamp with response arrival time so
+			// network latency never causes the next paced request to fire before GGG's window resets.
+			if !reservedAt.IsZero() {
+				refreshReservedHit(w, reservedAt, now)
+			}
 			pruneWindowHits(w, now)
 			reconcileWindowHits(w, state.hits, now)
 
@@ -194,32 +219,40 @@ func (l *RateLimiter) Observe(bucket string, resp Response) {
 
 	// Step 2: Record explicit cooldown on HTTP 429 or any active server penalty.
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := rateLimitCooldownFromResponse(resp, now)
+		retryAfter := parseRetryAfter(resp.Header("Retry-After"), now)
 		if maxPenalty > retryAfter {
 			retryAfter = maxPenalty
+		}
+		if retryAfter <= 0 {
+			retryAfter = defaultRateLimitCooldown
 		}
 		until := now.Add(retryAfter)
 		if until.After(st.blockedUntil) {
 			st.blockedUntil = until
 		}
-	} else if maxPenalty > 0 {
+		return now, st.blockedUntil, true
+	}
+
+	if maxPenalty > 0 {
 		until := now.Add(maxPenalty)
 		if until.After(st.blockedUntil) {
 			st.blockedUntil = until
 		}
 	}
+	return now, st.blockedUntil, false
 }
 
-// RetryAfterSeconds returns the longest remaining 429 cooldown across search/fetch buckets
-// (0 when no lockout is active) so Gear Check Panel can show an active countdown on reopen.
+// RetryAfterSeconds returns the longest remaining 429 cooldown across Gear Check buckets
+// ("search" and "fetch"), ignoring unrelated "metadata" sync lockouts.
 func (l *RateLimiter) RetryAfterSeconds() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := l.now()
 	var maxRem time.Duration
-	for _, st := range l.buckets {
-		if now.Before(st.blockedUntil) {
+	for _, name := range []string{"search", "fetch"} {
+		st := l.buckets[name]
+		if st != nil && now.Before(st.blockedUntil) {
 			if rem := st.blockedUntil.Sub(now); rem > maxRem {
 				maxRem = rem
 			}
@@ -269,21 +302,30 @@ func (t *RateLimitedTransport) Limiter() *RateLimiter {
 	return t.limiter
 }
 
-// Do enforces rate-limit pacing / active 429 cooldown before calling the underlying transport
-// and updates rate-limit state from the returned headers.
+// Do enforces rate-limit pacing / active 429 cooldown before calling the underlying transport,
+// updates rate-limit state from the returned headers, and returns *RateLimitedError directly
+// on HTTP 429 using the limiter's clock so UI countdowns match backend lockout state.
 func (t *RateLimitedTransport) Do(ctx context.Context, req Request) (Response, error) {
 	if t.inner == nil {
 		return Response{}, fmt.Errorf("underlying trade transport is not configured")
 	}
 	bucket := rateLimitBucketForPath(req.Path)
-	if err := t.limiter.Acquire(ctx, bucket); err != nil {
+	reservedAt, err := t.limiter.acquireReserved(ctx, bucket)
+	if err != nil {
 		return Response{}, err
 	}
 	resp, err := t.inner.Do(ctx, req)
 	if err != nil {
 		return Response{}, err
 	}
-	t.limiter.Observe(bucket, resp)
+	now, blockedUntil, is429 := t.limiter.observeReserved(bucket, resp, reservedAt)
+	if is429 {
+		return Response{}, &RateLimitedError{
+			RetryAfter: blockedUntil.Sub(now),
+			RetryAt:    blockedUntil,
+			StatusCode: http.StatusTooManyRequests,
+		}
+	}
 	return resp, nil
 }
 
@@ -390,8 +432,8 @@ func parseRetryAfter(raw string, now time.Time) time.Duration {
 	return 0
 }
 
-// rateLimitCooldownFromResponse derives the 429 cooldown from Retry-After and any active
-// penalty seconds inside X-Rate-Limit-*-State headers, defaulting to defaultRateLimitCooldown.
+// rateLimitCooldownFromResponse is used by decodeTradeJSON when a caller invokes an unwrapped
+// transport directly without RateLimitedTransport.
 func rateLimitCooldownFromResponse(resp Response, now time.Time) time.Duration {
 	cooldown := parseRetryAfter(resp.Header("Retry-After"), now)
 	for _, rule := range parseRateLimitRules(resp) {
@@ -409,19 +451,31 @@ func rateLimitCooldownFromResponse(resp Response, now time.Time) time.Duration {
 	return cooldown
 }
 
+// refreshReservedHit moves the pre-flight reservedAt timestamp to response arrival time (now)
+// while keeping w.hits in chronological oldest-first order.
+func refreshReservedHit(w *rateWindow, reservedAt, now time.Time) {
+	for i, ts := range w.hits {
+		if ts.Equal(reservedAt) {
+			copy(w.hits[i:], w.hits[i+1:])
+			w.hits[len(w.hits)-1] = now
+			return
+		}
+	}
+}
+
 func reconcileWindowHits(w *rateWindow, serverHits int, now time.Time) {
 	if serverHits < 0 {
 		return
 	}
 	if len(w.hits) < serverHits {
-		// Server knows about prior hits (e.g. before our process started); prepend synthetic
-		// timestamps at now so pacing holds until that window rolls over cleanly.
+		// Server knows about extra hits (e.g. from Trade Browser or prior session); append
+		// synthetic timestamps at now so w.hits stays strictly chronological (oldest-first).
 		missing := serverHits - len(w.hits)
-		padded := make([]time.Time, missing, serverHits)
+		padded := make([]time.Time, missing)
 		for i := range padded {
 			padded[i] = now
 		}
-		w.hits = append(padded, w.hits...)
+		w.hits = append(w.hits, padded...)
 	} else if len(w.hits) > serverHits {
 		// Server window rolled ahead of local tracking; drop oldest excess hits.
 		w.hits = w.hits[len(w.hits)-serverHits:]

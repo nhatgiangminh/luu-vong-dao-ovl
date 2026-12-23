@@ -447,19 +447,21 @@ func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (
 	}
 
 	// Step 1: Check the in-memory 4-minute TTL query cache before touching the Trade2 API.
-	cacheKey, keyErr := trade.BuildQueryCacheKey(league, input, s.tradeMeta)
+	cacheKey, currentSkippedMods, keyErr := trade.BuildQueryCacheKey(league, input, s.tradeMeta)
 	if keyErr != nil {
 		return trade.ListingSummary{}, keyErr
 	}
 
 	var (
-		res         trade.SearchResult
+		res          trade.SearchResult
 		secondaryEst *trade.SecondaryValuation
-		fromCache   bool
+		fromCache    bool
 	)
 	if s.queryCache != nil {
 		if hit, ok := s.queryCache.Get(cacheKey); ok {
 			res = hit.Result
+			// Always report unresolved modifiers for THIS query rather than the cached query's warnings.
+			res.SkippedMods = currentSkippedMods
 			secondaryEst = hit.SecondaryEstimate
 			fromCache = true
 		}

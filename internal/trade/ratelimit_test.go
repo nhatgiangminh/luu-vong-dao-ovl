@@ -29,7 +29,7 @@ func (c *manualClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func TestRateLimiterPacesFromHeadersWithoutLockout(t *testing.T) {
+func TestRateLimiterPacesFromHeadersWithLatencyAndMultiWindowRules(t *testing.T) {
 	clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
 	var slept []time.Duration
 	limiter := trade.NewRateLimiter(clk.Now, func(_ context.Context, d time.Duration) error {
@@ -42,17 +42,24 @@ func TestRateLimiterPacesFromHeadersWithoutLockout(t *testing.T) {
 	inner := &stubTransport{
 		handler: func(req trade.Request) (trade.Response, error) {
 			callCount++
-			state := "1:10:0"
+			// Simulate 500ms network round-trip latency so Observe runs after Acquire.
+			clk.Advance(500 * time.Millisecond)
+
+			ipState := "1:10:0,1:60:0"
+			acctState := "1:10:0"
 			if callCount == 2 {
-				state = "2:10:0"
+				ipState = "2:10:0,2:60:0"
+				acctState = "2:10:0"
 			}
 			return trade.Response{
 				StatusCode: http.StatusOK,
 				Headers: map[string]string{
-					"x-rate-limit-rules":    "Ip",
-					"x-rate-limit-ip":       "2:10:60",
-					"x-rate-limit-ip-state": state,
-					"content-type":          "application/json",
+					"x-rate-limit-rules":         "Account,Ip",
+					"x-rate-limit-account":       "2:10:60",
+					"x-rate-limit-account-state": acctState,
+					"x-rate-limit-ip":            "2:10:60,3:60:300",
+					"x-rate-limit-ip-state":      ipState,
+					"content-type":               "application/json",
 				},
 				Body: []byte(`{"id":"q1","result":[],"total":0}`),
 			}, nil
@@ -61,10 +68,11 @@ func TestRateLimiterPacesFromHeadersWithoutLockout(t *testing.T) {
 
 	rlTransport := trade.NewRateLimitedTransport(inner, limiter)
 
-	// Hit 1 at t=0s and Hit 2 at t=2s fill the 2-per-10s window without sleeping.
+	// Hit 1: starts t=0s, finishes t=0.5s.
 	if _, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"}); err != nil {
 		t.Fatalf("req 1 failed: %v", err)
 	}
+	// Hit 2: starts t=2.5s, finishes t=3.0s -> 2/2 in 10s window.
 	clk.Advance(2 * time.Second)
 	if _, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"}); err != nil {
 		t.Fatalf("req 2 failed: %v", err)
@@ -73,96 +81,190 @@ func TestRateLimiterPacesFromHeadersWithoutLockout(t *testing.T) {
 		t.Fatalf("expected no pacing sleep before hitting limit, got %v", slept)
 	}
 
-	// Hit 3 at t=3s must proactively pace 7s (until Hit 1 at t=0s ages out of the 10s window).
+	// Hit 3 at t=4.0s: Hit 1 finished at t=0.5s (not t=0s), so pacing must wait 6.5s until t=10.5s!
 	clk.Advance(1 * time.Second)
 	if _, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"}); err != nil {
 		t.Fatalf("req 3 failed: %v", err)
 	}
-	if len(slept) != 1 || slept[0] != 7*time.Second {
-		t.Fatalf("expected single 7s pacing sleep, got %v", slept)
+	if len(slept) != 1 || slept[0] != 6500*time.Millisecond {
+		t.Fatalf("expected 6.5s latency-aware pacing sleep, got %v", slept)
 	}
 	if callCount != 3 {
 		t.Fatalf("expected 3 total requests, got %d", callCount)
 	}
 }
 
-func TestRateLimiterFailsFastOnHTTP429WithoutBlindRetries(t *testing.T) {
+func TestRateLimiterReconcilesExternalHitsChronologicallyAndRespectsContextDeadline(t *testing.T) {
 	clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
-	limiter := trade.NewRateLimiter(clk.Now, func(context.Context, time.Duration) error {
-		t.Fatalf("must not sleep during HTTP 429 lockout")
+	var slept []time.Duration
+	limiter := trade.NewRateLimiter(clk.Now, func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		clk.Advance(d)
 		return nil
 	})
 
-	calls := 0
+	call := 0
 	inner := &stubTransport{
 		handler: func(req trade.Request) (trade.Response, error) {
-			if req.Method == http.MethodGet {
-				return trade.Response{
-					StatusCode: http.StatusOK,
-					Headers:    map[string]string{"content-type": "application/json"},
-					Body:       []byte(`{"result":[]}`),
-				}, nil
-			}
-			calls++
-			if calls == 1 {
-				return trade.Response{
-					StatusCode: http.StatusTooManyRequests,
-					Headers: map[string]string{
-						"retry-after":           "45",
-						"x-rate-limit-rules":    "Ip",
-						"x-rate-limit-ip":       "5:10:60",
-						"x-rate-limit-ip-state": "6:10:45",
-					},
-				}, nil
+			call++
+			// Call 1 at t=0s: server reports 1/3.
+			// Call 2 at t=2s: Trade Browser made an extra hit in parallel, so server reports 3/3 in 60s window!
+			state := "1:60:0"
+			if call == 2 {
+				state = "3:60:0"
 			}
 			return trade.Response{
 				StatusCode: http.StatusOK,
-				Headers:    map[string]string{"content-type": "application/json"},
-				Body:       []byte(`{"id":"q-ok","result":["id-1"],"total":1}`),
+				Headers: map[string]string{
+					"x-rate-limit-rules":    "Ip",
+					"x-rate-limit-ip":       "3:60:300",
+					"x-rate-limit-ip-state": state,
+				},
+				Body: []byte(`{"result":[]}`),
 			}, nil
 		},
 	}
 
 	rlTransport := trade.NewRateLimitedTransport(inner, limiter)
-	client := trade.NewSearchClient(rlTransport, nil)
 
-	// First search receives HTTP 429 -> surfaces *RateLimitedError with 45s countdown and zero retries.
-	_, err := client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"})
+	// Hit 1 at t=0s, Hit 2 at t=2s (server reports 3/3 -> synthetic hit appended at t=2s, preserving oldest hit at t=0s).
+	_, _ = rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+	clk.Advance(2 * time.Second)
+	_, _ = rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+
+	// At t=3s, oldest hit is at t=0s -> need 57s. With a 25s ctx deadline, Acquire must fail fast
+	// with *RateLimitedError(57s) instead of hanging for 25s!
+	clk.Advance(1 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), clk.Now().Add(25*time.Second))
+	defer cancel()
+	_, err := rlTransport.Do(ctx, trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
 	var rlErr *trade.RateLimitedError
-	if !errors.As(err, &rlErr) || !trade.IsRateLimited(err) {
-		t.Fatalf("expected *RateLimitedError on 429, got %v", err)
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 57 {
+		t.Fatalf("expected fast-fail 57s RateLimitedError when wait exceeds deadline, got %v", err)
 	}
-	if rlErr.RetrySeconds() != 45 {
-		t.Fatalf("expected 45s retry countdown, got %d", rlErr.RetrySeconds())
-	}
-	if calls != 1 {
-		t.Fatalf("expected 1 outbound call (zero blind retries), got %d", calls)
+	if len(slept) != 0 {
+		t.Fatalf("expected 0 sleeps when wait exceeds deadline, got %v", slept)
 	}
 
-	// 10 seconds later, Search fails fast locally with 35s remaining and ZERO calls to inner transport.
-	clk.Advance(10 * time.Second)
-	_, err = client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"})
-	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 35 {
-		t.Fatalf("expected fast fail with 35s remaining, got %v", err)
+	// Without a tight deadline, Hit 3 sleeps exactly 57s (oldest hit at t=0s + 60s - t=3s).
+	if _, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"}); err != nil {
+		t.Fatalf("req 3 failed: %v", err)
 	}
-	if calls != 1 {
-		t.Fatalf("expected 0 outbound calls during 429 cooldown, got total %d", calls)
-	}
-	if limiter.RetryAfterSeconds() != 35 {
-		t.Fatalf("expected limiter.RetryAfterSeconds()=35, got %d", limiter.RetryAfterSeconds())
-	}
-
-	// After the 45s cooldown ends, Search resumes cleanly.
-	clk.Advance(36 * time.Second)
-	if _, err := client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"}); err != nil {
-		t.Fatalf("expected search to succeed after cooldown, got %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("expected 2 total calls after cooldown recovery, got %d", calls)
+	if len(slept) != 1 || slept[0] != 57*time.Second {
+		t.Fatalf("expected 57s sleep preserving oldest hit at t=0s, got %v", slept)
 	}
 }
 
-func TestQueryCacheCanonicalKeyAndTTLExpiry(t *testing.T) {
+func TestRateLimiterHTTP429VariantsAndBucketIsolation(t *testing.T) {
+	t.Run("integer Retry-After, zero blind retries, and recovery", func(t *testing.T) {
+		clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
+		limiter := trade.NewRateLimiter(clk.Now, func(context.Context, time.Duration) error {
+			t.Fatalf("must not sleep during HTTP 429 lockout")
+			return nil
+		})
+
+		calls := 0
+		inner := &stubTransport{
+			handler: func(req trade.Request) (trade.Response, error) {
+				if req.Method == http.MethodGet {
+					return trade.Response{
+						StatusCode: http.StatusOK,
+						Headers:    map[string]string{"content-type": "application/json"},
+						Body:       []byte(`{"result":[]}`),
+					}, nil
+				}
+				calls++
+				if calls == 1 {
+					return trade.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Headers: map[string]string{
+							"retry-after":           "45",
+							"x-rate-limit-rules":    "Ip",
+							"x-rate-limit-ip":       "5:10:60",
+							"x-rate-limit-ip-state": "6:10:45",
+						},
+					}, nil
+				}
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers:    map[string]string{"content-type": "application/json"},
+					Body:       []byte(`{"id":"q-ok","result":["id-1"],"total":1}`),
+				}, nil
+			},
+		}
+
+		rlTransport := trade.NewRateLimitedTransport(inner, limiter)
+		client := trade.NewSearchClient(rlTransport, nil)
+
+		_, err := client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"})
+		var rlErr *trade.RateLimitedError
+		if !errors.As(err, &rlErr) || !trade.IsRateLimited(err) || rlErr.RetrySeconds() != 45 {
+			t.Fatalf("expected 45s *RateLimitedError on 429, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 outbound call (zero blind retries), got %d", calls)
+		}
+
+		// 10 seconds later, Search fails fast locally with 35s remaining and ZERO calls to inner transport.
+		clk.Advance(10 * time.Second)
+		_, err = client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"})
+		if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 35 || calls != 1 || limiter.RetryAfterSeconds() != 35 {
+			t.Fatalf("expected fast fail 35s with 0 extra calls, got err=%v calls=%d retry=%d", err, calls, limiter.RetryAfterSeconds())
+		}
+
+		// After cooldown ends, Search resumes cleanly.
+		clk.Advance(36 * time.Second)
+		if _, err := client.Search(context.Background(), "Standard", trade.GearSearchInput{ItemClass: "Rings"}); err != nil {
+			t.Fatalf("expected search recovery after cooldown, got %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 total calls after cooldown recovery, got %d", calls)
+		}
+	})
+
+	t.Run("HTTP-date Retry-After uses limiter clock", func(t *testing.T) {
+		clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
+		limiter := trade.NewRateLimiter(clk.Now, nil)
+		httpDate := clk.Now().Add(22 * time.Second).Format(http.TimeFormat)
+
+		rlTransport := trade.NewRateLimitedTransport(&stubTransport{
+			handler: func(trade.Request) (trade.Response, error) {
+				return trade.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Headers:    map[string]string{"retry-after": httpDate},
+				}, nil
+			},
+		}, limiter)
+
+		_, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+		var rlErr *trade.RateLimitedError
+		if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 22 {
+			t.Fatalf("expected 22s from HTTP-date Retry-After via fake clock, got %v", err)
+		}
+	})
+
+	t.Run("429 without Retry-After falls back to 60s and metadata 429 does not block Gear Check", func(t *testing.T) {
+		clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
+		limiter := trade.NewRateLimiter(clk.Now, nil)
+		rlTransport := trade.NewRateLimitedTransport(&stubTransport{
+			handler: func(trade.Request) (trade.Response, error) {
+				return trade.Response{StatusCode: http.StatusTooManyRequests}, nil
+			},
+		}, limiter)
+
+		_, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodGet, Path: trade.PathLeagues})
+		var rlErr *trade.RateLimitedError
+		if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 60 {
+			t.Fatalf("expected default 60s cooldown on headerless 429, got %v", err)
+		}
+		// Metadata 429 must NOT disable Gear Check's RetryAfterSeconds().
+		if got := limiter.RetryAfterSeconds(); got != 0 {
+			t.Fatalf("expected metadata 429 to keep Gear Check RetryAfterSeconds()==0, got %d", got)
+		}
+	})
+}
+
+func TestQueryCacheCanonicalKeySkippedModsAndTTLExpiry(t *testing.T) {
 	clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
 	dir := t.TempDir()
 	meta := trade.NewMetadataService(dir, &stubTransport{handler: sampleMetadataHandler}, clk.Now)
@@ -185,19 +287,23 @@ func TestQueryCacheCanonicalKeyAndTTLExpiry(t *testing.T) {
 		Stats: []trade.StatFilterInput{
 			{Kind: item.ModExplicit, Text: "Adds 24 to 42 Physical Damage", Min: f64Ptr(30)},
 			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: f64Ptr(38)},
+			{Kind: item.ModExplicit, Text: "Unresolved Future Mod", Min: f64Ptr(5)},
 		},
 	}
 
-	keyA, err := trade.BuildQueryCacheKey("Dawn of the Hunt", inputA, meta)
+	keyA, skippedA, err := trade.BuildQueryCacheKey("Dawn of the Hunt", inputA, meta)
 	if err != nil {
 		t.Fatalf("BuildQueryCacheKey A: %v", err)
 	}
-	keyB, err := trade.BuildQueryCacheKey("dawn of the hunt ", inputB, meta)
+	keyB, skippedB, err := trade.BuildQueryCacheKey("dawn of the hunt ", inputB, meta)
 	if err != nil {
 		t.Fatalf("BuildQueryCacheKey B: %v", err)
 	}
 	if keyA != keyB {
 		t.Fatalf("expected identical canonical keys for reordered mods:\nA=%s\nB=%s", keyA, keyB)
+	}
+	if len(skippedA) != 0 || len(skippedB) != 1 || skippedB[0] != "Unresolved Future Mod" {
+		t.Fatalf("expected per-query skippedMods preserved: A=%v B=%v", skippedA, skippedB)
 	}
 
 	cache := trade.NewQueryCache(4*time.Minute, clk.Now)
