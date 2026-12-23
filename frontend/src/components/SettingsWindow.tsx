@@ -1,0 +1,667 @@
+import { useEffect, useState } from "react";
+import { enStrings, type UIStrings } from "../i18n/en";
+import type {
+  OverlayBridge,
+  OverlayStatus,
+  SettingsUpdate,
+} from "../lib/bridge";
+
+interface Props {
+  bridge: OverlayBridge;
+  strings?: UIStrings;
+}
+
+type HotkeyField = "unifiedHotkey" | "quickCheckHotkey";
+
+interface FormState {
+  unifiedHotkey: string;
+  quickCheckHotkey: string;
+  league: string;
+  modTolerancePercent: string;
+  modToleranceMode: "min" | "symmetric";
+  displayCurrency: "auto" | "chaos" | "exalted" | "divine";
+  catalogRefreshMinutes: string;
+}
+
+function formFromStatus(status: OverlayStatus): FormState {
+  return {
+    unifiedHotkey: status.unifiedHotkey,
+    quickCheckHotkey: status.quickCheckHotkey ?? "",
+    league: status.league,
+    modTolerancePercent: String(status.modTolerancePercent),
+    modToleranceMode: status.modToleranceMode,
+    displayCurrency: status.displayCurrency,
+    catalogRefreshMinutes: String(status.catalogRefreshMinutes),
+  };
+}
+
+// Convert a DOM KeyboardEvent into a Wails v3 Windows accelerator string (e.g. "Ctrl+Shift+D", "F4").
+// Returns null for bare modifier presses or unsupported keys so the recorder waits for a full combo.
+function formatAcceleratorFromKeyEvent(e: KeyboardEvent): string | null {
+  const key = e.key;
+  if (
+    key === "Control" ||
+    key === "Alt" ||
+    key === "Shift" ||
+    key === "Meta" ||
+    key === "OS" ||
+    key === "Escape"
+  ) {
+    return null;
+  }
+
+  let mainKey: string | null = null;
+  if (/^[a-zA-Z0-9]$/.test(key)) {
+    mainKey = key.toUpperCase();
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) {
+    mainKey = key.toUpperCase();
+  } else {
+    const namedMap: Record<string, string> = {
+      " ": "Space",
+      Tab: "Tab",
+      Backspace: "Backspace",
+      Delete: "Delete",
+      Home: "Home",
+      End: "End",
+      PageUp: "Page Up",
+      PageDown: "Page Down",
+      ArrowLeft: "Left",
+      ArrowUp: "Up",
+      ArrowRight: "Right",
+      ArrowDown: "Down",
+      ";": ";",
+      "=": "=",
+      ",": ",",
+      "-": "-",
+      ".": ".",
+      "/": "/",
+      "`": "`",
+      "[": "[",
+      "\\": "\\",
+      "]": "]",
+      "'": "'",
+    };
+    mainKey = namedMap[key] ?? null;
+  }
+
+  if (!mainKey) {
+    return null;
+  }
+
+  const isFunctionKey = /^F\d+$/.test(mainKey);
+  if (!e.ctrlKey && !e.altKey && !e.shiftKey && !isFunctionKey) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  parts.push(mainKey);
+  return parts.join("+");
+}
+
+export function SettingsWindow({ bridge, strings = enStrings }: Props) {
+  const [status, setStatus] = useState<OverlayStatus | null>(null);
+  const [form, setForm] = useState<FormState | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Load initial overlay status/config and subscribe to live backend status updates.
+  useEffect(() => {
+    let active = true;
+    bridge
+      .getStatus()
+      .then((next) => {
+        if (!active) return;
+        setStatus(next);
+        setForm(formFromStatus(next));
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : strings.errors.loadFailed);
+        }
+      });
+
+    const offStatus = bridge.onStatusUpdate((next) => {
+      if (!active) return;
+      setStatus(next);
+      // Only overwrite form inputs from background status ticks when the user has no unsaved edits.
+      setForm((prev) => (prev === null || !dirty ? formFromStatus(next) : prev));
+    });
+
+    return () => {
+      active = false;
+      offStatus();
+    };
+  }, [bridge, dirty, strings.errors.loadFailed]);
+
+  // Capture key combinations while a hotkey field is in recording mode.
+  useEffect(() => {
+    if (!recordingField) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingField(null);
+        return;
+      }
+      const accel = formatAcceleratorFromKeyEvent(e);
+      if (!accel) return;
+      setForm((prev) => (prev ? { ...prev, [recordingField]: accel } : prev));
+      setDirty(true);
+      setError(null);
+      setNotice(null);
+      setRecordingField(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingField]);
+
+  const patchForm = (patch: Partial<FormState>) => {
+    setForm((prev) => (prev ? { ...prev, ...patch } : prev));
+    setDirty(true);
+    setError(null);
+    setNotice(null);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form || saving) return;
+
+    const unified = form.unifiedHotkey.trim();
+    const quick = form.quickCheckHotkey.trim();
+    if (quick !== "" && unified.toLowerCase() === quick.toLowerCase()) {
+      setError(strings.errors.hotkeyConflict);
+      setNotice(null);
+      return;
+    }
+
+    const tolPct = Number(form.modTolerancePercent);
+    if (!Number.isFinite(tolPct) || tolPct < 0 || tolPct > 50) {
+      setError(strings.errors.invalidTolerance);
+      setNotice(null);
+      return;
+    }
+
+    const refreshMins = Number(form.catalogRefreshMinutes);
+    if (!Number.isInteger(refreshMins) || refreshMins < 5 || refreshMins > 240) {
+      setError(strings.errors.invalidInterval);
+      setNotice(null);
+      return;
+    }
+
+    const payload: SettingsUpdate = {
+      unifiedHotkey: unified,
+      quickCheckHotkey: quick,
+      league: form.league.trim(),
+      modTolerancePercent: tolPct,
+      modToleranceMode: form.modToleranceMode,
+      displayCurrency: form.displayCurrency,
+      catalogRefreshMinutes: refreshMins,
+    };
+
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await bridge.updateSettings(payload);
+      setStatus(updated);
+      setForm(formFromStatus(updated));
+      setDirty(false);
+      setNotice(strings.actions.savedBanner);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : strings.errors.saveFailed);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReset = () => {
+    if (!status) return;
+    setForm(formFromStatus(status));
+    setDirty(false);
+    setError(null);
+    setNotice(null);
+    setRecordingField(null);
+  };
+
+  const handleOpenTradeBrowser = () => {
+    bridge.openTradeBrowser().catch((err: unknown) => {
+      setError(
+        err instanceof Error ? err.message : strings.errors.openTradeBrowserFailed
+      );
+    });
+  };
+
+  const handleSyncTradeMetadata = () => {
+    bridge.syncTradeMetadata().catch((err: unknown) => {
+      setError(
+        err instanceof Error ? err.message : strings.errors.syncTradeMetadataFailed
+      );
+    });
+  };
+
+  const handleRefreshCatalog = () => {
+    bridge.refreshCatalog().catch((err: unknown) => {
+      setError(
+        err instanceof Error ? err.message : strings.errors.refreshCatalogFailed
+      );
+    });
+  };
+
+  const leagues = status?.leagues ?? [];
+  const activeLeague = form?.league ?? status?.league ?? "";
+  const hasLeagueOption = leagues.some((lg) => lg.id === activeLeague);
+
+  return (
+    <main className="flex h-full w-full flex-col gap-4 overflow-y-auto bg-zinc-950 p-5 text-zinc-100 select-text">
+      <header className="flex items-start justify-between gap-3">
+        <div>
+          <h1 className="text-base font-semibold text-amber-300">
+            {strings.app.title}
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-400">{strings.app.subtitle}</p>
+        </div>
+        {status && (
+          <span
+            className={
+              status.paused
+                ? "rounded border border-amber-500/40 bg-amber-950/50 px-2 py-0.5 text-xs font-medium text-amber-300"
+                : "rounded border border-emerald-500/40 bg-emerald-950/50 px-2 py-0.5 text-xs font-medium text-emerald-300"
+            }
+          >
+            {status.paused ? strings.app.statePaused : strings.app.stateActive}
+          </span>
+        )}
+      </header>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200"
+        >
+          {error}
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="rounded border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200"
+        >
+          {notice}
+        </div>
+      )}
+
+      {status?.tradeSessionRequired && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
+        >
+          <span>{strings.session.requiredBanner}</span>
+          <button
+            type="button"
+            onClick={handleOpenTradeBrowser}
+            className="shrink-0 rounded bg-amber-500/20 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/30"
+          >
+            {strings.session.openTradeBrowser}
+          </button>
+        </div>
+      )}
+
+      {form && status && (
+        <form onSubmit={handleSave} className="flex flex-col gap-4">
+          {/* Section 1: Global Hotkeys */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5">
+            <h2 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              {strings.sections.hotkeys}
+            </h2>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label
+                  htmlFor="unified-hotkey-input"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.hotkeys.unifiedLabel}
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    id="unified-hotkey-input"
+                    aria-label={strings.hotkeys.unifiedLabel}
+                    type="text"
+                    value={
+                      recordingField === "unifiedHotkey"
+                        ? strings.hotkeys.recordingHint
+                        : form.unifiedHotkey
+                    }
+                    readOnly={recordingField === "unifiedHotkey"}
+                    onChange={(e) => patchForm({ unifiedHotkey: e.target.value })}
+                    className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRecordingField(
+                        recordingField === "unifiedHotkey" ? null : "unifiedHotkey"
+                      )
+                    }
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                  >
+                    {strings.hotkeys.recordButton}
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.hotkeys.unifiedHelp}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="quick-check-hotkey-input"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.hotkeys.quickCheckLabel}
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    id="quick-check-hotkey-input"
+                    aria-label={strings.hotkeys.quickCheckLabel}
+                    type="text"
+                    placeholder={strings.hotkeys.notSet}
+                    value={
+                      recordingField === "quickCheckHotkey"
+                        ? strings.hotkeys.recordingHint
+                        : form.quickCheckHotkey
+                    }
+                    readOnly={recordingField === "quickCheckHotkey"}
+                    onChange={(e) =>
+                      patchForm({ quickCheckHotkey: e.target.value })
+                    }
+                    className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRecordingField(
+                        recordingField === "quickCheckHotkey"
+                          ? null
+                          : "quickCheckHotkey"
+                      )
+                    }
+                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                  >
+                    {strings.hotkeys.recordButton}
+                  </button>
+                  {form.quickCheckHotkey && (
+                    <button
+                      type="button"
+                      onClick={() => patchForm({ quickCheckHotkey: "" })}
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
+                    >
+                      {strings.hotkeys.clearButton}
+                    </button>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.hotkeys.quickCheckHelp}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 2: Active League & Price Catalog Refresh */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5">
+            <h2 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              {strings.sections.leagueAndCatalog}
+            </h2>
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="active-league-select"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.league.label}
+                </label>
+                <select
+                  id="active-league-select"
+                  aria-label={strings.league.label}
+                  value={form.league}
+                  onChange={(e) => patchForm({ league: e.target.value })}
+                  className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  {!hasLeagueOption && activeLeague && (
+                    <option value={activeLeague}>{activeLeague}</option>
+                  )}
+                  {leagues.map((lg) => (
+                    <option key={lg.id} value={lg.id}>
+                      {lg.text || lg.id}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.league.help}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="catalog-refresh-minutes"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.league.refreshIntervalLabel}
+                </label>
+                <input
+                  id="catalog-refresh-minutes"
+                  aria-label={strings.league.refreshIntervalLabel}
+                  type="number"
+                  min={5}
+                  max={240}
+                  step={1}
+                  value={form.catalogRefreshMinutes}
+                  onChange={(e) =>
+                    patchForm({ catalogRefreshMinutes: e.target.value })
+                  }
+                  className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.league.refreshIntervalHelp}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 3: Mod Roll Tolerance & Display Currency */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-3.5">
+            <h2 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+              {strings.sections.gearCheckDefaults} &amp;{" "}
+              {strings.sections.pricingAndCurrency}
+            </h2>
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="default-tolerance-pct"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.tolerance.percentLabel}
+                </label>
+                <input
+                  id="default-tolerance-pct"
+                  aria-label={strings.tolerance.percentLabel}
+                  type="number"
+                  min={0}
+                  max={50}
+                  step={1}
+                  value={form.modTolerancePercent}
+                  onChange={(e) =>
+                    patchForm({ modTolerancePercent: e.target.value })
+                  }
+                  className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+                />
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.tolerance.percentHelp}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="default-tolerance-mode"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.tolerance.modeLabel}
+                </label>
+                <select
+                  id="default-tolerance-mode"
+                  aria-label={strings.tolerance.modeLabel}
+                  value={form.modToleranceMode}
+                  onChange={(e) =>
+                    patchForm({
+                      modToleranceMode: e.target.value as "min" | "symmetric",
+                    })
+                  }
+                  className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  <option value="min">{strings.tolerance.modeMin}</option>
+                  <option value="symmetric">
+                    {strings.tolerance.modeSymmetric}
+                  </option>
+                </select>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="display-currency-select"
+                  className="block font-medium text-zinc-200"
+                >
+                  {strings.currency.label}
+                </label>
+                <select
+                  id="display-currency-select"
+                  aria-label={strings.currency.label}
+                  value={form.displayCurrency}
+                  onChange={(e) =>
+                    patchForm({
+                      displayCurrency: e.target.value as
+                        | "auto"
+                        | "chaos"
+                        | "exalted"
+                        | "divine",
+                    })
+                  }
+                  className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  <option value="auto">{strings.currency.optionAuto}</option>
+                  <option value="exalted">
+                    {strings.currency.optionExalted}
+                  </option>
+                  <option value="divine">{strings.currency.optionDivine}</option>
+                  <option value="chaos">{strings.currency.optionChaos}</option>
+                </select>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  {strings.currency.help}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Save / Reset Controls */}
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={!dirty || saving}
+              onClick={handleReset}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {strings.actions.reset}
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded border border-amber-500/60 bg-amber-500/20 px-4 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/30 disabled:cursor-wait disabled:opacity-60"
+            >
+              {saving ? strings.actions.saving : strings.actions.save}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Runtime Status & Trade Browser Actions */}
+      {status && (
+        <section className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3.5 text-xs">
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-400">
+            {strings.sections.runtimeStatus}
+          </h2>
+          <dl className="grid grid-cols-[120px_1fr] gap-y-1.5">
+            <dt className="text-zinc-400">{strings.status.catalogLabel}</dt>
+            <dd className="text-zinc-200">
+              {status.catalogEntries > 0 ? (
+                <span>
+                  {status.catalogEntries} items indexed
+                  {status.catalogSource && (
+                    <span className="ml-1 text-zinc-400">
+                      via {status.catalogSource}
+                    </span>
+                  )}
+                  {status.catalogUpdatedAt && (
+                    <span className="ml-1.5 text-zinc-400">
+                      (updated {status.catalogUpdatedAt})
+                    </span>
+                  )}
+                </span>
+              ) : (
+                strings.status.catalogNotSynced
+              )}
+            </dd>
+
+            <dt className="text-zinc-400">{strings.status.tradeMetaLabel}</dt>
+            <dd className="text-zinc-200">
+              {(status.tradeStatsCount ?? 0) > 0 ? (
+                <span>
+                  {status.tradeStatsCount} stats · {status.tradeItemsCount ?? 0}{" "}
+                  items
+                </span>
+              ) : (
+                strings.status.tradeMetaNotSynced
+              )}
+            </dd>
+
+            <dt className="text-zinc-400">{strings.status.configPathLabel}</dt>
+            <dd
+              className="truncate font-mono text-zinc-400"
+              title={status.configPath}
+            >
+              {status.configPath}
+            </dd>
+          </dl>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleOpenTradeBrowser}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              {strings.session.openTradeBrowser}
+            </button>
+            <button
+              type="button"
+              onClick={handleSyncTradeMetadata}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              {strings.session.syncTradeMetadata}
+            </button>
+            <button
+              type="button"
+              onClick={handleRefreshCatalog}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+            >
+              {strings.league.refreshNowButton}
+            </button>
+          </div>
+        </section>
+      )}
+    </main>
+  );
+}

@@ -36,19 +36,23 @@ const (
 )
 
 type statusPayload struct {
-	Paused               bool           `json:"paused"`
-	UnifiedHotkey        string         `json:"unifiedHotkey"`
-	League               string         `json:"league"`
-	Leagues              []trade.League `json:"leagues,omitempty"`
-	DisplayCurrency      string         `json:"displayCurrency"`
-	CatalogEntries       int            `json:"catalogEntries"`
-	CatalogSource        string         `json:"catalogSource,omitempty"`
-	CatalogUpdatedAt     string         `json:"catalogUpdatedAt,omitempty"`
-	TradeStatsCount      int            `json:"tradeStatsCount"`
-	TradeItemsCount      int            `json:"tradeItemsCount"`
-	TradeUpdatedAt       string         `json:"tradeUpdatedAt,omitempty"`
-	TradeSessionRequired bool           `json:"tradeSessionRequired"`
-	ConfigPath           string         `json:"configPath"`
+	Paused                bool           `json:"paused"`
+	UnifiedHotkey         string         `json:"unifiedHotkey"`
+	QuickCheckHotkey      string         `json:"quickCheckHotkey,omitempty"`
+	League                string         `json:"league"`
+	Leagues               []trade.League `json:"leagues,omitempty"`
+	DisplayCurrency       string         `json:"displayCurrency"`
+	ModTolerancePercent   float64        `json:"modTolerancePercent"`
+	ModToleranceMode      string         `json:"modToleranceMode"`
+	CatalogRefreshMinutes int            `json:"catalogRefreshMinutes"`
+	CatalogEntries        int            `json:"catalogEntries"`
+	CatalogSource         string         `json:"catalogSource,omitempty"`
+	CatalogUpdatedAt      string         `json:"catalogUpdatedAt,omitempty"`
+	TradeStatsCount       int            `json:"tradeStatsCount"`
+	TradeItemsCount       int            `json:"tradeItemsCount"`
+	TradeUpdatedAt        string         `json:"tradeUpdatedAt,omitempty"`
+	TradeSessionRequired  bool           `json:"tradeSessionRequired"`
+	ConfigPath            string         `json:"configPath"`
 }
 
 // OverlayBindings exposes lightweight state queries and actions to the frontend UI.
@@ -61,7 +65,7 @@ type OverlayBindings struct {
 	triggerTradeSync      func()
 }
 
-// Status returns the current overlay runtime status for the Settings placeholder.
+// Status returns the current overlay runtime status and persisted settings for the Settings window.
 func (b *OverlayBindings) Status() statusPayload {
 	cfg := b.svc.Config()
 	count, updatedAt, source := b.svc.CatalogStatus()
@@ -77,19 +81,51 @@ func (b *OverlayBindings) Status() statusPayload {
 	}
 
 	return statusPayload{
-		Paused:               b.svc.IsPaused(),
-		UnifiedHotkey:        cfg.UnifiedHotkey,
-		League:               cfg.League,
-		Leagues:              tradeStatus.Leagues,
-		DisplayCurrency:      cfg.DisplayCurrency,
-		CatalogEntries:       count,
-		CatalogSource:        source,
-		CatalogUpdatedAt:     updatedStr,
-		TradeStatsCount:      tradeStatus.StatsCount,
-		TradeItemsCount:      tradeStatus.ItemsCount,
-		TradeUpdatedAt:       tradeUpdatedStr,
-		TradeSessionRequired: tradeStatus.SessionRequired,
-		ConfigPath:           b.configPath,
+		Paused:                b.svc.IsPaused(),
+		UnifiedHotkey:         cfg.UnifiedHotkey,
+		QuickCheckHotkey:      cfg.QuickCheckHotkey,
+		League:                cfg.League,
+		Leagues:               tradeStatus.Leagues,
+		DisplayCurrency:       cfg.DisplayCurrency,
+		ModTolerancePercent:   cfg.ModTolerancePercent,
+		ModToleranceMode:      cfg.ModToleranceMode,
+		CatalogRefreshMinutes: cfg.CatalogRefreshMinutes,
+		CatalogEntries:        count,
+		CatalogSource:         source,
+		CatalogUpdatedAt:      updatedStr,
+		TradeStatsCount:       tradeStatus.StatsCount,
+		TradeItemsCount:       tradeStatus.ItemsCount,
+		TradeUpdatedAt:        tradeUpdatedStr,
+		TradeSessionRequired:  tradeStatus.SessionRequired,
+		ConfigPath:            b.configPath,
+	}
+}
+
+// UpdateSettings validates, live-applies (including OS hotkey re-registration and live
+// Price Catalog interval updates), and persists Settings window changes.
+func (b *OverlayBindings) UpdateSettings(update overlay.SettingsUpdate) (statusPayload, error) {
+	res, err := b.svc.UpdateSettings(update)
+	if err != nil {
+		return statusPayload{}, err
+	}
+	if b.onStatusChanged != nil {
+		b.onStatusChanged()
+	}
+	if res.LeagueChanged {
+		if b.triggerCatalogRefresh != nil {
+			b.triggerCatalogRefresh()
+		}
+		if b.triggerTradeSync != nil {
+			b.triggerTradeSync()
+		}
+	}
+	return b.Status(), nil
+}
+
+// RefreshCatalog triggers an on-demand Price Catalog refresh for the active league.
+func (b *OverlayBindings) RefreshCatalog() {
+	if b.triggerCatalogRefresh != nil {
+		b.triggerCatalogRefresh()
 	}
 }
 
@@ -146,6 +182,18 @@ func (b *OverlayBindings) SearchGear(input trade.GearSearchInput) (trade.Listing
 // OpenTradeWebURL opens the exact Official PoE2 Trade Web search URL in the user's default browser.
 func (b *OverlayBindings) OpenTradeWebURL(rawURL string) error {
 	return b.svc.OpenTradeWebURL(rawURL)
+}
+
+type wailsHotkeyRegistrar struct {
+	app *application.App
+}
+
+func (r wailsHotkeyRegistrar) Register(accelerator string, onTrigger func()) error {
+	return r.app.GlobalShortcut.Register(accelerator, onTrigger)
+}
+
+func (r wailsHotkeyRegistrar) Unregister(accelerator string) error {
+	return r.app.GlobalShortcut.Unregister(accelerator)
 }
 
 type wailsDesktop struct {
@@ -465,12 +513,12 @@ func main() {
 	desktop.gearWindow = gearWin
 	desktop.mu.Unlock()
 
-	// Step 4: Create the hidden Settings placeholder window (hides back to tray on close).
+	// Step 4: Create the hidden Settings window (hides back to tray on close).
 	settingsWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "settings",
 		Title:  "Lưu Vong Đạo Overlay — Settings",
-		Width:  500,
-		Height: 430,
+		Width:  560,
+		Height: 640,
 		Hidden: true,
 		URL:    "/?view=settings",
 	})
@@ -513,8 +561,11 @@ func main() {
 	desktop.tradeWindow = tradeWin
 	desktop.mu.Unlock()
 
-	registerUnifiedHotkey := func() {
-		if err := app.GlobalShortcut.Register(cfg.UnifiedHotkey, func() {
+	// Wire OS global shortcut registration into overlay.Service so live rebinding from
+	// Settings and Pause/Resume stay synchronized with the active hotkeys.
+	svc.SetHotkeyRegistrar(
+		wailsHotkeyRegistrar{app: app},
+		func() {
 			go func() {
 				ctx, cancel := context.WithTimeout(appCtx, 1*time.Second)
 				defer cancel()
@@ -522,10 +573,17 @@ func main() {
 					log.Printf("unified hotkey error: %v", err)
 				}
 			}()
-		}); err != nil {
-			log.Printf("register unified hotkey %q: %v", cfg.UnifiedHotkey, err)
-		}
-	}
+		},
+		func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(appCtx, 1*time.Second)
+				defer cancel()
+				if err := svc.HandleQuickCheckHotkey(ctx); err != nil {
+					log.Printf("quick check hotkey error: %v", err)
+				}
+			}()
+		},
+	)
 
 	// Step 5: Wire System Tray menu (Pause/Resume, Refresh Price Catalog, Settings, Quit).
 	tray := app.SystemTray.New()
@@ -540,13 +598,9 @@ func main() {
 			log.Printf("toggle pause: %v", err)
 		}
 		if paused {
-			if err := app.GlobalShortcut.Unregister(cfg.UnifiedHotkey); err != nil {
-				log.Printf("unregister unified hotkey %q: %v", cfg.UnifiedHotkey, err)
-			}
 			pauseItem.SetLabel("Resume Hotkeys")
 			tray.SetTooltip("Lưu Vong Đạo Overlay (Paused)")
 		} else {
-			registerUnifiedHotkey()
 			pauseItem.SetLabel("Pause Hotkeys")
 			tray.SetTooltip("Lưu Vong Đạo Overlay")
 		}
@@ -727,7 +781,9 @@ func main() {
 	})
 	tray.SetMenu(trayMenu)
 
-	registerUnifiedHotkey()
+	if err := svc.RegisterHotkeys(); err != nil {
+		log.Printf("register initial hotkeys: %v", err)
+	}
 
 	// Start periodic background Price Catalog sync (also handles initial sync when cache is empty/stale).
 	svc.StartCatalogSync(appCtx, func(snap catalog.Snapshot, err error) {

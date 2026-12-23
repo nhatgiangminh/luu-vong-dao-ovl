@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,7 @@ const (
 // Config holds user-persisted overlay settings.
 type Config struct {
 	UnifiedHotkey          string  `json:"unifiedHotkey"`
+	QuickCheckHotkey       string  `json:"quickCheckHotkey,omitempty"`
 	League                 string  `json:"league"`
 	DisplayCurrency        string  `json:"displayCurrency"`
 	CatalogRefreshMinutes  int     `json:"catalogRefreshMinutes"`
@@ -81,6 +83,10 @@ func (c Config) Normalize() Config {
 	if c.UnifiedHotkey == "" {
 		c.UnifiedHotkey = def.UnifiedHotkey
 	}
+	c.QuickCheckHotkey = strings.TrimSpace(c.QuickCheckHotkey)
+	if strings.EqualFold(c.QuickCheckHotkey, c.UnifiedHotkey) {
+		c.QuickCheckHotkey = ""
+	}
 	c.League = strings.TrimSpace(c.League)
 	if c.League == "" {
 		c.League = def.League
@@ -99,7 +105,9 @@ func (c Config) Normalize() Config {
 	default:
 		c.ModToleranceMode = def.ModToleranceMode
 	}
-	if c.ModTolerancePercent < 0 {
+	if math.IsNaN(c.ModTolerancePercent) || math.IsInf(c.ModTolerancePercent, 0) {
+		c.ModTolerancePercent = def.ModTolerancePercent
+	} else if c.ModTolerancePercent < 0 {
 		c.ModTolerancePercent = 0
 	} else if c.ModTolerancePercent > maxModTolerancePercent {
 		c.ModTolerancePercent = maxModTolerancePercent

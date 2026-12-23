@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { GearCheckPanel } from "./components/GearCheckPanel";
 import { QuickCheckTooltip } from "./components/QuickCheckTooltip";
-import { SettingsPlaceholder } from "./components/SettingsPlaceholder";
+import { SettingsWindow } from "./components/SettingsWindow";
 import { createWailsBridge, type OverlayBridge } from "./lib/bridge";
 
 interface Props {
@@ -15,7 +15,7 @@ export function App({ bridge, view }: Props) {
     view ?? new URLSearchParams(window.location.search).get("view") ?? "tooltip";
 
   if (activeView === "settings") {
-    return <SettingsPlaceholder bridge={resolvedBridge} />;
+    return <SettingsWindow bridge={resolvedBridge} />;
   }
   if (activeView === "gear") {
     return <GearCheckPanel bridge={resolvedBridge} />;
