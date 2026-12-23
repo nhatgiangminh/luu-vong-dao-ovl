@@ -60,7 +60,7 @@ export function SettingsPlaceholder({ bridge }: Props) {
     status !== null && leagues.some((lg) => lg.id === status.league);
 
   return (
-    <main className="flex h-full w-full flex-col gap-3.5 bg-zinc-950 p-5 text-zinc-100 select-text">
+    <main className="flex h-full w-full flex-col gap-3.5 overflow-y-auto bg-zinc-950 p-5 text-zinc-100 select-text">
       <header>
         <h1 className="text-base font-semibold text-amber-300">
           Lưu Vong Đạo Overlay

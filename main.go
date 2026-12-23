@@ -245,6 +245,9 @@ func (d *wailsDesktop) OpenTradeBrowser() error {
 		return fmt.Errorf("trade browser window not initialized")
 	}
 	application.InvokeAsync(func() {
+		if win.IsMinimised() {
+			win.UnMinimise()
+		}
 		win.Show()
 		win.Focus()
 	})
@@ -294,6 +297,19 @@ func main() {
 	bindings := &OverlayBindings{svc: svc, configPath: store.Path()}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 
+	var (
+		tradeDebounceMu    sync.Mutex
+		tradeDebounceTimer *time.Timer
+	)
+	stopTradeDebounce := func() {
+		tradeDebounceMu.Lock()
+		if tradeDebounceTimer != nil {
+			tradeDebounceTimer.Stop()
+			tradeDebounceTimer = nil
+		}
+		tradeDebounceMu.Unlock()
+	}
+
 	// Step 2: Configure Wails v3 application lifecycle, persistent WebView2 profile for
 	// Trade Session cookies across restarts, and RawMessageHandler for Trade2 RPC replies.
 	app := application.New(application.Options{
@@ -319,6 +335,7 @@ func main() {
 		},
 		OnShutdown: func() {
 			cancelApp()
+			stopTradeDebounce()
 			if current := application.Get(); current != nil {
 				_ = current.GlobalShortcut.UnregisterAll()
 			}
@@ -472,7 +489,10 @@ func main() {
 	})
 
 	refreshItem := trayMenu.Add("Refresh Price Catalog")
-	var refreshing atomic.Bool
+	var (
+		refreshing     atomic.Bool
+		refreshPending atomic.Bool
+	)
 	// Re-read refreshing inside the UI-thread callback so earlyDispatch ordering on startup
 	// can never leave the menu item stuck disabled after a fast failure.
 	syncRefreshMenuItem := func() {
@@ -487,7 +507,11 @@ func main() {
 			trayMenu.Update()
 		})
 	}
-	triggerCatalogRefresh := func() {
+	var triggerCatalogRefresh func()
+	triggerCatalogRefresh = func() {
+		// Coalesce overlapping triggers (e.g. switching leagues during an in-flight sync)
+		// so the newly selected league is always fetched once the active request returns.
+		refreshPending.Store(true)
 		if !refreshing.CompareAndSwap(false, true) {
 			return
 		}
@@ -497,17 +521,25 @@ func main() {
 			defer func() {
 				refreshing.Store(false)
 				syncRefreshMenuItem()
+				if refreshPending.Load() && appCtx.Err() == nil {
+					triggerCatalogRefresh()
+				}
 			}()
 
-			ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
-			defer cancel()
-			snap, err := svc.RefreshCatalog(ctx)
-			if err != nil {
-				log.Printf("refresh price catalog: %v", err)
-				return
+			for refreshPending.Swap(false) {
+				if appCtx.Err() != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
+				snap, err := svc.RefreshCatalog(ctx)
+				cancel()
+				if err != nil {
+					log.Printf("refresh price catalog: %v", err)
+					continue
+				}
+				log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
+				app.Event.Emit(eventStatusUpdate, bindings.Status())
 			}
-			log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
-			app.Event.Emit(eventStatusUpdate, bindings.Status())
 		}()
 	}
 	refreshItem.OnClick(func(*application.Context) {
@@ -516,8 +548,11 @@ func main() {
 	bindings.triggerCatalogRefresh = triggerCatalogRefresh
 
 	syncTradeItem := trayMenu.Add("Sync Trade Metadata")
-	var syncingTrade atomic.Bool
-	var lastAutoTradeSyncNano atomic.Int64
+	var (
+		syncingTrade     atomic.Bool
+		tradeSyncPending atomic.Bool
+		tradeReadyOnce   sync.Once
+	)
 	syncTradeMenuItem := func() {
 		application.InvokeAsync(func() {
 			if syncingTrade.Load() {
@@ -530,7 +565,9 @@ func main() {
 			trayMenu.Update()
 		})
 	}
-	triggerTradeMetadataSync := func() {
+	var triggerTradeMetadataSync func()
+	triggerTradeMetadataSync = func() {
+		tradeSyncPending.Store(true)
 		if !syncingTrade.CompareAndSwap(false, true) {
 			return
 		}
@@ -540,22 +577,30 @@ func main() {
 			defer func() {
 				syncingTrade.Store(false)
 				syncTradeMenuItem()
+				if tradeSyncPending.Load() && appCtx.Err() == nil {
+					triggerTradeMetadataSync()
+				}
 			}()
 
-			ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
-			defer cancel()
-			snap, err := svc.SyncTradeMetadata(ctx)
-			if err != nil {
-				if trade.IsSessionRequired(err) {
-					log.Printf("trade metadata sync requires sign-in via Trade Browser: %v", err)
-				} else {
-					log.Printf("sync trade metadata: %v", err)
+			for tradeSyncPending.Swap(false) {
+				if appCtx.Err() != nil {
+					return
 				}
+				ctx, cancel := context.WithTimeout(appCtx, 30*time.Second)
+				snap, err := svc.SyncTradeMetadata(ctx)
+				cancel()
+				if err != nil {
+					if trade.IsSessionRequired(err) {
+						log.Printf("trade metadata sync requires sign-in via Trade Browser: %v", err)
+					} else {
+						log.Printf("sync trade metadata: %v", err)
+					}
+					app.Event.Emit(eventStatusUpdate, bindings.Status())
+					continue
+				}
+				log.Printf("trade2 metadata synced: leagues=%d stats=%d items=%d", len(snap.Leagues), len(snap.Stats), len(snap.Items))
 				app.Event.Emit(eventStatusUpdate, bindings.Status())
-				return
 			}
-			log.Printf("trade2 metadata synced: leagues=%d stats=%d items=%d", len(snap.Leagues), len(snap.Stats), len(snap.Items))
-			app.Event.Emit(eventStatusUpdate, bindings.Status())
 		}()
 	}
 	syncTradeItem.OnClick(func(*application.Context) {
@@ -563,23 +608,37 @@ func main() {
 	})
 	bindings.triggerTradeSync = triggerTradeMetadataSync
 
-	// Once the Trade Browser finishes navigating (on cold start or after the user signs in),
-	// mark the WebView2 RPC bridge ready and auto-sync Trade2 metadata if cache is empty or
-	// previously blocked by SessionRequired (throttled to avoid firing during rapid redirects).
+	// Wails v3 queues ExecJS calls until a window reports "wails:runtime:ready". Because the
+	// Trade Browser loads external https://www.pathofexile.com/trade2 (without @wailsio/runtime),
+	// mark it ready once on initial WebViewNavigationCompleted, then trailing-debounce auto-sync
+	// so multi-hop Cloudflare/OAuth redirects settle before firing one metadata sync.
 	tradeWin.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
-		tradeBridge.MarkReady()
+		tradeReadyOnce.Do(func() {
+			go func() {
+				tradeWin.HandleMessage("wails:runtime:ready")
+				tradeBridge.MarkReady()
+			}()
+		})
+
 		metaStatus := svc.TradeMetadataStatus()
 		if metaStatus.StatsCount > 0 && !metaStatus.SessionRequired {
 			return
 		}
-		nowNano := time.Now().UnixNano()
-		prevNano := lastAutoTradeSyncNano.Load()
-		if prevNano != 0 && time.Duration(nowNano-prevNano) < 5*time.Second {
-			return
+
+		tradeDebounceMu.Lock()
+		if tradeDebounceTimer != nil {
+			tradeDebounceTimer.Stop()
 		}
-		if lastAutoTradeSyncNano.CompareAndSwap(prevNano, nowNano) {
-			triggerTradeMetadataSync()
-		}
+		tradeDebounceTimer = time.AfterFunc(1*time.Second, func() {
+			if appCtx.Err() != nil {
+				return
+			}
+			st := svc.TradeMetadataStatus()
+			if st.StatsCount == 0 || st.SessionRequired {
+				triggerTradeMetadataSync()
+			}
+		})
+		tradeDebounceMu.Unlock()
 	})
 
 	trayMenu.Add("Open Trade Browser...").OnClick(func(*application.Context) {
@@ -590,6 +649,9 @@ func main() {
 
 	trayMenu.Add("Settings...").OnClick(func(*application.Context) {
 		settingsWin.EmitEvent(eventStatusUpdate, bindings.Status())
+		if settingsWin.IsMinimised() {
+			settingsWin.UnMinimise()
+		}
 		settingsWin.Show()
 		settingsWin.Focus()
 	})

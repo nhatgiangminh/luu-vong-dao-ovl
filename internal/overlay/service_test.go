@@ -2527,3 +2527,86 @@ func TestTradeMetadataSessionRequiredSurfacesOn401And403(t *testing.T) {
 		t.Fatalf("expected SessionRequired=false after successful recovery sync")
 	}
 }
+
+func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			if r.URL.Query().Get("league") == "Standard" {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+			}
+			_, _ = w.Write([]byte(`{
+				"core": {"primary": "exalted", "rates": {"exalted": 1.0, "chaos": 2.0, "divine": 0.0083333333}},
+				"items": [{"id": "divine", "name": "Divine Orb"}],
+				"lines": [{"id": "divine", "primaryValue": 120}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"lines": []}`))
+	}))
+	defer srv.Close()
+
+	clk := newFakeClock()
+	priceCatalog := catalog.NewService(dir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
+	cb := &fakeClipboard{captureText: divineOrbSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	// Start a catalog refresh for the initial league ("Standard") and pause it mid-flight.
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshCatalog(context.Background())
+		done <- err
+	}()
+	<-started
+
+	// Switch active league to "Dawn of the Hunt" while "Standard" HTTP fetch is still in flight.
+	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
+		t.Fatalf("SetLeague failed: %v", err)
+	}
+
+	// Release the in-flight "Standard" fetch and wait for it to finish.
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight Standard RefreshCatalog failed: %v", err)
+	}
+
+	// In-memory Price Catalog must NOT have been overwritten by the stale "Standard" refresh.
+	if count, _, _ := svc.CatalogStatus(); count != 0 {
+		t.Fatalf("expected 0 in-memory entries for uncached Dawn of the Hunt, got %d (clobbered by Standard)", count)
+	}
+
+	// Switching to a league with a corrupt cache file must also clear previous in-memory entries.
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog for Dawn of the Hunt failed: %v", err)
+	}
+	if count, _, _ := svc.CatalogStatus(); count == 0 {
+		t.Fatalf("expected Dawn of the Hunt catalog populated")
+	}
+	if err := os.WriteFile(priceCatalog.CachePath("Corrupt League"), []byte("{not-json"), 0o644); err != nil {
+		t.Fatalf("write corrupt cache: %v", err)
+	}
+	if err := svc.SetLeague("Corrupt League"); err != nil {
+		t.Fatalf("SetLeague(Corrupt League) failed: %v", err)
+	}
+	if count, _, _ := svc.CatalogStatus(); count != 0 {
+		t.Fatalf("expected corrupt league cache to clear previous league entries, got %d", count)
+	}
+}

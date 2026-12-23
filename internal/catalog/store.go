@@ -22,6 +22,7 @@ type Service struct {
 	refreshMu sync.Mutex
 
 	mu            sync.RWMutex
+	activeLeague  string
 	snapshot      Snapshot
 	byName        map[string][]Entry
 	uniquesByBase map[string][]Entry
@@ -48,13 +49,13 @@ func (s *Service) CachePath(league string) string {
 }
 
 // LoadCached loads a persisted Price Catalog for league into memory at startup or on league change.
-// Missing cache files return nil and reset the in-memory index so prices from a previous league
-// are never served after switching leagues.
+// Missing or unreadable cache files reset the in-memory index to league so prices from a previous
+// league are never served after switching leagues.
 func (s *Service) LoadCached(league string) error {
 	data, err := os.ReadFile(s.CachePath(league))
 	if err != nil {
+		s.resetActiveLeague(league)
 		if errors.Is(err, os.ErrNotExist) {
-			s.applySnapshot(Snapshot{League: league})
 			return nil
 		}
 		return fmt.Errorf("read cached catalog: %w", err)
@@ -62,15 +63,19 @@ func (s *Service) LoadCached(league string) error {
 
 	var snap Snapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
+		s.resetActiveLeague(league)
 		return fmt.Errorf("decode cached catalog: %w", err)
 	}
+	if strings.TrimSpace(snap.League) == "" {
+		snap.League = strings.TrimSpace(league)
+	}
 
-	s.applySnapshot(snap)
+	s.applySnapshot(snap, true)
 	return nil
 }
 
 // Refresh fetches a fresh Price Catalog for league from the configured provider,
-// persists it atomically to disk, and swaps the in-memory index.
+// persists it atomically to disk, and swaps the in-memory index only if league is still active.
 func (s *Service) Refresh(ctx context.Context, league string) (Snapshot, error) {
 	if s.provider == nil {
 		return Snapshot{}, fmt.Errorf("catalog provider is not configured")
@@ -89,7 +94,8 @@ func (s *Service) Refresh(ctx context.Context, league string) (Snapshot, error) 
 	if err := s.persist(snap); err != nil {
 		return Snapshot{}, err
 	}
-	s.applySnapshot(snap)
+	// Do not clobber RAM if the user switched to another league while this HTTP fetch was in flight.
+	s.applySnapshot(snap, false)
 	return snap, nil
 }
 
@@ -214,7 +220,16 @@ func (s *Service) EntryCount() int {
 	return len(s.byName)
 }
 
-func (s *Service) applySnapshot(snap Snapshot) {
+func (s *Service) resetActiveLeague(league string) {
+	s.mu.Lock()
+	s.activeLeague = strings.TrimSpace(league)
+	s.snapshot = Snapshot{League: s.activeLeague}
+	s.byName = make(map[string][]Entry)
+	s.uniquesByBase = make(map[string][]Entry)
+	s.mu.Unlock()
+}
+
+func (s *Service) applySnapshot(snap Snapshot, setActive bool) {
 	byName := make(map[string][]Entry, len(snap.Entries))
 	uniquesByBase := make(map[string][]Entry)
 
@@ -231,11 +246,17 @@ func (s *Service) applySnapshot(snap Snapshot) {
 		}
 	}
 
+	snapLeague := strings.TrimSpace(snap.League)
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if setActive || s.activeLeague == "" {
+		s.activeLeague = snapLeague
+	} else if !strings.EqualFold(s.activeLeague, snapLeague) {
+		return
+	}
 	s.snapshot = snap
 	s.byName = byName
 	s.uniquesByBase = uniquesByBase
-	s.mu.Unlock()
 }
 
 func (s *Service) persist(snap Snapshot) error {
