@@ -201,7 +201,8 @@ func stripAdditiveIncreasedRatio(nativeInc, runeInc float64) float64 {
 }
 
 // sumLocalIncreased totals local "% increased <stat>" percentages across mods (including hybrid mods
-// such as "40% increased Armour, Evasion and Energy Shield").
+// such as "40% increased Armour, Evasion and Energy Shield") while rejecting non-local stats such as
+// "Energy Shield Recharge Rate", "Armour Break Duration", or "Spell Physical Damage".
 func sumLocalIncreased(mods []Modifier, target string) float64 {
 	var total float64
 	for _, m := range mods {
@@ -209,12 +210,7 @@ func sumLocalIncreased(mods []Modifier, target string) float64 {
 		if len(match) != 3 {
 			continue
 		}
-		subject := strings.ToLower(match[2])
-		// Exclude conditional/global mods like "increased Physical Damage with Bows" or "with Attacks".
-		if strings.Contains(subject, "with ") || strings.Contains(subject, "while ") || strings.Contains(subject, "from ") {
-			continue
-		}
-		if !strings.Contains(subject, target) {
+		if !matchesLocalStatSubject(match[2], target) {
 			continue
 		}
 		if v, err := strconv.ParseFloat(match[1], 64); err == nil {
@@ -222,6 +218,25 @@ func sumLocalIncreased(mods []Modifier, target string) float64 {
 		}
 	}
 	return total
+}
+
+func matchesLocalStatSubject(rawSubject, target string) bool {
+	subject := strings.ToLower(strings.TrimSpace(rawSubject))
+	// Split compound local mods like "armour, evasion and energy shield" into exact clauses.
+	parts := strings.Split(subject, " and ")
+	for _, part := range parts {
+		for _, clause := range strings.Split(part, ",") {
+			clause = strings.TrimSpace(clause)
+			if clause == target {
+				return true
+			}
+			// Accept "evasion rating" as equivalent to "evasion".
+			if target == "evasion" && clause == "evasion rating" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sumFlatDamageAvg(mods []Modifier, damageType string) float64 {

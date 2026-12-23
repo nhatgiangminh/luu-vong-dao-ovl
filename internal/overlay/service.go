@@ -448,7 +448,15 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 	watchCtx, cancel := context.WithCancel(context.Background())
 	s.cancelWatch = cancel
 	s.visible = true
+	// Ensure an open Gear Check Panel never stays stacked underneath a Quick Check Tooltip.
+	hideGear := s.gearOpen
+	s.gearOpen = false
+	s.gearPrevHWND = 0
 	s.mu.Unlock()
+
+	if hideGear {
+		_ = s.desktop.HideGearPanel(0)
+	}
 
 	if err := s.desktop.ShowTooltip(pos, tooltipSize, payload); err != nil {
 		s.mu.Lock()

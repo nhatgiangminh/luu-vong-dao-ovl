@@ -333,7 +333,7 @@ export function GearCheckPanel({ bridge }: Props) {
             <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-zinc-400">
               <span>Normalized Gear Stats</span>
               <span className="font-normal normal-case text-zinc-500">
-                @ {payload.corrupted ? `${payload.quality}%` : "20%"} Quality (excl. runes)
+                @ {payload.corrupted ? payload.quality : Math.max(20, payload.quality)}% Quality (excl. runes)
               </span>
             </div>
             <div className="space-y-1.5">

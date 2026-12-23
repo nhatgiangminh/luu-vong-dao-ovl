@@ -179,10 +179,12 @@ func (d *wailsDesktop) HideGearPanel(restoreHWND uintptr) error {
 	}
 	application.InvokeAsync(func() {
 		win.EmitEvent(eventGearHide)
-		win.Hide()
+		// Restore foreground focus BEFORE hiding so Windows does not transfer foreground ownership
+		// to an unrelated background window and lock out SetForegroundWindow.
 		if restoreHWND != 0 {
 			_ = win32.RestoreForegroundWindow(restoreHWND)
 		}
+		win.Hide()
 	})
 	return nil
 }
@@ -293,8 +295,9 @@ func main() {
 		e.Cancel()
 		_ = svc.CloseGearPanel(true)
 	})
-	gearWin.OnWindowEvent(events.Common.WindowLostFocus, func(*application.WindowEvent) {
-		// Clicking outside hides the panel without yanking focus away from whatever window the player clicked.
+	gearWin.OnWindowEvent(events.Windows.WindowInactive, func(*application.WindowEvent) {
+		// Use WindowInactive (not WindowLostFocus, which also fires on WM_KILLFOCUS into WebView2)
+		// so clicking outside closes the panel without closing on internal checkbox/input clicks.
 		_ = svc.CloseGearPanel(false)
 	})
 	desktop.mu.Lock()

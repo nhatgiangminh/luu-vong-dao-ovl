@@ -371,7 +371,7 @@ func classifyGearGroup(itemClass, baseType string) GearGroup {
 	case strings.Contains(cls, "armour") || strings.Contains(cls, "helmet") ||
 		strings.Contains(cls, "glove") || strings.Contains(cls, "boot") ||
 		strings.Contains(cls, "shield") || strings.Contains(cls, "buckler") ||
-		strings.Contains(cls, "focus"):
+		strings.Contains(cls, "focus") || strings.Contains(cls, "foci"):
 		return GearGroupArmour
 	case strings.Contains(cls, "sword") || strings.Contains(cls, "axe") ||
 		strings.Contains(cls, "mace") || strings.Contains(cls, "bow") ||

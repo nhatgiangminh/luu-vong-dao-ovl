@@ -592,10 +592,12 @@ func TestConfigPersistenceAndDefaults(t *testing.T) {
 		t.Fatalf("expected config file to exist at %s: %v", store.Path(), err)
 	}
 
-	// Saving custom settings persists across reloads, trims whitespace, and clamps unsafe values.
+	// Saving custom settings persists across reloads, trims whitespace, preserves explicit 0% tolerance, and clamps unsafe values.
 	cfg.UnifiedHotkey = " Alt+D "
 	cfg.League = " Dawn of the Hunt "
 	cfg.DisplayCurrency = "divine"
+	cfg.ModTolerancePercent = 0
+	cfg.ModToleranceMode = "symmetric"
 	cfg.TooltipTimeoutMs = 2500
 	cfg.TooltipDismissRadiusPx = 10 // below minimum; should clamp on save/load
 	if err := store.Save(cfg); err != nil {
@@ -609,8 +611,25 @@ func TestConfigPersistenceAndDefaults(t *testing.T) {
 	if reloaded.UnifiedHotkey != "Alt+D" || reloaded.League != "Dawn of the Hunt" || reloaded.DisplayCurrency != "divine" {
 		t.Fatalf("unexpected reloaded config: %+v", reloaded)
 	}
+	if reloaded.ModTolerancePercent != 0 || reloaded.ModToleranceMode != "symmetric" {
+		t.Fatalf("expected explicit 0%% symmetric tolerance preserved, got pct=%v mode=%q", reloaded.ModTolerancePercent, reloaded.ModToleranceMode)
+	}
 	if reloaded.TooltipDismissRadiusPx < 20 {
 		t.Fatalf("expected dismiss radius to clamp >= 20, got %d", reloaded.TooltipDismissRadiusPx)
+	}
+
+	// Out-of-range tolerance clamps cleanly to [0, 50]%.
+	cfg.ModTolerancePercent = 99
+	cfg.ModToleranceMode = "bogus"
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save clamped tolerance: %v", err)
+	}
+	clamped, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load clamped tolerance: %v", err)
+	}
+	if clamped.ModTolerancePercent != 50 || clamped.ModToleranceMode != "min" {
+		t.Fatalf("expected tolerance clamped to 50/min, got pct=%v mode=%q", clamped.ModTolerancePercent, clamped.ModToleranceMode)
 	}
 
 	// Malformed JSON returns an explicit error instead of silently clobbering user data.
@@ -1749,6 +1768,7 @@ func TestGearCheckRoutesAllEightPoE2GearCategories(t *testing.T) {
 	}{
 		{"Weapon (Rare Quarterstaff)", "Weapon", identifiedRareGearSnapshot},
 		{"Armour (Rare Body Armour)", "Armour", "Item Class: Body Armours\nRarity: Rare\nDread Coat\nExpert Hexer's Robe\n--------\nEnergy Shield: 350\n--------\nItem Level: 80\n--------\n+85 to Maximum Life\n"},
+		{"Armour (Rare Focus / Foci)", "Armour", "Item Class: Foci\nRarity: Rare\nGrim Gaze\nExpert Plumed Focus\n--------\nEnergy Shield: 180\n--------\nRequires: Level 72, 134 Int\n--------\nItem Level: 80\n--------\n+2 to Level of all Spell Skills\n"},
 		{"Jewellery (Magic Ring)", "Jewellery", "Item Class: Rings\nRarity: Magic\nSanguine Sapphire Ring of the Tempest\n--------\nItem Level: 75\n--------\n+25% to Cold Resistance (implicit)\n--------\n+60 to Maximum Life\n+35% to Lightning Resistance\n"},
 		{"Charm (Magic Charm)", "Charm", "Item Class: Charms\nRarity: Magic\nChemist's Thawing Charm of Refilling\n--------\nItem Level: 78\n--------\n20% reduced Charges used\n"},
 		{"Flask (Magic Life Flask)", "Flask", "Item Class: Life Flasks\nRarity: Magic\nBubbling Ultimate Life Flask of the Alchemist\n--------\nItem Level: 81\n--------\n25% increased Amount Recovered\n"},
@@ -1886,6 +1906,52 @@ Item Level: 79
 	if len(plain.NativeMods) != 3 || len(plain.SocketedMods) != 1 {
 		t.Fatalf("Ctrl+C fallback mismatch: native=%d socketed=%d", len(plain.NativeMods), len(plain.SocketedMods))
 	}
+
+	// Real PoE2 Crossbow & Wand metadata (Requires:, Reload Time:, Grants Skill:) must not leak into modifiers.
+	cb.captureText = `Item Class: Crossbows
+Rarity: Rare
+Dread Volley
+Expert Bombard Crossbow
+--------
+Physical Damage: 120-200
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.60
+Reload Time: 0.80 seconds
+--------
+Requires: Level 67, 89 Str, 89 Dex
+--------
+Item Level: 80
+--------
++32% to Cold Resistance
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Crossbow: %v", err)
+	}
+	xbow := desktop.lastGearShow().payload
+	if len(xbow.NativeMods) != 1 || xbow.NativeMods[0].Text != "+32% to Cold Resistance" {
+		t.Fatalf("Crossbow metadata leaked into NativeMods: %+v", xbow.NativeMods)
+	}
+
+	cb.captureText = `Item Class: Wands
+Rarity: Rare
+Gloom Spire
+Siphoning Wand
+--------
+Requires: Level 61, 112 Int
+--------
+Grants Skill: Level 18 Power Siphon
+--------
+Item Level: 79
+--------
++4 to Level of all Lightning Spell Skills
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Wand: %v", err)
+	}
+	wand := desktop.lastGearShow().payload
+	if len(wand.NativeMods) != 1 || wand.NativeMods[0].Text != "+4 to Level of all Lightning Spell Skills" {
+		t.Fatalf("Wand metadata leaked into NativeMods: %+v", wand.NativeMods)
+	}
 }
 
 func TestGearCheckWeaponNormalizedDPSCorruptedDefaultAndFocusReturn(t *testing.T) {
@@ -1996,5 +2062,66 @@ Corrupted
 	hides = desktop.gearHideCalls()
 	if len(hides) != 2 || hides[1] != 0 {
 		t.Fatalf("expected HideGearPanel(0) on click-outside dismiss, got %v", hides)
+	}
+
+	// Non-local ES Recharge Rate mod must NOT inflate local % increased Energy Shield when stripping a Rune:
+	// Base ES=400, Quality=+20%, Native 100% inc ES + 20% Iron Rune -> displayed 400*1.2*2.2 = 1056;
+	// Normalized ES excl. rune = 1056 * (2.0/2.2) = 960 (NOT 972 from counting 30% ES Recharge Rate).
+	cb.captureText = `Item Class: Body Armours
+Rarity: Rare
+Aegis Shroud
+Expert Hexer's Robe
+--------
+Quality: +20% (augmented)
+Energy Shield: 1056 (augmented)
+--------
+Item Level: 81
+--------
+20% increased Armour, Evasion and Energy Shield (rune)
+--------
+100% increased Energy Shield
+30% increased Energy Shield Recharge Rate
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey ES recharge armour: %v", err)
+	}
+	if es := desktop.lastGearShow().payload.NormalizedStats.EnergyShield; es != 960 {
+		t.Fatalf("non-local ES Recharge Rate skewed Normalized ES: got %d, want 960", es)
+	}
+
+	// Weapon with flat physical rune + attack speed rune:
+	// Base phys=90 + flat phys rune avg 10 = 100; Quality=+20%, no inc phys -> displayed phys=120;
+	// Base APS=1.0, native 20% inc AS + 10% AS rune -> displayed APS=1.30;
+	// Normalized excl. runes: phys avg = (120/1.2 - 10)*1.2 = 108, APS = 1.30*(1.2/1.3) = 1.20 -> pDPS = 129.6.
+	cb.captureText = `Item Class: One Hand Maces
+Rarity: Rare
+Iron Crag
+Expert Warhammer
+--------
+Quality: +20% (augmented)
+Physical Damage: 120-120 (augmented)
+Attacks per Second: 1.30 (augmented)
+--------
+Item Level: 80
+--------
+Adds 5 to 15 Physical Damage (rune)
+10% increased Attack Speed (rune)
+--------
+20% increased Attack Speed
+`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey flat phys + AS rune weapon: %v", err)
+	}
+	if gotWep := desktop.lastGearShow().payload.NormalizedStats; gotWep.PDPS != 129.6 || gotWep.TotalDPS != 129.6 {
+		t.Fatalf("flat phys / AS rune normalization wrong: got %+v, want pDPS=129.6", gotWep)
+	}
+
+	// Triggering Quick Check on a currency drop while Gear Check Panel is open must close the panel.
+	cb.captureText = divineOrbSnapshot
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey Quick Check over open Gear Panel: %v", err)
+	}
+	if svc.IsGearPanelOpen() || !svc.IsTooltipVisible() {
+		t.Fatalf("expected Gear Check Panel closed when Quick Check Tooltip opened (gearOpen=%v tooltipVisible=%v)", svc.IsGearPanelOpen(), svc.IsTooltipVisible())
 	}
 }

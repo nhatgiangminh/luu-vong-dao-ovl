@@ -347,9 +347,9 @@ func isNonModifierSection(lines []string) bool {
 func isMetadataLine(line string) bool {
 	prefixes := []string{
 		"Quality:", "Physical Damage:", "Elemental Damage:", "Chaos Damage:",
-		"Critical Hit Chance:", "Attacks per Second:", "Weapon Range:",
-		"Armour:", "Evasion Rating:", "Energy Shield:", "Block chance:",
-		"Spirit:", "Item Level:", "Sockets:", "Requirements:", "Level:",
+		"Critical Hit Chance:", "Attacks per Second:", "Reload Time:", "Weapon Range:",
+		"Grants Skill:", "Armour:", "Evasion Rating:", "Energy Shield:", "Block chance:",
+		"Spirit:", "Item Level:", "Sockets:", "Requirements:", "Requires:", "Level:",
 		"Str:", "Dex:", "Int:", "Strength:", "Dexterity:", "Intelligence:",
 		"Waystone Tier:", "Waystone Drop Chance:", "Monster Pack Size:",
 		"Magic Monsters:", "Rare Monsters:", "Item Rarity:", "Item Quantity:",
