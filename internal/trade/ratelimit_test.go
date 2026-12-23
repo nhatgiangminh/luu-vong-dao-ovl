@@ -155,6 +155,125 @@ func TestRateLimiterReconcilesExternalHitsChronologicallyAndRespectsContextDeadl
 	}
 }
 
+func TestRateLimiterPreservesInFlightReservationOnConcurrentOverlap(t *testing.T) {
+	clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}
+	var (
+		mu    sync.Mutex
+		slept []time.Duration
+	)
+	limiter := trade.NewRateLimiter(clk.Now, func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		slept = append(slept, d)
+		mu.Unlock()
+		clk.Advance(d)
+		return nil
+	})
+
+	req1Started := make(chan struct{})
+	req1Release := make(chan struct{})
+	req2Started := make(chan struct{})
+	req2Release := make(chan struct{})
+
+	var callMu sync.Mutex
+	calls := 0
+	inner := &stubTransport{
+		handler: func(req trade.Request) (trade.Response, error) {
+			callMu.Lock()
+			calls++
+			idx := calls
+			callMu.Unlock()
+
+			// Call 0 seeds the 2:10:60 window (0/2 after 11s).
+			if idx == 1 {
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers: map[string]string{
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "2:10:60",
+						"x-rate-limit-ip-state": "1:10:0",
+					},
+					Body: []byte(`{"result":[]}`),
+				}, nil
+			}
+			if idx == 2 {
+				close(req1Started)
+				<-req1Release
+				// Search 1 returns serverHits=1 while Search 2 is still in flight!
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers: map[string]string{
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "2:10:60",
+						"x-rate-limit-ip-state": "1:10:0",
+					},
+					Body: []byte(`{"result":[]}`),
+				}, nil
+			}
+			if idx == 3 {
+				close(req2Started)
+				<-req2Release
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers: map[string]string{
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "2:10:60",
+						"x-rate-limit-ip-state": "2:10:0",
+					},
+					Body: []byte(`{"result":[]}`),
+				}, nil
+			}
+			return trade.Response{StatusCode: http.StatusOK, Body: []byte(`{"result":[]}`)}, nil
+		},
+	}
+
+	rlTransport := trade.NewRateLimitedTransport(inner, limiter)
+
+	// Seed window rule, then advance 11s so window is empty (0/2).
+	_, _ = rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+	clk.Advance(11 * time.Second)
+
+	// Launch overlapping Search 1 and Search 2 concurrently.
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+		done1 <- err
+	}()
+	<-req1Started
+	go func() {
+		_, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+		done2 <- err
+	}()
+	<-req2Started
+
+	// Finish Search 1 (reporting 1:10:0) while Search 2 is STILL in flight.
+	close(req1Release)
+	if err := <-done1; err != nil {
+		t.Fatalf("search 1 failed: %v", err)
+	}
+
+	// A 3rd rapid search MUST still pace because Search 2's in-flight reservation was preserved!
+	done3 := make(chan error, 1)
+	go func() {
+		_, err := rlTransport.Do(context.Background(), trade.Request{Method: http.MethodPost, Path: "/api/trade2/search/poe2/Standard"})
+		done3 <- err
+	}()
+	close(req2Release)
+	if err := <-done2; err != nil {
+		t.Fatalf("search 2 failed: %v", err)
+	}
+	if err := <-done3; err != nil {
+		t.Fatalf("search 3 failed: %v", err)
+	}
+
+	mu.Lock()
+	gotSlept := append([]time.Duration(nil), slept...)
+	mu.Unlock()
+	if len(gotSlept) == 0 {
+		t.Fatalf("expected search 3 to pace after overlapping search 1 & search 2 filled 2/2 window")
+	}
+}
+
 func TestRateLimiterHTTP429VariantsAndBucketIsolation(t *testing.T) {
 	t.Run("integer Retry-After, zero blind retries, and recovery", func(t *testing.T) {
 		clk := &manualClock{now: time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)}

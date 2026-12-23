@@ -62,6 +62,7 @@ type rateWindow struct {
 
 type bucketState struct {
 	blockedUntil time.Time
+	inFlight     int
 	windows      map[string]*rateWindow // keyed by "<rule>:<periodSec>"
 }
 
@@ -92,15 +93,10 @@ func NewRateLimiter(now func() time.Time, sleep func(ctx context.Context, d time
 	}
 }
 
-// Acquire checks whether bucket is in an active 429 penalty lockout (failing fast with
+// acquire checks whether bucket is in an active 429 penalty lockout (failing fast with
 // *RateLimitedError) or whether any tracked X-Rate-Limit window is at capacity (proactively
 // pacing until the oldest hit rolls off the window before reserving a slot).
-func (l *RateLimiter) Acquire(ctx context.Context, bucket string) error {
-	_, err := l.acquireReserved(ctx, bucket)
-	return err
-}
-
-func (l *RateLimiter) acquireReserved(ctx context.Context, bucket string) (time.Time, error) {
+func (l *RateLimiter) acquire(ctx context.Context, bucket string) (time.Time, error) {
 	for {
 		l.mu.Lock()
 		now := l.now()
@@ -135,6 +131,7 @@ func (l *RateLimiter) acquireReserved(ctx context.Context, bucket string) (time.
 			for _, w := range st.windows {
 				w.hits = append(w.hits, now)
 			}
+			st.inFlight++
 			l.mu.Unlock()
 			return now, nil
 		}
@@ -159,21 +156,31 @@ func (l *RateLimiter) acquireReserved(ctx context.Context, bucket string) (time.
 	}
 }
 
-// Observe ingests Trade2 response headers (X-Rate-Limit-Rules, X-Rate-Limit-*-State,
-// Retry-After) and HTTP 429 status to update per-bucket windows and lockout timers.
-func (l *RateLimiter) Observe(bucket string, resp Response) {
-	_, _, _ = l.observeReserved(bucket, resp, time.Time{})
+// releaseInFlight decrements the in-flight counter when the underlying transport fails before
+// returning a response (so concurrent reconciliation never stays permanently suppressed).
+func (l *RateLimiter) releaseInFlight(bucket string) {
+	l.mu.Lock()
+	if st := l.buckets[bucket]; st != nil && st.inFlight > 0 {
+		st.inFlight--
+	}
+	l.mu.Unlock()
 }
 
-// observeReserved updates window timestamps (sliding reservedAt forward to response arrival time
+// observe updates window timestamps (sliding reservedAt forward to response arrival time
 // so network latency cannot cause premature pacing wakeups) and returns any active 429 lockout.
-func (l *RateLimiter) observeReserved(bucket string, resp Response, reservedAt time.Time) (time.Time, time.Time, bool) {
+func (l *RateLimiter) observe(bucket string, resp Response, reservedAt time.Time) (time.Time, time.Time, bool) {
 	now := l.now()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	st := l.bucketLocked(bucket)
+	if st.inFlight > 0 {
+		st.inFlight--
+	}
+	// Do not shrink w.hits while sibling requests are still in flight (their server-side hits
+	// may not be counted in this response's X-Rate-Limit-*-State yet).
+	allowShrink := st.inFlight == 0
 
 	// Step 1: Parse all rule limit/state pairs reported by GGG Trade2 headers.
 	rules := parseRateLimitRules(resp)
@@ -206,7 +213,7 @@ func (l *RateLimiter) observeReserved(bucket string, resp Response, reservedAt t
 				refreshReservedHit(w, reservedAt, now)
 			}
 			pruneWindowHits(w, now)
-			reconcileWindowHits(w, state.hits, now)
+			reconcileWindowHits(w, state.hits, now, allowShrink)
 
 			if state.penaltySec > 0 {
 				pen := time.Duration(state.penaltySec) * time.Second
@@ -310,15 +317,16 @@ func (t *RateLimitedTransport) Do(ctx context.Context, req Request) (Response, e
 		return Response{}, fmt.Errorf("underlying trade transport is not configured")
 	}
 	bucket := rateLimitBucketForPath(req.Path)
-	reservedAt, err := t.limiter.acquireReserved(ctx, bucket)
+	reservedAt, err := t.limiter.acquire(ctx, bucket)
 	if err != nil {
 		return Response{}, err
 	}
 	resp, err := t.inner.Do(ctx, req)
 	if err != nil {
+		t.limiter.releaseInFlight(bucket)
 		return Response{}, err
 	}
-	now, blockedUntil, is429 := t.limiter.observeReserved(bucket, resp, reservedAt)
+	now, blockedUntil, is429 := t.limiter.observe(bucket, resp, reservedAt)
 	if is429 {
 		return Response{}, &RateLimitedError{
 			RetryAfter: blockedUntil.Sub(now),
@@ -463,7 +471,7 @@ func refreshReservedHit(w *rateWindow, reservedAt, now time.Time) {
 	}
 }
 
-func reconcileWindowHits(w *rateWindow, serverHits int, now time.Time) {
+func reconcileWindowHits(w *rateWindow, serverHits int, now time.Time, allowShrink bool) {
 	if serverHits < 0 {
 		return
 	}
@@ -476,7 +484,7 @@ func reconcileWindowHits(w *rateWindow, serverHits int, now time.Time) {
 			padded[i] = now
 		}
 		w.hits = append(w.hits, padded...)
-	} else if len(w.hits) > serverHits {
+	} else if allowShrink && len(w.hits) > serverHits {
 		// Server window rolled ahead of local tracking; drop oldest excess hits.
 		w.hits = w.hits[len(w.hits)-serverHits:]
 	}
