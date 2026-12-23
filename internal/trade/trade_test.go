@@ -102,6 +102,13 @@ func sampleMetadataHandler(req trade.Request) (trade.Response, error) {
 							{"name": "Pillar of the Caged God", "type": "Gothic Quarterstaff", "text": "Pillar of the Caged God Gothic Quarterstaff", "flags": {"unique": true}},
 							{"type": "Gothic Quarterstaff", "text": "Gothic Quarterstaff"}
 						]
+					},
+					{
+						"label": "Accessories",
+						"entries": [
+							{"type": "Ring", "text": "Ring"},
+							{"type": "Sapphire Ring", "text": "Sapphire Ring"}
+						]
 					}
 				]
 			}`),

@@ -125,6 +125,7 @@ type Desktop interface {
 	ShowGearPanel(pos Point, size Size, payload GearCheckPayload) error
 	HideGearPanel(restoreHWND uintptr) error
 	OpenTradeBrowser() error
+	OpenExternalURL(rawURL string) error
 }
 
 // Timer is a stoppable one-shot timer used for tooltip auto-dismiss.
@@ -168,12 +169,13 @@ func (r realTicker) Stop()               { r.t.Stop() }
 // Service is the primary application seam coordinating hotkey capture,
 // clipboard preservation, Quick Check valuation, Trade2 metadata sync, and window lifecycle.
 type Service struct {
-	store     *config.Store
-	clipboard Clipboard
-	desktop   Desktop
-	clock     Clock
-	catalog   *catalog.Service
-	tradeMeta *trade.MetadataService
+	store       *config.Store
+	clipboard   Clipboard
+	desktop     Desktop
+	clock       Clock
+	catalog     *catalog.Service
+	tradeMeta   *trade.MetadataService
+	tradeSearch *trade.SearchClient
 
 	captureMu sync.Mutex
 	configMu  sync.Mutex // serializes persisted config mutations (e.g. SetLeague)
@@ -187,6 +189,7 @@ type Service struct {
 	gearOpen             bool
 	gearPrevHWND         uintptr
 	tradeSessionRequired bool
+	secondaryValuator    trade.SecondaryValuationProvider
 	generation           uint64
 	cancelWatch          context.CancelFunc
 	cancelSync           context.CancelFunc
@@ -226,18 +229,23 @@ func NewService(
 	if priceCatalog != nil {
 		_ = priceCatalog.LoadCached(cfg.League)
 	}
+	var tradeSearch *trade.SearchClient
 	if tradeMeta != nil {
 		_ = tradeMeta.LoadCached()
+		if tradeMeta.Transport() != nil {
+			tradeSearch = trade.NewSearchClient(tradeMeta.Transport(), tradeMeta)
+		}
 	}
 
 	return &Service{
-		store:     store,
-		clipboard: clipboard,
-		desktop:   desktop,
-		clock:     clock,
-		catalog:   priceCatalog,
-		tradeMeta: tradeMeta,
-		cfg:       cfg,
+		store:       store,
+		clipboard:   clipboard,
+		desktop:     desktop,
+		clock:       clock,
+		catalog:     priceCatalog,
+		tradeMeta:   tradeMeta,
+		tradeSearch: tradeSearch,
+		cfg:         cfg,
 	}, nil
 }
 
@@ -398,6 +406,87 @@ func (s *Service) LookupBaseType(baseType string) (trade.ItemEntry, bool) {
 		return trade.ItemEntry{}, false
 	}
 	return s.tradeMeta.LookupBaseType(baseType)
+}
+
+// SetSecondaryValuator registers an optional secondary rare-gear valuation provider
+// (e.g. future v2 third-party ML rare pricing) alongside Official Trade2 Listing Summaries.
+func (s *Service) SetSecondaryValuator(provider trade.SecondaryValuationProvider) {
+	s.mu.Lock()
+	s.secondaryValuator = provider
+	s.mu.Unlock()
+}
+
+// SearchGear runs an explicit live Official Trade2 /search + batched /fetch query routed through
+// the Trade Session, prioritizes Instant Buyout / Merchant Tab listings, trims extreme outliers,
+// and formats the Listing Summary into the player's configured Display Currency.
+func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (trade.ListingSummary, error) {
+	if s.tradeSearch == nil {
+		return trade.ListingSummary{}, fmt.Errorf("trade search client is not configured")
+	}
+
+	s.mu.Lock()
+	cfg := s.cfg
+	secondary := s.secondaryValuator
+	s.mu.Unlock()
+
+	league := strings.TrimSpace(input.League)
+	if league == "" {
+		league = cfg.League
+	}
+
+	res, err := s.tradeSearch.Search(ctx, league, input)
+	if err != nil {
+		if trade.IsSessionRequired(err) {
+			s.mu.Lock()
+			s.tradeSessionRequired = true
+			s.mu.Unlock()
+		}
+		return trade.ListingSummary{}, err
+	}
+
+	s.mu.Lock()
+	s.tradeSessionRequired = false
+	s.mu.Unlock()
+
+	// Convert listing prices using the live Price Catalog rates and O(1) currency name fallback.
+	var (
+		rates       catalog.Rates
+		extraLookup func(string) (float64, bool)
+	)
+	if s.catalog != nil {
+		rates = s.catalog.Rates()
+		extraLookup = func(currencyName string) (float64, bool) {
+			lookup := s.catalog.Lookup(item.Snapshot{
+				Name:      currencyName,
+				Category:  item.CategoryCurrency,
+				StackSize: 1,
+			})
+			if !lookup.Found || lookup.UnitExalted <= 0 {
+				return 0, false
+			}
+			return lookup.UnitExalted, true
+		}
+	}
+
+	summary := trade.SummarizeListings(res, rates, cfg.DisplayCurrency, extraLookup, s.clock.Now())
+
+	// Query optional secondary valuation provider best-effort without failing the primary summary.
+	if secondary != nil {
+		if est, estErr := secondary.Estimate(ctx, league, input); estErr == nil && est != nil {
+			summary.SecondaryEstimate = est
+		}
+	}
+	return summary, nil
+}
+
+// OpenTradeWebURL validates that rawURL targets the official PoE2 Trade Web search path
+// before opening it in the user's default browser.
+func (s *Service) OpenTradeWebURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if !trade.IsOfficialTradeWebURL(trimmed) {
+		return fmt.Errorf("refusing to open non-official trade url %q", rawURL)
+	}
+	return s.desktop.OpenExternalURL(trimmed)
 }
 
 // StartCatalogSync starts periodic background Price Catalog refreshes on the configured

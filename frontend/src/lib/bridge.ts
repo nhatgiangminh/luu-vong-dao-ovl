@@ -81,6 +81,73 @@ export interface OverlayStatus {
   configPath: string;
 }
 
+export interface BoundFilter {
+  min?: number;
+  max?: number;
+}
+
+export interface StatFilterInput {
+  statId?: string;
+  kind?: GearModFilter["kind"];
+  text?: string;
+  min?: number;
+  max?: number;
+}
+
+export interface GearSearchRequest {
+  league?: string;
+  baseType?: string;
+  matchBaseType?: boolean;
+  itemClass?: string;
+  gearGroup?: string;
+  rarity?: string;
+  itemLevel?: number;
+  sockets?: number;
+  corrupted?: "no" | "yes" | "any";
+  totalDPS?: BoundFilter;
+  physicalDPS?: BoundFilter;
+  elementalDPS?: BoundFilter;
+  armour?: BoundFilter;
+  evasion?: BoundFilter;
+  energyShield?: BoundFilter;
+  stats?: StatFilterInput[];
+}
+
+export interface SecondaryValuation {
+  source: string;
+  priceText: string;
+  confidence?: number;
+  note?: string;
+}
+
+export interface SummaryListing {
+  pricePrimary: string;
+  originalPrice?: string;
+  age: string;
+  instantBuyout: boolean;
+  account?: string;
+  itemLevel?: number;
+  corrupted?: boolean;
+}
+
+export interface ListingSummary {
+  searchId: string;
+  searchUrl: string;
+  league: string;
+  totalMatches: number;
+  fetchedCount: number;
+  unconvertedCount?: number;
+  trimmedOutliers: number;
+  instantBuyoutOnly: boolean;
+  medianPrice?: string;
+  medianSecondary?: string;
+  percentileBand?: string;
+  currency?: string;
+  listings: SummaryListing[];
+  skippedMods?: string[];
+  secondaryEstimate?: SecondaryValuation;
+}
+
 export interface OverlayBridge {
   onTooltipUpdate(cb: (payload: TooltipPayload) => void): () => void;
   onTooltipHide(cb: () => void): () => void;
@@ -92,6 +159,8 @@ export interface OverlayBridge {
   openTradeBrowser(): Promise<void>;
   syncTradeMetadata(): Promise<void>;
   setLeague(league: string): Promise<void>;
+  searchGear(req: GearSearchRequest): Promise<ListingSummary>;
+  openTradeWebURL(url: string): Promise<void>;
 }
 
 function unwrapEventData<T>(data: unknown): T | null {
@@ -147,6 +216,15 @@ export function createWailsBridge(): OverlayBridge {
     },
     async setLeague(league: string) {
       await Call.ByName("main.OverlayBindings.SetLeague", league);
+    },
+    async searchGear(req: GearSearchRequest) {
+      return Call.ByName(
+        "main.OverlayBindings.SearchGear",
+        req
+      ) as Promise<ListingSummary>;
+    },
+    async openTradeWebURL(url: string) {
+      await Call.ByName("main.OverlayBindings.OpenTradeWebURL", url);
     },
   };
 }
