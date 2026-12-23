@@ -272,7 +272,9 @@ describe("GearCheckPanel", () => {
       fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
     });
 
-    expect(screen.getByRole("alert")).toHaveTextContent(/trade session required/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Trade Session expired or Cloudflare check required/i
+    );
     fireEvent.click(screen.getByRole("button", { name: "Open Trade Browser" }));
     expect(fake.openTradeBrowser).toHaveBeenCalledTimes(1);
   });
@@ -311,5 +313,79 @@ describe("GearCheckPanel", () => {
     expect(screen.getByRole("note")).toHaveTextContent(
       /Skipped 4 listings in unconverted currencies/i
     );
+  });
+
+  it("shows live 429 countdown banner disabling Search until cooldown ends, and supports 403 Trade Browser recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      let attempt = 0;
+      const fake = createFakeBridge(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error("trade2 rate limited: retry in 3s");
+        }
+        if (attempt === 2) {
+          throw new Error("trade session required (HTTP 403: Forbidden)");
+        }
+        return { ...defaultSummary, cached: true };
+      });
+      render(<GearCheckPanel bridge={fake.bridge} />);
+
+      act(() => {
+        fake.emitGearUpdate(sampleWeaponPayload);
+      });
+
+      // Trigger first search -> HTTP 429 starts 3s live countdown banner & disables Search + Enter.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Rate limited: retry in 3s"
+      );
+      const retryBtn = screen.getByRole("button", { name: "Retry in 3s" });
+      expect(retryBtn).toBeDisabled();
+
+      // Pressing Enter during cooldown does NOT fire a blind retry.
+      fireEvent.keyDown(window, { key: "Enter" });
+      expect(fake.searchGear).toHaveBeenCalledTimes(1);
+
+      // Tick down 3s -> 2s -> 1s -> 0s (button re-enabled).
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Rate limited: retry in 2s"
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(
+        screen.queryByText(/Rate limited: retry in/i)
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Search Market" })
+      ).toBeEnabled();
+
+      // Trigger second search -> HTTP 403 shows SessionRequired prompt + 1-click Open Trade Browser button.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /Trade Session expired or Cloudflare check required/i
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open Trade Browser" })
+      );
+      expect(fake.openTradeBrowser).toHaveBeenCalledTimes(1);
+
+      // Trigger third search -> cached Listing Summary renders Cached badge.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+      });
+      expect(screen.getByText("Cached")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

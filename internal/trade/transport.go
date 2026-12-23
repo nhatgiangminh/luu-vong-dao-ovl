@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -162,11 +163,13 @@ func decodeTradeJSON(resp Response, path string, dst any) error {
 		}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := strings.TrimSpace(resp.Header("Retry-After"))
-		if retryAfter != "" {
-			return fmt.Errorf("trade2 rate limited (HTTP 429, retry after %ss) for %s", retryAfter, path)
+		now := time.Now()
+		retryAfter := rateLimitCooldownFromResponse(resp, now)
+		return &RateLimitedError{
+			RetryAfter: retryAfter,
+			RetryAt:    now.Add(retryAfter),
+			StatusCode: resp.StatusCode,
 		}
-		return fmt.Errorf("trade2 rate limited (HTTP 429) for %s", path)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("unexpected HTTP %d for %s", resp.StatusCode, path)

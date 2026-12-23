@@ -333,7 +333,10 @@ func main() {
 
 	desktop := &wailsDesktop{}
 	tradeBridge := trade.NewWebViewBridge(desktop.evalTradeJS)
-	tradeMeta := trade.NewMetadataService(appDataDir, tradeBridge, nil)
+	// Wrap the WebView2 Trade Session transport with dynamic X-Rate-Limit / Retry-After pacing
+	// so both metadata sync and Gear Check searches respect Official Trade2 rate limits.
+	tradeTransport := trade.NewRateLimitedTransport(tradeBridge, nil)
+	tradeMeta := trade.NewMetadataService(appDataDir, tradeTransport, nil)
 
 	svc, err := overlay.NewService(store, win32.ClipboardAdapter{}, desktop, overlay.RealClock(), priceCatalog, tradeMeta)
 	if err != nil {

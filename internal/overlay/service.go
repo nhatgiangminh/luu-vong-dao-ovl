@@ -90,6 +90,7 @@ type GearCheckPayload struct {
 	SocketedMods           []GearModFilter      `json:"socketedMods"`
 	TolerancePercent       float64              `json:"tolerancePercent"`
 	ToleranceMode          string               `json:"toleranceMode"`
+	RateLimitRetrySeconds  int                  `json:"rateLimitRetrySeconds,omitempty"`
 	CapturedAt             time.Time            `json:"capturedAt"`
 }
 
@@ -169,13 +170,15 @@ func (r realTicker) Stop()               { r.t.Stop() }
 // Service is the primary application seam coordinating hotkey capture,
 // clipboard preservation, Quick Check valuation, Trade2 metadata sync, and window lifecycle.
 type Service struct {
-	store       *config.Store
-	clipboard   Clipboard
-	desktop     Desktop
-	clock       Clock
-	catalog     *catalog.Service
-	tradeMeta   *trade.MetadataService
-	tradeSearch *trade.SearchClient
+	store        *config.Store
+	clipboard    Clipboard
+	desktop      Desktop
+	clock        Clock
+	catalog      *catalog.Service
+	tradeMeta    *trade.MetadataService
+	tradeSearch  *trade.SearchClient
+	tradeLimiter *trade.RateLimiter
+	queryCache   *trade.QueryCache
 
 	captureMu sync.Mutex
 	configMu  sync.Mutex // serializes persisted config mutations (e.g. SetLeague)
@@ -229,23 +232,31 @@ func NewService(
 	if priceCatalog != nil {
 		_ = priceCatalog.LoadCached(cfg.League)
 	}
-	var tradeSearch *trade.SearchClient
+	var (
+		tradeSearch  *trade.SearchClient
+		tradeLimiter *trade.RateLimiter
+	)
 	if tradeMeta != nil {
 		_ = tradeMeta.LoadCached()
-		if tradeMeta.Transport() != nil {
-			tradeSearch = trade.NewSearchClient(tradeMeta.Transport(), tradeMeta)
+		if tr := tradeMeta.Transport(); tr != nil {
+			if rl, ok := tr.(*trade.RateLimitedTransport); ok {
+				tradeLimiter = rl.Limiter()
+			}
+			tradeSearch = trade.NewSearchClient(tr, tradeMeta)
 		}
 	}
 
 	return &Service{
-		store:       store,
-		clipboard:   clipboard,
-		desktop:     desktop,
-		clock:       clock,
-		catalog:     priceCatalog,
-		tradeMeta:   tradeMeta,
-		tradeSearch: tradeSearch,
-		cfg:         cfg,
+		store:        store,
+		clipboard:    clipboard,
+		desktop:      desktop,
+		clock:        clock,
+		catalog:      priceCatalog,
+		tradeMeta:    tradeMeta,
+		tradeSearch:  tradeSearch,
+		tradeLimiter: tradeLimiter,
+		queryCache:   trade.NewQueryCache(trade.DefaultQueryCacheTTL, clock.Now),
+		cfg:          cfg,
 	}, nil
 }
 
@@ -417,8 +428,9 @@ func (s *Service) SetSecondaryValuator(provider trade.SecondaryValuationProvider
 }
 
 // SearchGear runs an explicit live Official Trade2 /search + batched /fetch query routed through
-// the Trade Session, prioritizes Instant Buyout / Merchant Tab listings, trims extreme outliers,
-// and formats the Listing Summary into the player's configured Display Currency.
+// the Trade Session (or serves an identical normalized query from the in-memory 4-minute cache),
+// prioritizes Instant Buyout / Merchant Tab listings, trims extreme outliers, and formats the
+// Listing Summary into the player's configured Display Currency.
 func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (trade.ListingSummary, error) {
 	if s.tradeSearch == nil {
 		return trade.ListingSummary{}, fmt.Errorf("trade search client is not configured")
@@ -434,21 +446,56 @@ func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (
 		league = cfg.League
 	}
 
-	res, err := s.tradeSearch.Search(ctx, league, input)
-	if err != nil {
-		if trade.IsSessionRequired(err) {
-			s.mu.Lock()
-			s.tradeSessionRequired = true
-			s.mu.Unlock()
-		}
-		return trade.ListingSummary{}, err
+	// Step 1: Check the in-memory 4-minute TTL query cache before touching the Trade2 API.
+	cacheKey, keyErr := trade.BuildQueryCacheKey(league, input, s.tradeMeta)
+	if keyErr != nil {
+		return trade.ListingSummary{}, keyErr
 	}
 
-	s.mu.Lock()
-	s.tradeSessionRequired = false
-	s.mu.Unlock()
+	var (
+		res         trade.SearchResult
+		secondaryEst *trade.SecondaryValuation
+		fromCache   bool
+	)
+	if s.queryCache != nil {
+		if hit, ok := s.queryCache.Get(cacheKey); ok {
+			res = hit.Result
+			secondaryEst = hit.SecondaryEstimate
+			fromCache = true
+		}
+	}
 
-	// Convert listing prices using the live Price Catalog rates and O(1) currency name fallback.
+	// Step 2: On cache miss, execute live Official Trade2 search + batched fetch (rate-limited).
+	if !fromCache {
+		var err error
+		res, err = s.tradeSearch.Search(ctx, league, input)
+		if err != nil {
+			if trade.IsSessionRequired(err) {
+				s.mu.Lock()
+				s.tradeSessionRequired = true
+				s.mu.Unlock()
+			}
+			return trade.ListingSummary{}, err
+		}
+
+		s.mu.Lock()
+		s.tradeSessionRequired = false
+		s.mu.Unlock()
+
+		// Query optional secondary valuation provider best-effort without failing the primary summary.
+		if secondary != nil {
+			if est, estErr := secondary.Estimate(ctx, league, input); estErr == nil && est != nil {
+				secondaryEst = est
+			}
+		}
+
+		if s.queryCache != nil {
+			s.queryCache.Set(cacheKey, res, secondaryEst)
+		}
+	}
+
+	// Step 3: Convert listing prices using live Price Catalog rates and O(1) currency fallback.
+	// Re-summarizing on cache hits keeps listing ages fresh and honors Display Currency changes.
 	var (
 		rates       catalog.Rates
 		extraLookup func(string) (float64, bool)
@@ -469,13 +516,8 @@ func (s *Service) SearchGear(ctx context.Context, input trade.GearSearchInput) (
 	}
 
 	summary := trade.SummarizeListings(res, rates, cfg.DisplayCurrency, extraLookup, s.clock.Now())
-
-	// Query optional secondary valuation provider best-effort without failing the primary summary.
-	if secondary != nil {
-		if est, estErr := secondary.Estimate(ctx, league, input); estErr == nil && est != nil {
-			summary.SecondaryEstimate = est
-		}
-	}
+	summary.Cached = fromCache
+	summary.SecondaryEstimate = secondaryEst
 	return summary, nil
 }
 
@@ -724,7 +766,11 @@ func (s *Service) openGearPanel(
 		Height: scalePx(cfg.GearPanelHeight, dpiScale),
 	}
 	pos := ClampTooltipPosition(cursor, panelSize, workArea, offset)
-	payload := buildGearCheckPayload(parsed, cfg, s.tradeMeta, s.clock.Now())
+	retrySec := 0
+	if s.tradeLimiter != nil {
+		retrySec = s.tradeLimiter.RetryAfterSeconds()
+	}
+	payload := buildGearCheckPayload(parsed, cfg, s.tradeMeta, retrySec, s.clock.Now())
 
 	s.displayMu.Lock()
 	defer s.displayMu.Unlock()
@@ -1045,7 +1091,7 @@ func isCatalogStale(updatedAt, now time.Time, threshold time.Duration) bool {
 	return now.Sub(updatedAt) >= threshold
 }
 
-func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *trade.MetadataService, now time.Time) GearCheckPayload {
+func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *trade.MetadataService, rateLimitRetrySec int, now time.Time) GearCheckPayload {
 	corruptedDefault := "no"
 	if parsed.Corrupted {
 		corruptedDefault = "any"
@@ -1073,6 +1119,7 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta),
 		TolerancePercent:       cfg.ModTolerancePercent,
 		ToleranceMode:          cfg.ModToleranceMode,
+		RateLimitRetrySeconds:  rateLimitRetrySec,
 		CapturedAt:             now,
 	}
 }

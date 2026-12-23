@@ -140,6 +140,13 @@ function buildBoundFromRow(row: EditableFilterRow): BoundFilter | undefined {
   return { min, max };
 }
 
+function parseRateLimitSeconds(message: string): number | null {
+  const match = message.match(/rate limited:\s*retry in\s+(\d+)s/i);
+  if (!match) return null;
+  const secs = Number(match[1]);
+  return Number.isFinite(secs) && secs > 0 ? secs : 1;
+}
+
 function affixBadge(row: EditableFilterRow): string | null {
   if (row.kind === "implicit") return "Implicit";
   if (row.kind === "enchant") return "Enchant";
@@ -167,6 +174,7 @@ export function GearCheckPanel({ bridge }: Props) {
   const [searching, setSearching] = useState(false);
   const [summary, setSummary] = useState<ListingSummary | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [rateLimitSeconds, setRateLimitSeconds] = useState(0);
   const searchSeqRef = useRef(0);
   const searchingRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -176,6 +184,15 @@ export function GearCheckPanel({ bridge }: Props) {
       bodyRef.current.scrollTop = 0;
     }
   }, []);
+
+  // Live 1-second countdown while an HTTP 429 rate-limit cooldown is active.
+  useEffect(() => {
+    if (rateLimitSeconds <= 0) return;
+    const id = window.setInterval(() => {
+      setRateLimitSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [rateLimitSeconds > 0]);
 
   useEffect(() => {
     const offUpdate = bridge.onGearUpdate((next) => {
@@ -194,6 +211,7 @@ export function GearCheckPanel({ bridge }: Props) {
       setSearching(false);
       setSummary(null);
       setSearchError(null);
+      setRateLimitSeconds(next.rateLimitRetrySeconds ?? 0);
     });
     const offHide = bridge.onGearHide(() => {
       searchSeqRef.current += 1;
@@ -202,6 +220,7 @@ export function GearCheckPanel({ bridge }: Props) {
       setSearching(false);
       setSummary(null);
       setSearchError(null);
+      setRateLimitSeconds(0);
     });
     return () => {
       offUpdate();
@@ -211,7 +230,7 @@ export function GearCheckPanel({ bridge }: Props) {
 
   // Build the explicit GearSearchRequest from currently checked filters and invoke backend Trade2 search.
   const handleSearch = useCallback(async () => {
-    if (!payload || searchingRef.current) return;
+    if (!payload || searchingRef.current || rateLimitSeconds > 0) return;
 
     let req: GearSearchRequest;
     try {
@@ -265,12 +284,20 @@ export function GearCheckPanel({ bridge }: Props) {
     try {
       const result = await bridge.searchGear(req);
       if (searchSeqRef.current !== seq) return;
+      setRateLimitSeconds(0);
       setSummary(result);
       scrollBodyToTop();
     } catch (err: unknown) {
       if (searchSeqRef.current !== seq) return;
-      setSummary(null);
-      setSearchError(err instanceof Error ? err.message : "Trade2 search failed");
+      const msg = err instanceof Error ? err.message : "Trade2 search failed";
+      const retrySecs = parseRateLimitSeconds(msg);
+      if (retrySecs !== null) {
+        setRateLimitSeconds(retrySecs);
+        setSearchError(null);
+      } else {
+        setSummary(null);
+        setSearchError(msg);
+      }
       scrollBodyToTop();
     } finally {
       if (searchSeqRef.current === seq) {
@@ -286,6 +313,7 @@ export function GearCheckPanel({ bridge }: Props) {
     matchBaseType,
     nativeRows,
     payload,
+    rateLimitSeconds,
     scrollBodyToTop,
     socketedRows,
     statRows,
@@ -515,17 +543,37 @@ export function GearCheckPanel({ bridge }: Props) {
 
       {/* Scrollable body: Listing Summary (when searched), Normalized Gear Stats, Native Modifiers, and Socketed Mods */}
       <div ref={bodyRef} className="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-xs">
+        {rateLimitSeconds > 0 && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded border border-amber-500/50 bg-amber-950/50 px-3 py-2 text-xs text-amber-200"
+          >
+            <span>Rate limited: retry in {rateLimitSeconds}s</span>
+            <span className="text-[11px] text-amber-300/80">
+              Search paused to protect your Trade Session
+            </span>
+          </div>
+        )}
+
         {searchError && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200"
+            className={
+              isSessionError
+                ? "flex items-center justify-between gap-2 rounded border border-amber-500/50 bg-amber-950/50 px-3 py-2 text-xs text-amber-100"
+                : "flex items-center justify-between gap-2 rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200"
+            }
           >
-            <span className="min-w-0 flex-1">{searchError}</span>
+            <span className="min-w-0 flex-1">
+              {isSessionError
+                ? "Trade Session expired or Cloudflare check required — sign in via Trade Browser."
+                : searchError}
+            </span>
             {isSessionError && (
               <button
                 type="button"
                 onClick={handleOpenTradeBrowser}
-                className="shrink-0 rounded bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
+                className="shrink-0 rounded bg-amber-500/25 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/35"
               >
                 Open Trade Browser
               </button>
@@ -558,6 +606,11 @@ export function GearCheckPanel({ bridge }: Props) {
                   {summary.instantBuyoutOnly && (
                     <span className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] text-emerald-300">
                       Instant Buyout
+                    </span>
+                  )}
+                  {summary.cached && (
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                      Cached
                     </span>
                   )}
                   {summary.trimmedOutliers > 0 && (
@@ -700,18 +753,24 @@ export function GearCheckPanel({ bridge }: Props) {
         )}
       </div>
 
-      {/* Footer: explicit Search Market trigger (click or Enter) */}
+      {/* Footer: explicit Search Market trigger (click or Enter, disabled during 429 cooldown) */}
       <footer className="flex items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/80 px-4 py-2.5 text-xs">
         <span className="text-[11px] text-zinc-400">
-          {selectedCount} filter{selectedCount === 1 ? "" : "s"} selected · Press Enter to search
+          {rateLimitSeconds > 0
+            ? "Cooldown active · Search disabled"
+            : `${selectedCount} filter${selectedCount === 1 ? "" : "s"} selected · Press Enter to search`}
         </span>
         <button
           type="button"
-          disabled={searching}
+          disabled={searching || rateLimitSeconds > 0}
           onClick={() => void handleSearch()}
-          className="rounded border border-amber-500/60 bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/30 disabled:cursor-wait disabled:opacity-60"
+          className="rounded border border-amber-500/60 bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {searching ? "Searching..." : "Search Market"}
+          {searching
+            ? "Searching..."
+            : rateLimitSeconds > 0
+              ? `Retry in ${rateLimitSeconds}s`
+              : "Search Market"}
         </button>
       </footer>
     </section>

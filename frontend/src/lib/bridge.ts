@@ -56,6 +56,7 @@ export interface GearCheckPayload {
   socketedMods: GearModFilter[];
   tolerancePercent: number;
   toleranceMode: "min" | "symmetric";
+  rateLimitRetrySeconds?: number;
   capturedAt: string;
 }
 
@@ -139,6 +140,7 @@ export interface ListingSummary {
   unconvertedCount?: number;
   trimmedOutliers: number;
   instantBuyoutOnly: boolean;
+  cached?: boolean;
   medianPrice?: string;
   medianSecondary?: string;
   percentileBand?: string;

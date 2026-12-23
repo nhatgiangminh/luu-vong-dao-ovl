@@ -51,6 +51,7 @@ type ListingSummary struct {
 	UnconvertedCount  int                 `json:"unconvertedCount,omitempty"`
 	TrimmedOutliers   int                 `json:"trimmedOutliers"`
 	InstantBuyoutOnly bool                `json:"instantBuyoutOnly"`
+	Cached            bool                `json:"cached,omitempty"`
 	MedianPrice       string              `json:"medianPrice,omitempty"`
 	MedianSecondary   string              `json:"medianSecondary,omitempty"`
 	PercentileBand    string              `json:"percentileBand,omitempty"`
