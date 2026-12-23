@@ -2782,3 +2782,298 @@ func TestGearCheckSearchEndToEndSummaryCurrencyAndTradeWebURL(t *testing.T) {
 		t.Fatalf("expected TradeMetadataStatus.SessionRequired=true after 401 SearchGear")
 	}
 }
+
+func TestGearCheckQueryCacheRateLimitPacing429And403Recovery(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	clk := newFakeClock()
+	var (
+		mu             sync.Mutex
+		searchCalls    int
+		fetchCalls     int
+		slept          []time.Duration
+		forceStatus    int
+		forceFetch429  bool
+	)
+
+	rawTransport := &fakeTradeTransport{
+		handler: func(req trade.Request) (trade.Response, error) {
+			if req.Path == trade.PathLeagues || req.Path == trade.PathStats || req.Path == trade.PathItems {
+				return sampleTradeMetadataResponse(req)
+			}
+
+			mu.Lock()
+			statusOverride := forceStatus
+			mu.Unlock()
+			if statusOverride == http.StatusTooManyRequests {
+				return trade.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Headers: map[string]string{
+						"retry-after":           "30",
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "2:10:60",
+						"x-rate-limit-ip-state": "3:10:30",
+					},
+				}, nil
+			}
+			if statusOverride == http.StatusForbidden {
+				return trade.Response{StatusCode: http.StatusForbidden}, nil
+			}
+
+			now := clk.Now()
+			if req.Method == http.MethodPost {
+				mu.Lock()
+				searchCalls++
+				cur := searchCalls
+				mu.Unlock()
+				state := "1:10:0"
+				if cur >= 2 {
+					state = "2:10:0"
+				}
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers: map[string]string{
+						"content-type":          "application/json",
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "2:10:60",
+						"x-rate-limit-ip-state": state,
+					},
+					Body: []byte(`{"id":"q-cache-1","result":["l1"],"total":1}`),
+				}, nil
+			}
+
+			mu.Lock()
+			fetch429 := forceFetch429
+			fetchCalls++
+			mu.Unlock()
+			if fetch429 {
+				return trade.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Headers: map[string]string{
+						"retry-after":           "20",
+						"x-rate-limit-rules":    "Ip",
+						"x-rate-limit-ip":       "5:10:60",
+						"x-rate-limit-ip-state": "6:10:20",
+					},
+				}, nil
+			}
+			body, _ := json.Marshal(map[string]any{
+				"result": []map[string]any{
+					{
+						"id": "l1",
+						"listing": map[string]any{
+							"method":  "securable",
+							"indexed": now.Add(-5 * time.Minute).Format(time.RFC3339),
+							"account": map[string]any{"name": "s1"},
+							"price":   map[string]any{"amount": 50, "currency": "exalted"},
+						},
+						"item": map[string]any{"ilvl": 81},
+					},
+				},
+			})
+			return trade.Response{
+				StatusCode: http.StatusOK,
+				Headers:    map[string]string{"content-type": "application/json"},
+				Body:       body,
+			}, nil
+		},
+	}
+
+	limiter := trade.NewRateLimiter(clk.Now, func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		slept = append(slept, d)
+		mu.Unlock()
+		clk.Advance(d)
+		return nil
+	})
+	rlTransport := trade.NewRateLimitedTransport(rawTransport, limiter)
+	tradeMeta := trade.NewMetadataService(dir, rlTransport, clk.Now)
+
+	cb := &fakeClipboard{captureText: identifiedRareGearSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 250, Y: 250}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, nil, tradeMeta)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
+		t.Fatalf("SyncTradeMetadata: %v", err)
+	}
+
+	minRes := 38.0
+	minPhys := 30.0
+	query1 := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minRes},
+			{Kind: item.ModExplicit, Text: "Adds 24 to 42 Physical Damage", Min: &minPhys},
+		},
+	}
+
+	// Step 1: First search hits Trade2 API and caches the result.
+	sum1, err := svc.SearchGear(context.Background(), query1)
+	if err != nil {
+		t.Fatalf("SearchGear #1 failed: %v", err)
+	}
+	if sum1.Cached || searchCalls != 1 || fetchCalls != 1 {
+		t.Fatalf("expected live search #1, got cached=%v search=%d fetch=%d", sum1.Cached, searchCalls, fetchCalls)
+	}
+
+	// Step 2: Reordered identical filters 2 minutes later hit the 4-minute in-memory cache with 0 API calls,
+	// while still reporting accurate per-query SkippedMods if an unresolved mod was also checked.
+	clk.Advance(2 * time.Minute)
+	query1Reordered := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "Adds 24 to 42 Physical Damage", Min: &minPhys},
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minRes},
+			{Kind: item.ModExplicit, Text: "Unresolved Future Mod", Min: &minRes},
+		},
+	}
+	sum2, err := svc.SearchGear(context.Background(), query1Reordered)
+	if err != nil {
+		t.Fatalf("SearchGear #2 (cache hit) failed: %v", err)
+	}
+	if !sum2.Cached || searchCalls != 1 || fetchCalls != 1 {
+		t.Fatalf("expected cache hit with 0 new API calls, got cached=%v search=%d fetch=%d", sum2.Cached, searchCalls, fetchCalls)
+	}
+	if len(sum2.SkippedMods) != 1 || sum2.SkippedMods[0] != "Unresolved Future Mod" {
+		t.Fatalf("expected per-query SkippedMods on cache hit, got %v", sum2.SkippedMods)
+	}
+	if len(sum2.Listings) != 1 || sum2.Listings[0].Age != "7m ago" {
+		t.Fatalf("expected cached listing age refreshed to 7m ago, got %+v", sum2.Listings)
+	}
+
+	// Step 3: Advance past 4-minute TTL -> cache expires and triggers a fresh Trade2 search.
+	clk.Advance(3 * time.Minute)
+	sum3, err := svc.SearchGear(context.Background(), query1)
+	if err != nil {
+		t.Fatalf("SearchGear #3 (after TTL) failed: %v", err)
+	}
+	if sum3.Cached || searchCalls != 2 || fetchCalls != 2 {
+		t.Fatalf("expected fresh search after TTL expiry, got cached=%v search=%d fetch=%d", sum3.Cached, searchCalls, fetchCalls)
+	}
+
+	// Step 4: Next distinct uncached search while 2/2 10s window is full proactively paces without 429.
+	minResAlt := 35.0
+	queryAlt := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minResAlt},
+		},
+	}
+	if _, err := svc.SearchGear(context.Background(), queryAlt); err != nil {
+		t.Fatalf("SearchGear #4 (paced) failed: %v", err)
+	}
+	mu.Lock()
+	pacedCount := len(slept)
+	mu.Unlock()
+	if pacedCount == 0 {
+		t.Fatalf("expected proactive pacing sleep from X-Rate-Limit-Ip-State 2:10:0")
+	}
+
+	// Step 5: HTTP 429 triggers RateLimitedError with zero blind retries and populates GearCheckPayload cooldown.
+	mu.Lock()
+	forceStatus = http.StatusTooManyRequests
+	callsBefore429 := searchCalls
+	mu.Unlock()
+
+	minRes429 := 20.0
+	query429 := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minRes429},
+		},
+	}
+	_, err = svc.SearchGear(context.Background(), query429)
+	var rlErr *trade.RateLimitedError
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 30 {
+		t.Fatalf("expected 30s RateLimitedError on 429, got %v", err)
+	}
+
+	// 5 seconds later during cooldown: fails fast locally with 25s remaining and 0 outbound calls.
+	clk.Advance(5 * time.Second)
+	_, err = svc.SearchGear(context.Background(), query429)
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 25 {
+		t.Fatalf("expected 25s fast-fail RateLimitedError during cooldown, got %v", err)
+	}
+	if searchCalls != callsBefore429 {
+		t.Fatalf("expected zero blind retries on 429, got %d extra calls", searchCalls-callsBefore429)
+	}
+
+	// Reopening Gear Check Panel during cooldown carries RateLimitRetrySeconds=25 into UI payload.
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey during cooldown: %v", err)
+	}
+	if gotRetry := desktop.lastGearShow().payload.RateLimitRetrySeconds; gotRetry != 25 {
+		t.Fatalf("expected GearCheckPayload.RateLimitRetrySeconds=25, got %d", gotRetry)
+	}
+
+	// Step 6: A /fetch HTTP 429 lockout must short-circuit subsequent uncached searches BEFORE
+	// firing any wasted POST /search calls, while still allowing cached searches to succeed.
+	clk.Advance(26 * time.Second)
+	mu.Lock()
+	forceStatus = 0
+	forceFetch429 = true
+	mu.Unlock()
+
+	minResFetch429 := 15.0
+	queryFetch429 := trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minResFetch429},
+		},
+	}
+	_, err = svc.SearchGear(context.Background(), queryFetch429)
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 20 {
+		t.Fatalf("expected 20s RateLimitedError on /fetch 429, got %v", err)
+	}
+	mu.Lock()
+	searchCallsAfterFetch429 := searchCalls
+	mu.Unlock()
+
+	// Another distinct uncached search during the /fetch lockout must fail fast with 0 POST /search calls.
+	minResBlocked := 10.0
+	_, err = svc.SearchGear(context.Background(), trade.GearSearchInput{
+		ItemClass: "Quarterstaves",
+		Corrupted: "no",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minResBlocked},
+		},
+	})
+	if !errors.As(err, &rlErr) || rlErr.RetrySeconds() != 20 {
+		t.Fatalf("expected fast-fail 20s RateLimitedError during /fetch lockout, got %v", err)
+	}
+	mu.Lock()
+	if searchCalls != searchCallsAfterFetch429 {
+		t.Fatalf("expected 0 wasted POST /search calls during /fetch 429 lockout, got %d extra", searchCalls-searchCallsAfterFetch429)
+	}
+	mu.Unlock()
+
+	// Step 7: After cooldown ends, HTTP 403 surfaces ErrSessionRequired and OpenTradeBrowser recovers.
+	clk.Advance(21 * time.Second)
+	mu.Lock()
+	forceFetch429 = false
+	forceStatus = http.StatusForbidden
+	mu.Unlock()
+	if _, err := svc.SearchGear(context.Background(), query429); !errors.Is(err, trade.ErrSessionRequired) {
+		t.Fatalf("expected ErrSessionRequired on 403, got %v", err)
+	}
+	if err := svc.OpenTradeBrowser(); err != nil {
+		t.Fatalf("OpenTradeBrowser failed: %v", err)
+	}
+	if desktop.tradeBrowserOpenCount() != 1 {
+		t.Fatalf("expected OpenTradeBrowser called once, got %d", desktop.tradeBrowserOpenCount())
+	}
+}
