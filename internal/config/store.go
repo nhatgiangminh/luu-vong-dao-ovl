@@ -17,30 +17,41 @@ const (
 	DefaultLeague                = "Standard"
 	DefaultDisplayCurrency       = "auto"
 	DefaultCatalogRefreshMinutes = 20
+	DefaultModTolerancePercent   = 10.0
+	DefaultModToleranceMode      = "min"
 	DefaultTooltipTimeoutMs      = 4000
 	DefaultDismissRadiusPx       = 80
 	DefaultTooltipWidth          = 320
 	DefaultTooltipHeight         = 124
+	DefaultGearPanelWidth        = 460
+	DefaultGearPanelHeight       = 560
 	minCatalogRefreshMinutes     = 5
 	maxCatalogRefreshMinutes     = 240
+	maxModTolerancePercent       = 50.0
 	minTooltipTimeoutMs          = 500
-	maxTooltipTimeoutMs     = 30000
-	minDismissRadiusPx      = 20
-	maxDismissRadiusPx      = 600
-	minTooltipWidth         = 180
-	minTooltipHeight        = 64
+	maxTooltipTimeoutMs          = 30000
+	minDismissRadiusPx           = 20
+	maxDismissRadiusPx           = 600
+	minTooltipWidth              = 180
+	minTooltipHeight             = 64
+	minGearPanelWidth            = 360
+	minGearPanelHeight           = 360
 )
 
 // Config holds user-persisted overlay settings.
 type Config struct {
-	UnifiedHotkey          string `json:"unifiedHotkey"`
-	League                 string `json:"league"`
-	DisplayCurrency        string `json:"displayCurrency"`
-	CatalogRefreshMinutes  int    `json:"catalogRefreshMinutes"`
-	TooltipTimeoutMs       int    `json:"tooltipTimeoutMs"`
-	TooltipDismissRadiusPx int    `json:"tooltipDismissRadiusPx"`
-	TooltipWidth           int    `json:"tooltipWidth"`
-	TooltipHeight          int    `json:"tooltipHeight"`
+	UnifiedHotkey          string  `json:"unifiedHotkey"`
+	League                 string  `json:"league"`
+	DisplayCurrency        string  `json:"displayCurrency"`
+	CatalogRefreshMinutes  int     `json:"catalogRefreshMinutes"`
+	ModTolerancePercent    float64 `json:"modTolerancePercent"`
+	ModToleranceMode       string  `json:"modToleranceMode"`
+	TooltipTimeoutMs       int     `json:"tooltipTimeoutMs"`
+	TooltipDismissRadiusPx int     `json:"tooltipDismissRadiusPx"`
+	TooltipWidth           int     `json:"tooltipWidth"`
+	TooltipHeight          int     `json:"tooltipHeight"`
+	GearPanelWidth         int     `json:"gearPanelWidth"`
+	GearPanelHeight        int     `json:"gearPanelHeight"`
 }
 
 // DefaultConfig returns safe initial defaults for first launch.
@@ -50,10 +61,14 @@ func DefaultConfig() Config {
 		League:                 DefaultLeague,
 		DisplayCurrency:        DefaultDisplayCurrency,
 		CatalogRefreshMinutes:  DefaultCatalogRefreshMinutes,
+		ModTolerancePercent:    DefaultModTolerancePercent,
+		ModToleranceMode:       DefaultModToleranceMode,
 		TooltipTimeoutMs:       DefaultTooltipTimeoutMs,
 		TooltipDismissRadiusPx: DefaultDismissRadiusPx,
 		TooltipWidth:           DefaultTooltipWidth,
 		TooltipHeight:          DefaultTooltipHeight,
+		GearPanelWidth:         DefaultGearPanelWidth,
+		GearPanelHeight:        DefaultGearPanelHeight,
 	}
 }
 
@@ -75,6 +90,19 @@ func (c Config) Normalize() Config {
 		c.DisplayCurrency = strings.ToLower(strings.TrimSpace(c.DisplayCurrency))
 	default:
 		c.DisplayCurrency = def.DisplayCurrency
+	}
+
+	// Normalize Mod Roll Tolerance mode and clamp percentage to [0, 50]%.
+	switch strings.ToLower(strings.TrimSpace(c.ModToleranceMode)) {
+	case "min", "symmetric":
+		c.ModToleranceMode = strings.ToLower(strings.TrimSpace(c.ModToleranceMode))
+	default:
+		c.ModToleranceMode = def.ModToleranceMode
+	}
+	if c.ModTolerancePercent < 0 {
+		c.ModTolerancePercent = 0
+	} else if c.ModTolerancePercent > maxModTolerancePercent {
+		c.ModTolerancePercent = maxModTolerancePercent
 	}
 
 	// Clamp timing and geometry fields so corrupted config files cannot break overlay UX.
@@ -107,6 +135,12 @@ func (c Config) Normalize() Config {
 	}
 	if c.TooltipHeight < minTooltipHeight {
 		c.TooltipHeight = def.TooltipHeight
+	}
+	if c.GearPanelWidth < minGearPanelWidth {
+		c.GearPanelWidth = def.GearPanelWidth
+	}
+	if c.GearPanelHeight < minGearPanelHeight {
+		c.GearPanelHeight = def.GearPanelHeight
 	}
 	return c
 }
@@ -147,7 +181,9 @@ func (s *Store) Load() (Config, error) {
 		return Config{}, fmt.Errorf("read config: %w", err)
 	}
 
-	var cfg Config
+	// Seed defaults before unmarshaling so missing fields in older configs keep defaults
+	// while explicit 0 values (such as 0% Mod Roll Tolerance) are preserved.
+	cfg := DefaultConfig()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}

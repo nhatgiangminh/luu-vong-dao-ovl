@@ -12,6 +12,51 @@ export interface TooltipPayload {
   capturedAt: string;
 }
 
+export interface NormalizedStats {
+  hasWeaponStats?: boolean;
+  pDPS?: number;
+  eDPS?: number;
+  totalDPS?: number;
+  hasArmourStats?: boolean;
+  armour?: number;
+  evasion?: number;
+  energyShield?: number;
+}
+
+export interface GearModFilter {
+  id: string;
+  kind: "explicit" | "implicit" | "enchant" | "fractured" | "socketed";
+  affix?: "Prefix" | "Suffix" | "";
+  affixName?: string;
+  tier?: number;
+  isHybrid?: boolean;
+  text: string;
+  value?: number;
+  isFloat?: boolean;
+  min?: number;
+  max?: number;
+  checked: boolean;
+}
+
+export interface GearCheckPayload {
+  title: string;
+  baseType: string;
+  rarity: string;
+  itemClass: string;
+  gearGroup: string;
+  itemLevel: number;
+  sockets: number;
+  quality: number;
+  corrupted: boolean;
+  defaultCorruptedFilter: "no" | "yes" | "any";
+  normalizedStats: NormalizedStats;
+  nativeMods: GearModFilter[];
+  socketedMods: GearModFilter[];
+  tolerancePercent: number;
+  toleranceMode: "min" | "symmetric";
+  capturedAt: string;
+}
+
 export interface OverlayStatus {
   paused: boolean;
   unifiedHotkey: string;
@@ -26,8 +71,11 @@ export interface OverlayStatus {
 export interface OverlayBridge {
   onTooltipUpdate(cb: (payload: TooltipPayload) => void): () => void;
   onTooltipHide(cb: () => void): () => void;
+  onGearUpdate(cb: (payload: GearCheckPayload) => void): () => void;
+  onGearHide(cb: () => void): () => void;
   onStatusUpdate(cb: (status: OverlayStatus) => void): () => void;
   getStatus(): Promise<OverlayStatus>;
+  closeGearPanel(restoreFocus: boolean): Promise<void>;
 }
 
 function unwrapEventData<T>(data: unknown): T | null {
@@ -50,6 +98,17 @@ export function createWailsBridge(): OverlayBridge {
     onTooltipHide(cb) {
       return Events.On("tooltip:hide", () => cb());
     },
+    onGearUpdate(cb) {
+      return Events.On("gear:update", (ev) => {
+        const payload = unwrapEventData<GearCheckPayload>(ev.data);
+        if (payload) {
+          cb(payload);
+        }
+      });
+    },
+    onGearHide(cb) {
+      return Events.On("gear:hide", () => cb());
+    },
     onStatusUpdate(cb) {
       return Events.On("status:update", (ev) => {
         const status = unwrapEventData<OverlayStatus>(ev.data);
@@ -60,6 +119,9 @@ export function createWailsBridge(): OverlayBridge {
     },
     async getStatus() {
       return Call.ByName("main.OverlayBindings.Status") as Promise<OverlayStatus>;
+    },
+    async closeGearPanel(restoreFocus: boolean) {
+      await Call.ByName("main.OverlayBindings.CloseGearPanel", restoreFocus);
     },
   };
 }
