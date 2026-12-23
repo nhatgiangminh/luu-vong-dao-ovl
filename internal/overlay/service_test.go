@@ -234,9 +234,10 @@ type fakeDesktop struct {
 	shows          []showCall
 	hideCount      int
 	hideCh         chan struct{}
-	gearShows            []gearShowCall
-	gearHides            []uintptr
-	tradeBrowserOpens    int
+	gearShows         []gearShowCall
+	gearHides         []uintptr
+	tradeBrowserOpens int
+	openedURLs        []string
 }
 
 func newFakeDesktop(cursor overlay.Point, workArea overlay.Rect) *fakeDesktop {
@@ -286,6 +287,21 @@ func (d *fakeDesktop) tradeBrowserOpenCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.tradeBrowserOpens
+}
+
+func (d *fakeDesktop) OpenExternalURL(rawURL string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.openedURLs = append(d.openedURLs, rawURL)
+	return nil
+}
+
+func (d *fakeDesktop) externalURLs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.openedURLs))
+	copy(out, d.openedURLs)
+	return out
 }
 
 func (d *fakeDesktop) lastGearShow() gearShowCall {
@@ -2608,5 +2624,161 @@ func TestLeagueSwitchDuringInFlightCatalogRefreshNeverClobbersActiveLeague(t *te
 	}
 	if count, _, _ := svc.CatalogStatus(); count != 0 {
 		t.Fatalf("expected corrupt league cache to clear previous league entries, got %d", count)
+	}
+}
+
+type stubSecondaryValuator struct {
+	est *trade.SecondaryValuation
+}
+
+func (s stubSecondaryValuator) Name() string { return "stub-v2-ml" }
+func (s stubSecondaryValuator) Estimate(context.Context, string, trade.GearSearchInput) (*trade.SecondaryValuation, error) {
+	return s.est, nil
+}
+
+func TestGearCheckSearchEndToEndSummaryCurrencyAndTradeWebURL(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// Seed Price Catalog with Exalted/Chaos/Divine rates so Trade2 listings convert cleanly.
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/poe2/api/economy/exchange/current/overview" && r.URL.Query().Get("type") == "Currency" {
+			_, _ = w.Write([]byte(`{
+				"core": {"primary": "exalted", "rates": {"exalted": 1.0, "chaos": 2.0, "divine": 0.0083333333}},
+				"items": [{"id": "divine", "name": "Divine Orb"}],
+				"lines": [{"id": "divine", "primaryValue": 120}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"lines": []}`))
+	}))
+	defer catalogSrv.Close()
+
+	clk := newFakeClock()
+	now := clk.Now()
+	priceCatalog := catalog.NewService(dir, catalog.NewPoeNinjaClient(catalogSrv.Client(), catalogSrv.URL), clk.Now)
+
+	var lastSearchPayload trade.SearchPayload
+	transport := &fakeTradeTransport{
+		handler: func(req trade.Request) (trade.Response, error) {
+			switch {
+			case req.Path == trade.PathLeagues || req.Path == trade.PathStats || req.Path == trade.PathItems:
+				return sampleTradeMetadataResponse(req)
+			case req.Path == "/api/trade2/search/poe2/Dawn%20of%20the%20Hunt":
+				_ = json.Unmarshal(req.Body, &lastSearchPayload)
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers:    map[string]string{"content-type": "application/json"},
+					Body:       []byte(`{"id":"search-xyz","result":["l1","l2","l3","l4","l5","l6"],"total":18}`),
+				}, nil
+			case req.Path == "/api/trade2/fetch/l1,l2,l3,l4,l5,l6?query=search-xyz&realm=poe2":
+				body, _ := json.Marshal(map[string]any{
+					"result": []map[string]any{
+						{"id": "l1", "listing": map[string]any{"method": "securable", "indexed": now.Add(-5 * time.Minute).Format(time.RFC3339), "account": map[string]any{"name": "fixer"}, "price": map[string]any{"amount": 1, "currency": "exalted"}}, "item": map[string]any{"ilvl": 81}},
+						{"id": "l2", "listing": map[string]any{"method": "securable", "indexed": now.Add(-12 * time.Minute).Format(time.RFC3339), "account": map[string]any{"name": "s1"}, "price": map[string]any{"amount": 100, "currency": "exalted"}}, "item": map[string]any{"ilvl": 81}},
+						{"id": "l3", "listing": map[string]any{"method": "securable", "indexed": now.Add(-30 * time.Minute).Format(time.RFC3339), "account": map[string]any{"name": "s2"}, "price": map[string]any{"amount": 1, "currency": "divine"}}, "item": map[string]any{"ilvl": 82}},
+						{"id": "l4", "listing": map[string]any{"method": "securable", "indexed": now.Add(-1 * time.Hour).Format(time.RFC3339), "account": map[string]any{"name": "s3"}, "price": map[string]any{"amount": 260, "currency": "chaos"}}, "item": map[string]any{"ilvl": 81}},
+						{"id": "l5", "listing": map[string]any{"method": "securable", "indexed": now.Add(-2 * time.Hour).Format(time.RFC3339), "account": map[string]any{"name": "s4"}, "price": map[string]any{"amount": 140, "currency": "exalted"}}, "item": map[string]any{"ilvl": 82}},
+						{"id": "l6", "listing": map[string]any{"method": "securable", "indexed": now.Add(-3 * time.Hour).Format(time.RFC3339), "account": map[string]any{"name": "troll"}, "price": map[string]any{"amount": 100, "currency": "divine"}}, "item": map[string]any{"ilvl": 81}},
+					},
+				})
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers:    map[string]string{"content-type": "application/json"},
+					Body:       body,
+				}, nil
+			default:
+				return trade.Response{StatusCode: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	tradeMeta := trade.NewMetadataService(dir, transport, clk.Now)
+	cb := &fakeClipboard{}
+	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, tradeMeta)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	if _, err := svc.SyncTradeMetadata(context.Background()); err != nil {
+		t.Fatalf("SyncTradeMetadata: %v", err)
+	}
+	if err := svc.SetLeague("Dawn of the Hunt"); err != nil {
+		t.Fatalf("SetLeague: %v", err)
+	}
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog: %v", err)
+	}
+	svc.SetSecondaryValuator(stubSecondaryValuator{
+		est: &trade.SecondaryValuation{Source: "v2-ml-preview", PriceText: "1.1 div", Confidence: 0.84},
+	})
+
+	minRes := 38.0
+	maxRes := 42.0
+	minPDPS := 340.0
+	iLvl := 81
+	summary, err := svc.SearchGear(context.Background(), trade.GearSearchInput{
+		BaseType:    "Gothic Quarterstaff",
+		ItemClass:   "Quarterstaves",
+		ItemLevel:   &iLvl,
+		Corrupted:   "no",
+		PhysicalDPS: &trade.BoundFilter{Min: &minPDPS},
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "+40% to Lightning Resistance", Min: &minRes, Max: &maxRes},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SearchGear failed: %v", err)
+	}
+
+	// Verify mod-to-query mapping, outlier trimming, Display Currency conversion, and secondary hook.
+	if len(lastSearchPayload.Query.Stats[0].Filters) != 1 || lastSearchPayload.Query.Stats[0].Filters[0].ID != "explicit.stat_lightning_res" {
+		t.Fatalf("expected mapped explicit.stat_lightning_res in query, got %+v", lastSearchPayload.Query.Stats)
+	}
+	if summary.TrimmedOutliers != 2 {
+		t.Fatalf("expected 2 outliers trimmed (1 ex fixer + 100 div troll), got %d", summary.TrimmedOutliers)
+	}
+	// Cleaned pool: [100 ex, 120 ex, 130 ex, 140 ex] -> median = 125 ex = 1.04 div.
+	if summary.MedianPrice != "1.04 div" || summary.Currency != "divine" {
+		t.Fatalf("unexpected ListingSummary median: %+v", summary)
+	}
+	if summary.PercentileBand == "" || len(summary.Listings) != 4 || summary.Listings[0].Age != "12m ago" {
+		t.Fatalf("unexpected ListingSummary listings/band: %+v", summary)
+	}
+	if summary.SecondaryEstimate == nil || summary.SecondaryEstimate.Source != "v2-ml-preview" {
+		t.Fatalf("expected optional SecondaryEstimate attached, got %+v", summary.SecondaryEstimate)
+	}
+	wantURL := "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt/search-xyz"
+	if summary.SearchURL != wantURL {
+		t.Fatalf("SearchURL = %q, want %q", summary.SearchURL, wantURL)
+	}
+
+	// Open on Trade Web validates official URL and delegates to desktop browser launcher.
+	if err := svc.OpenTradeWebURL(summary.SearchURL); err != nil {
+		t.Fatalf("OpenTradeWebURL failed: %v", err)
+	}
+	if urls := desktop.externalURLs(); len(urls) != 1 || urls[0] != wantURL {
+		t.Fatalf("expected desktop OpenExternalURL(%q), got %v", wantURL, urls)
+	}
+	if err := svc.OpenTradeWebURL("https://evil.example/phish"); err == nil {
+		t.Fatalf("expected OpenTradeWebURL to reject non-official URL")
+	}
+
+	// 401 from Trade2 search surfaces ErrSessionRequired and updates TradeMetadataStatus.
+	transport.setHandler(func(trade.Request) (trade.Response, error) {
+		return trade.Response{StatusCode: http.StatusUnauthorized}, nil
+	})
+	if _, err := svc.SearchGear(context.Background(), trade.GearSearchInput{ItemClass: "Quarterstaves"}); !errors.Is(err, trade.ErrSessionRequired) {
+		t.Fatalf("expected ErrSessionRequired on 401 search, got %v", err)
+	}
+	if !svc.TradeMetadataStatus().SessionRequired {
+		t.Fatalf("expected TradeMetadataStatus.SessionRequired=true after 401 SearchGear")
 	}
 }

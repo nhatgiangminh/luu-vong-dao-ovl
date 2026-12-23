@@ -1,8 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  BoundFilter,
   GearCheckPayload,
   GearModFilter,
+  GearSearchRequest,
+  ListingSummary,
   OverlayBridge,
+  StatFilterInput,
 } from "../lib/bridge";
 
 interface Props {
@@ -11,6 +15,7 @@ interface Props {
 
 interface EditableFilterRow {
   id: string;
+  statId?: string;
   label: string;
   kind?: GearModFilter["kind"];
   affix?: GearModFilter["affix"];
@@ -60,6 +65,7 @@ function computeBounds(
 function toModRows(mods: GearModFilter[]): EditableFilterRow[] {
   return mods.map((m) => ({
     id: m.id,
+    statId: m.statId,
     label: m.text,
     kind: m.kind,
     affix: m.affix,
@@ -110,6 +116,30 @@ function buildNormalizedStatRows(
   return rows;
 }
 
+function parseOptionalBound(raw: string, fieldLabel: string): number | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid number "${trimmed}" for ${fieldLabel}`);
+  }
+  return parsed;
+}
+
+function buildBoundFromRow(row: EditableFilterRow): BoundFilter | undefined {
+  const min = parseOptionalBound(row.min, row.label);
+  const max = parseOptionalBound(row.max, row.label);
+  if (min !== undefined && max !== undefined && min > max) {
+    throw new Error(`Min (${min}) cannot exceed max (${max}) for ${row.label}`);
+  }
+  if (min === undefined && max === undefined) {
+    return undefined;
+  }
+  return { min, max };
+}
+
 function affixBadge(row: EditableFilterRow): string | null {
   if (row.kind === "implicit") return "Implicit";
   if (row.kind === "enchant") return "Enchant";
@@ -125,6 +155,7 @@ export function GearCheckPanel({ bridge }: Props) {
   const [payload, setPayload] = useState<GearCheckPayload | null>(null);
   const [tolerancePct, setTolerancePct] = useState(10);
   const [toleranceMode, setToleranceMode] = useState<ToleranceMode>("min");
+  const [matchBaseType, setMatchBaseType] = useState(false);
   const [filterItemLevel, setFilterItemLevel] = useState(false);
   const [filterSockets, setFilterSockets] = useState(false);
   const [corruptedFilter, setCorruptedFilter] = useState<CorruptedMode>("no");
@@ -132,37 +163,136 @@ export function GearCheckPanel({ bridge }: Props) {
   const [nativeRows, setNativeRows] = useState<EditableFilterRow[]>([]);
   const [socketedRows, setSocketedRows] = useState<EditableFilterRow[]>([]);
 
+  // Explicit live Trade2 search state (cleared whenever a new item is opened).
+  const [searching, setSearching] = useState(false);
+  const [summary, setSummary] = useState<ListingSummary | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+
   useEffect(() => {
     const offUpdate = bridge.onGearUpdate((next) => {
+      searchSeqRef.current += 1;
       setPayload(next);
       setTolerancePct(next.tolerancePercent);
       setToleranceMode(next.toleranceMode);
+      setMatchBaseType(false);
       setFilterItemLevel(false);
       setFilterSockets(false);
       setCorruptedFilter(next.defaultCorruptedFilter);
       setStatRows(buildNormalizedStatRows(next, next.tolerancePercent, next.toleranceMode));
       setNativeRows(toModRows(next.nativeMods));
       setSocketedRows(toModRows(next.socketedMods));
+      setSearching(false);
+      setSummary(null);
+      setSearchError(null);
     });
-    const offHide = bridge.onGearHide(() => setPayload(null));
+    const offHide = bridge.onGearHide(() => {
+      searchSeqRef.current += 1;
+      setPayload(null);
+      setSearching(false);
+      setSummary(null);
+      setSearchError(null);
+    });
     return () => {
       offUpdate();
       offHide();
     };
   }, [bridge]);
 
-  // Close panel and return focus to Path of Exile 2 on Escape.
+  // Build the explicit GearSearchRequest from currently checked filters and invoke backend Trade2 search.
+  const handleSearch = useCallback(async () => {
+    if (!payload || searching) return;
+
+    let req: GearSearchRequest;
+    try {
+      const checkedStats: StatFilterInput[] = [];
+      for (const row of [...nativeRows, ...socketedRows]) {
+        if (!row.checked) continue;
+        const bound = buildBoundFromRow(row);
+        checkedStats.push({
+          statId: row.statId,
+          kind: row.kind,
+          text: row.label,
+          min: bound?.min,
+          max: bound?.max,
+        });
+      }
+
+      const findStatBound = (id: string): BoundFilter | undefined => {
+        const row = statRows.find((r) => r.id === id && r.checked);
+        return row ? buildBoundFromRow(row) : undefined;
+      };
+
+      req = {
+        league: payload.league,
+        baseType: payload.baseType,
+        matchBaseType,
+        itemClass: payload.itemClass,
+        gearGroup: payload.gearGroup,
+        rarity: payload.rarity,
+        itemLevel: filterItemLevel && payload.itemLevel > 0 ? payload.itemLevel : undefined,
+        sockets: filterSockets && payload.sockets > 0 ? payload.sockets : undefined,
+        corrupted: corruptedFilter,
+        totalDPS: findStatBound("stat-total-dps"),
+        physicalDPS: findStatBound("stat-pdps"),
+        elementalDPS: findStatBound("stat-edps"),
+        armour: findStatBound("stat-armour"),
+        evasion: findStatBound("stat-evasion"),
+        energyShield: findStatBound("stat-es"),
+        stats: checkedStats,
+      };
+    } catch (err: unknown) {
+      setSearchError(err instanceof Error ? err.message : "Invalid filter bounds");
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+    setSearchError(null);
+
+    try {
+      const result = await bridge.searchGear(req);
+      if (searchSeqRef.current !== seq) return;
+      setSummary(result);
+    } catch (err: unknown) {
+      if (searchSeqRef.current !== seq) return;
+      setSummary(null);
+      setSearchError(err instanceof Error ? err.message : "Trade2 search failed");
+    } finally {
+      if (searchSeqRef.current === seq) {
+        setSearching(false);
+      }
+    }
+  }, [
+    bridge,
+    corruptedFilter,
+    filterItemLevel,
+    filterSockets,
+    matchBaseType,
+    nativeRows,
+    payload,
+    searching,
+    socketedRows,
+    statRows,
+  ]);
+
+  // Keyboard shortcuts: Escape closes panel & restores PoE2 focus; Enter triggers live search.
   useEffect(() => {
     if (!payload) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         void bridge.closeGearPanel(true);
+        return;
+      }
+      if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) {
+        e.preventDefault();
+        void handleSearch();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [bridge, payload]);
+  }, [bridge, handleSearch, payload]);
 
   const recalcAll = (nextPct: number, nextMode: ToleranceMode) => {
     const recalcList = (rows: EditableFilterRow[]) =>
@@ -186,6 +316,19 @@ export function GearCheckPanel({ bridge }: Props) {
     setter((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   };
 
+  const handleOpenTradeWeb = () => {
+    if (!summary?.searchUrl) return;
+    bridge.openTradeWebURL(summary.searchUrl).catch((err: unknown) => {
+      setSearchError(err instanceof Error ? err.message : "Failed to open Trade Web");
+    });
+  };
+
+  const handleOpenTradeBrowser = () => {
+    bridge.openTradeBrowser().catch((err: unknown) => {
+      setSearchError(err instanceof Error ? err.message : "Failed to open Trade Browser");
+    });
+  };
+
   if (!payload) {
     return null;
   }
@@ -197,8 +340,12 @@ export function GearCheckPanel({ bridge }: Props) {
     statRows.filter((r) => r.checked).length +
     nativeRows.filter((r) => r.checked).length +
     socketedRows.filter((r) => r.checked).length +
+    (matchBaseType ? 1 : 0) +
     (filterItemLevel ? 1 : 0) +
     (filterSockets ? 1 : 0);
+
+  const isSessionError =
+    searchError !== null && /trade session required/i.test(searchError);
 
   return (
     <section
@@ -218,6 +365,11 @@ export function GearCheckPanel({ bridge }: Props) {
             {payload.gearGroup && (
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
                 {payload.gearGroup}
+              </span>
+            )}
+            {payload.league && (
+              <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                {payload.league}
               </span>
             )}
             {payload.corrupted && (
@@ -240,6 +392,17 @@ export function GearCheckPanel({ bridge }: Props) {
       {/* Meta filters & Mod Roll Tolerance toolbar */}
       <div className="flex flex-col gap-2 border-b border-zinc-800/80 bg-zinc-900/40 px-4 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-3">
+          {payload.baseType && (
+            <label className="inline-flex items-center gap-1.5 text-zinc-300">
+              <input
+                type="checkbox"
+                checked={matchBaseType}
+                onChange={(e) => setMatchBaseType(e.target.checked)}
+                className="accent-amber-500"
+              />
+              <span>Base Type</span>
+            </label>
+          )}
           {payload.itemLevel > 0 && (
             <label className="inline-flex items-center gap-1.5 text-zinc-300">
               <input
@@ -328,8 +491,125 @@ export function GearCheckPanel({ bridge }: Props) {
         </div>
       </div>
 
-      {/* Scrollable body: Normalized Gear Stats, Native Modifiers, and Socketed Mods */}
+      {/* Scrollable body: Listing Summary (when searched), Normalized Gear Stats, Native Modifiers, and Socketed Mods */}
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-xs">
+        {searchError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200"
+          >
+            <span className="min-w-0 flex-1">{searchError}</span>
+            {isSessionError && (
+              <button
+                type="button"
+                onClick={handleOpenTradeBrowser}
+                className="shrink-0 rounded bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30"
+              >
+                Open Trade Browser
+              </button>
+            )}
+          </div>
+        )}
+
+        {summary && (
+          <section
+            aria-label="Listing Summary"
+            className="rounded-lg border border-emerald-500/30 bg-zinc-900/85 p-3"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-base font-bold text-emerald-300">
+                    {summary.medianPrice || "No priced matches"}
+                  </span>
+                  {summary.medianSecondary && (
+                    <span className="text-[11px] text-zinc-400">
+                      ≈ {summary.medianSecondary}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                  {summary.percentileBand && (
+                    <span>25th–75th: {summary.percentileBand}</span>
+                  )}
+                  <span>{summary.totalMatches} matches</span>
+                  {summary.instantBuyoutOnly && (
+                    <span className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                      Instant Buyout
+                    </span>
+                  )}
+                  {summary.trimmedOutliers > 0 && (
+                    <span className="text-zinc-500">
+                      ({summary.trimmedOutliers} outlier
+                      {summary.trimmedOutliers === 1 ? "" : "s"} trimmed)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {summary.searchUrl && (
+                <button
+                  type="button"
+                  onClick={handleOpenTradeWeb}
+                  className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
+                >
+                  Open on Trade Web
+                </button>
+              )}
+            </div>
+
+            {summary.fetchedCount > 0 && summary.listings.length === 0 && (
+              <p className="mt-2 text-[11px] text-amber-300/90">
+                Found {summary.fetchedCount} listings, but Price Catalog exchange rates are not synced yet to convert them.
+              </p>
+            )}
+
+            {summary.listings.length > 0 && (
+              <ul className="mt-2.5 divide-y divide-zinc-800/80 border-t border-zinc-800/80">
+                {summary.listings.map((item, idx) => (
+                  <li
+                    key={`${item.account ?? "seller"}-${idx}`}
+                    className="flex items-center justify-between gap-2 py-1 text-[11px]"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-medium text-zinc-100">
+                        {item.pricePrimary}
+                      </span>
+                      {item.originalPrice && (
+                        <span className="text-zinc-500">
+                          ({item.originalPrice})
+                        </span>
+                      )}
+                      {item.instantBuyout && (
+                        <span className="rounded bg-emerald-950/70 px-1 py-0.2 text-[9px] text-emerald-300">
+                          Buyout
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-zinc-400">{item.age}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {summary.skippedMods && summary.skippedMods.length > 0 && (
+              <p className="mt-2 text-[10px] text-amber-300/80">
+                Skipped unresolved mod{summary.skippedMods.length === 1 ? "" : "s"}:{" "}
+                {summary.skippedMods.join(", ")}
+              </p>
+            )}
+
+            {summary.secondaryEstimate && (
+              <div className="mt-2 border-t border-zinc-800 pt-1.5 text-[11px] text-zinc-400">
+                Secondary ({summary.secondaryEstimate.source}):{" "}
+                <span className="font-medium text-zinc-200">
+                  {summary.secondaryEstimate.priceText}
+                </span>
+              </div>
+            )}
+          </section>
+        )}
+
         {statRows.length > 0 && (
           <div>
             <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-zinc-400">
@@ -396,18 +676,18 @@ export function GearCheckPanel({ bridge }: Props) {
         )}
       </div>
 
-      {/* Footer: explicit Search trigger (wired to Trade2 API in Ticket #7) */}
+      {/* Footer: explicit Search Market trigger (click or Enter) */}
       <footer className="flex items-center justify-between gap-2 border-t border-zinc-800 bg-zinc-900/80 px-4 py-2.5 text-xs">
         <span className="text-[11px] text-zinc-400">
-          {selectedCount} filter{selectedCount === 1 ? "" : "s"} selected · No auto-search on open
+          {selectedCount} filter{selectedCount === 1 ? "" : "s"} selected · Press Enter to search
         </span>
         <button
           type="button"
-          disabled
-          title="Live Trade2 search connects in Ticket #7"
-          className="rounded border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-200/70 disabled:cursor-not-allowed"
+          disabled={searching}
+          onClick={() => void handleSearch()}
+          className="rounded border border-amber-500/60 bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/30 disabled:cursor-wait disabled:opacity-60"
         >
-          Search Market
+          {searching ? "Searching..." : "Search Market"}
         </button>
       </footer>
     </section>

@@ -31,6 +31,19 @@ function createFakeBridge(initial: OverlayStatus) {
     openTradeBrowser,
     syncTradeMetadata,
     setLeague,
+    async searchGear() {
+      return {
+        searchId: "",
+        searchUrl: "",
+        league: "Standard",
+        totalMatches: 0,
+        fetchedCount: 0,
+        trimmedOutliers: 0,
+        instantBuyoutOnly: true,
+        listings: [],
+      };
+    },
+    async openTradeWebURL() {},
   };
 
   return {

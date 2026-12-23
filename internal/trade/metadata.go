@@ -1,7 +1,6 @@
 package trade
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,6 +91,11 @@ func NewMetadataService(dataDir string, transport Transport, now func() time.Tim
 // CachePath returns the JSON cache file path inside the application data directory.
 func (s *MetadataService) CachePath() string {
 	return filepath.Join(s.dataDir, metadataFileName)
+}
+
+// Transport returns the underlying Trade Session transport shared by Trade2 API clients.
+func (s *MetadataService) Transport() Transport {
+	return s.transport
 }
 
 // LoadCached hydrates previously synced Trade2 static metadata from disk into O(1) lookup maps.
@@ -263,34 +267,7 @@ func (s *MetadataService) fetchJSON(ctx context.Context, path string, dst any) e
 	if err != nil {
 		return err
 	}
-
-	// Step 1: Surface HTTP 401/403 explicitly as structured SessionRequired so the UI can guide
-	// the user to open the embedded Trade Browser (ADR 0003).
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return &SessionRequiredError{
-			StatusCode: resp.StatusCode,
-			Reason:     http.StatusText(resp.StatusCode),
-		}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected HTTP %d for %s", resp.StatusCode, path)
-	}
-
-	// Step 2: Detect Cloudflare interstitials or login redirects returning HTML on a 200 page.
-	if len(resp.Body) > maxResponseBodyBytes {
-		return fmt.Errorf("response too large (%d bytes) for %s", len(resp.Body), path)
-	}
-	if isHTMLChallenge(resp.Header("Content-Type"), resp.Body) {
-		return &SessionRequiredError{
-			StatusCode: resp.StatusCode,
-			Reason:     "login or Cloudflare verification page returned instead of JSON",
-		}
-	}
-
-	if err := json.Unmarshal(resp.Body, dst); err != nil {
-		return fmt.Errorf("decode JSON from %s: %w", path, err)
-	}
-	return nil
+	return decodeTradeJSON(resp, path, dst)
 }
 
 func (s *MetadataService) fetchLeagues(ctx context.Context) ([]League, error) {
@@ -589,16 +566,4 @@ func pickBestStatEntry(entries []StatEntry, preferredTypes []string) (StatEntry,
 		}
 	}
 	return entries[0], len(preferredTypes)
-}
-
-func isHTMLChallenge(contentType string, body []byte) bool {
-	if strings.Contains(strings.ToLower(contentType), "text/html") {
-		return true
-	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return false
-	}
-	// JSON responses begin with '{' or '['; HTML pages begin with '<'.
-	return trimmed[0] == '<'
 }

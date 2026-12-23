@@ -3,14 +3,55 @@ import { describe, expect, it, vi } from "vitest";
 import { GearCheckPanel } from "./GearCheckPanel";
 import type {
   GearCheckPayload,
+  GearSearchRequest,
+  ListingSummary,
   OverlayBridge,
   OverlayStatus,
 } from "../lib/bridge";
 
-function createFakeBridge() {
+const defaultSummary: ListingSummary = {
+  searchId: "q-abc123",
+  searchUrl:
+    "https://www.pathofexile.com/trade2/search/poe2/Dawn%20of%20the%20Hunt/q-abc123",
+  league: "Dawn of the Hunt",
+  totalMatches: 24,
+  fetchedCount: 12,
+  trimmedOutliers: 2,
+  instantBuyoutOnly: true,
+  medianPrice: "1.25 div",
+  medianSecondary: "150 ex",
+  percentileBand: "1.1 div – 1.5 div",
+  currency: "divine",
+  listings: [
+    {
+      pricePrimary: "1.1 div",
+      originalPrice: "132 ex",
+      age: "5m ago",
+      instantBuyout: true,
+      account: "seller1",
+      itemLevel: 81,
+    },
+    {
+      pricePrimary: "1.4 div",
+      age: "22m ago",
+      instantBuyout: true,
+      account: "seller2",
+      itemLevel: 82,
+    },
+  ],
+};
+
+function createFakeBridge(
+  searchImpl?: (req: GearSearchRequest) => Promise<ListingSummary>
+) {
   let onGearUpdate: ((p: GearCheckPayload) => void) | null = null;
   let onGearHide: (() => void) | null = null;
   const closeGearPanel = vi.fn(async () => {});
+  const openTradeBrowser = vi.fn(async () => {});
+  const openTradeWebURL = vi.fn(async () => {});
+  const searchGear = vi.fn(
+    searchImpl ?? (async () => defaultSummary)
+  );
 
   const bridge: OverlayBridge = {
     onTooltipUpdate: () => () => {},
@@ -32,27 +73,33 @@ function createFakeBridge() {
       return {
         paused: false,
         unifiedHotkey: "Ctrl+D",
-        league: "Standard",
+        league: "Dawn of the Hunt",
         displayCurrency: "auto",
         catalogEntries: 0,
         configPath: "",
       };
     },
     closeGearPanel,
-    async openTradeBrowser() {},
+    openTradeBrowser,
     async syncTradeMetadata() {},
     async setLeague() {},
+    searchGear,
+    openTradeWebURL,
   };
 
   return {
     bridge,
     closeGearPanel,
+    openTradeBrowser,
+    openTradeWebURL,
+    searchGear,
     emitGearUpdate: (p: GearCheckPayload) => onGearUpdate?.(p),
     emitGearHide: () => onGearHide?.(),
   };
 }
 
 const sampleWeaponPayload: GearCheckPayload = {
+  league: "Dawn of the Hunt",
   title: "Bramble Pillar",
   baseType: "Gothic Quarterstaff",
   rarity: "Rare",
@@ -72,6 +119,7 @@ const sampleWeaponPayload: GearCheckPayload = {
   nativeMods: [
     {
       id: "mod-1",
+      statId: "explicit.stat_lightning_res",
       kind: "explicit",
       affix: "Suffix",
       affixName: "of the Tempest",
@@ -83,6 +131,7 @@ const sampleWeaponPayload: GearCheckPayload = {
     },
     {
       id: "mod-2",
+      statId: "explicit.stat_inc_phys",
       kind: "explicit",
       affix: "Prefix",
       affixName: "Emperor's",
@@ -97,6 +146,7 @@ const sampleWeaponPayload: GearCheckPayload = {
   socketedMods: [
     {
       id: "mod-3",
+      statId: "rune.stat_inc_phys",
       kind: "socketed",
       text: "20% increased Physical Damage",
       value: 20,
@@ -110,7 +160,7 @@ const sampleWeaponPayload: GearCheckPayload = {
 };
 
 describe("GearCheckPanel", () => {
-  it("renders parsed mods, tiers, separated Socketed Mods, Normalized Gear Stats, and Mod Roll Tolerance controls", () => {
+  it("renders parsed mods, Mod Roll Tolerance controls, runs explicit Search Market / Enter, renders Listing Summary, and opens Trade Web", async () => {
     const fake = createFakeBridge();
     render(<GearCheckPanel bridge={fake.bridge} />);
 
@@ -126,6 +176,7 @@ describe("GearCheckPanel", () => {
     expect(screen.getByText("Socketed Mods (1)")).toBeInTheDocument();
     expect(screen.getByText("Total DPS: 456.8")).toBeInTheDocument();
     expect(screen.getByText("Physical DPS (pDPS): 360")).toBeInTheDocument();
+    expect(fake.searchGear).not.toHaveBeenCalled();
 
     // Uncorrupted gear defaults Corrupted filter to "no".
     expect(screen.getByLabelText("Corrupted filter")).toHaveValue("no");
@@ -141,15 +192,88 @@ describe("GearCheckPanel", () => {
     expect(minInput).toHaveValue("38");
     expect(maxInput).toHaveValue("42");
 
-    // Manual override on max is preserved when tolerance % changes.
-    fireEvent.change(maxInput, { target: { value: "45" } });
-    fireEvent.change(screen.getByLabelText("Mod Roll Tolerance percent"), {
-      target: { value: "10" },
+    // Check +40% Lightning Resistance, Physical DPS, and iLvl, then press Enter to run live search.
+    fireEvent.click(screen.getByLabelText("+40% to Lightning Resistance"));
+    fireEvent.click(screen.getByLabelText("Physical DPS (pDPS): 360"));
+    fireEvent.click(screen.getByLabelText("iLvl 81"));
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Enter" });
     });
-    expect(maxInput).toHaveValue("45");
+
+    expect(fake.searchGear).toHaveBeenCalledTimes(1);
+    expect(fake.searchGear).toHaveBeenCalledWith(
+      expect.objectContaining({
+        league: "Dawn of the Hunt",
+        itemClass: "Quarterstaves",
+        itemLevel: 81,
+        corrupted: "no",
+        physicalDPS: { min: 342, max: 378 },
+        stats: [
+          {
+            statId: "explicit.stat_lightning_res",
+            kind: "explicit",
+            text: "+40% to Lightning Resistance",
+            min: 38,
+            max: 42,
+          },
+        ],
+      })
+    );
+
+    // Listing Summary renders median, 25th-75th band, Instant Buyout badge, outliers trimmed, and listings with age.
+    expect(screen.getByText("1.25 div")).toBeInTheDocument();
+    expect(screen.getByText(/25th–75th: 1.1 div – 1.5 div/)).toBeInTheDocument();
+    expect(screen.getByText("Instant Buyout")).toBeInTheDocument();
+    expect(screen.getByText(/2 outliers trimmed/)).toBeInTheDocument();
+    expect(screen.getByText("5m ago")).toBeInTheDocument();
+    expect(screen.getByText("22m ago")).toBeInTheDocument();
+
+    // Clicking "Open on Trade Web" delegates the exact official search URL.
+    fireEvent.click(screen.getByRole("button", { name: "Open on Trade Web" }));
+    expect(fake.openTradeWebURL).toHaveBeenCalledWith(defaultSummary.searchUrl);
 
     // Pressing Escape closes the panel and requests focus return to Path of Exile 2.
     fireEvent.keyDown(window, { key: "Escape" });
     expect(fake.closeGearPanel).toHaveBeenCalledWith(true);
+  });
+
+  it("surfaces SessionRequired recovery button and validates invalid min/max bounds locally", async () => {
+    const fake = createFakeBridge(async () => {
+      throw new Error("trade session required (HTTP 401: Unauthorized)");
+    });
+    render(<GearCheckPanel bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitGearUpdate(sampleWeaponPayload);
+    });
+
+    // Inverted min > max blocks search locally without hitting backend.
+    fireEvent.click(screen.getByLabelText("+40% to Lightning Resistance"));
+    fireEvent.change(
+      screen.getByLabelText("Min for +40% to Lightning Resistance"),
+      { target: { value: "50" } }
+    );
+    fireEvent.change(
+      screen.getByLabelText("Max for +40% to Lightning Resistance"),
+      { target: { value: "30" } }
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/cannot exceed max/i);
+    expect(fake.searchGear).not.toHaveBeenCalled();
+
+    // Fix bounds and trigger search -> 401 surfaces Open Trade Browser recovery control.
+    fireEvent.change(
+      screen.getByLabelText("Max for +40% to Lightning Resistance"),
+      { target: { value: "60" } }
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/trade session required/i);
+    fireEvent.click(screen.getByRole("button", { name: "Open Trade Browser" }));
+    expect(fake.openTradeBrowser).toHaveBeenCalledTimes(1);
   });
 });

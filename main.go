@@ -52,6 +52,7 @@ type statusPayload struct {
 
 // OverlayBindings exposes lightweight state queries and actions to the frontend UI.
 type OverlayBindings struct {
+	appCtx                context.Context
 	svc                   *overlay.Service
 	configPath            string
 	onStatusChanged       func()
@@ -122,6 +123,28 @@ func (b *OverlayBindings) SetLeague(league string) error {
 		b.triggerCatalogRefresh()
 	}
 	return nil
+}
+
+// SearchGear runs an explicit live Official Trade2 search from Gear Check Panel and returns
+// a cleaned Listing Summary converted into the player's Display Currency.
+func (b *OverlayBindings) SearchGear(input trade.GearSearchInput) (trade.ListingSummary, error) {
+	parent := b.appCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+	defer cancel()
+
+	summary, err := b.svc.SearchGear(ctx, input)
+	if b.onStatusChanged != nil && (err == nil || trade.IsSessionRequired(err)) {
+		b.onStatusChanged()
+	}
+	return summary, err
+}
+
+// OpenTradeWebURL opens the exact Official PoE2 Trade Web search URL in the user's default browser.
+func (b *OverlayBindings) OpenTradeWebURL(rawURL string) error {
+	return b.svc.OpenTradeWebURL(rawURL)
 }
 
 type wailsDesktop struct {
@@ -269,6 +292,17 @@ func (d *wailsDesktop) OpenTradeBrowser() error {
 	return nil
 }
 
+func (d *wailsDesktop) OpenExternalURL(rawURL string) error {
+	if !trade.IsOfficialTradeWebURL(rawURL) {
+		return fmt.Errorf("refusing to open non-official trade url %q", rawURL)
+	}
+	current := application.Get()
+	if current == nil {
+		return fmt.Errorf("wails application is not initialized")
+	}
+	return current.Browser.OpenURL(rawURL)
+}
+
 func (d *wailsDesktop) evalTradeJS(js string) error {
 	d.mu.Lock()
 	win := d.tradeWindow
@@ -309,8 +343,8 @@ func main() {
 		log.Fatalf("embed frontend/dist: %v", err)
 	}
 
-	bindings := &OverlayBindings{svc: svc, configPath: store.Path()}
 	appCtx, cancelApp := context.WithCancel(context.Background())
+	bindings := &OverlayBindings{appCtx: appCtx, svc: svc, configPath: store.Path()}
 
 	var (
 		tradeDebounceMu    sync.Mutex
