@@ -47,6 +47,9 @@ export const enStrings = {
     modeLabel: "Default Tolerance Mode",
     modeMin: "Lower-bound only (-X%)",
     modeSymmetric: "Symmetric (±X%)",
+    smartPreselectLabel: "Smart Mod Pre-Selection",
+    smartPreselectHelp:
+      "Pre-check up to 3–4 top native modifiers (T1–T2, Fractured, meta stats) when Gear Check Panel opens. Never auto-searches Trade2.",
   },
   currency: {
     label: "Display Currency",

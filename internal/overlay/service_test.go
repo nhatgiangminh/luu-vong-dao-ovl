@@ -1896,14 +1896,46 @@ Item Level: 82
 		t.Fatalf("unexpected socketed mods: %+v", got.SocketedMods)
 	}
 
-	// Verify 5 native mods: Enchant, Implicit, Fractured T1, 2 Hybrid Prefix T2 lines, Suffix T2.
+	// Verify 6 native mods: Enchant, Implicit, Fractured T1, 2 Hybrid Prefix T2 lines, Suffix T2.
 	if len(got.NativeMods) != 6 {
 		t.Fatalf("expected 6 native mod lines (including 2 split hybrid lines), got %d: %+v", len(got.NativeMods), got.NativeMods)
 	}
-	for _, m := range got.NativeMods {
+	// Smart Mod Pre-Selection (default enabled in v1.2) pre-checks Fractured T1 Life, T2 Evasion,
+	// and T2 Lightning Resistance while keeping Enchant/Implicit and Socketed Mods unchecked.
+	if got.NativeMods[0].Checked || got.NativeMods[1].Checked {
+		t.Fatalf("expected Enchant/Implicit mods to remain unchecked, got %+v / %+v", got.NativeMods[0], got.NativeMods[1])
+	}
+	if !got.NativeMods[2].Checked || !got.NativeMods[2].SmartDefault {
+		t.Fatalf("expected Fractured T1 Life to be smart-preselected, got %+v", got.NativeMods[2])
+	}
+	if !got.NativeMods[5].Checked || !got.NativeMods[5].SmartDefault {
+		t.Fatalf("expected T2 Lightning Resistance to be smart-preselected, got %+v", got.NativeMods[5])
+	}
+
+	// Disabling SmartPreselectMods via Settings leaves all mods unchecked on open while preserving SmartDefault.
+	smartOff := false
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         cfg.UnifiedHotkey,
+		League:                cfg.League,
+		ModTolerancePercent:   cfg.ModTolerancePercent,
+		ModToleranceMode:      cfg.ModToleranceMode,
+		SmartPreselectMods:    &smartOff,
+		DisplayCurrency:       cfg.DisplayCurrency,
+		CatalogRefreshMinutes: cfg.CatalogRefreshMinutes,
+	}); err != nil {
+		t.Fatalf("UpdateSettings disable SmartPreselectMods: %v", err)
+	}
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey with SmartPreselectMods=false: %v", err)
+	}
+	unchecked := desktop.lastGearShow().payload
+	for _, m := range unchecked.NativeMods {
 		if m.Checked {
-			t.Fatalf("mod %q must default to unchecked so Trade2 is never auto-queried", m.Text)
+			t.Fatalf("mod %q must be unchecked when SmartPreselectMods is disabled", m.Text)
 		}
+	}
+	if !unchecked.NativeMods[2].SmartDefault {
+		t.Fatalf("expected SmartDefault to remain true even when SmartPreselectMods is disabled")
 	}
 
 	// Check hybrid split on indices 3 & 4 ("Phantom's", Prefix, Tier 2, IsHybrid=true).

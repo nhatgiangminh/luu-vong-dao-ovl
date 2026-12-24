@@ -27,6 +27,7 @@ function createFakeBridge(
         league: u.league,
         modTolerancePercent: u.modTolerancePercent,
         modToleranceMode: u.modToleranceMode,
+        smartPreselectMods: u.smartPreselectMods,
         displayCurrency: u.displayCurrency,
         catalogRefreshMinutes: u.catalogRefreshMinutes,
       }))
@@ -89,6 +90,7 @@ const baseStatus: OverlayStatus = {
   displayCurrency: "auto",
   modTolerancePercent: 10,
   modToleranceMode: "min",
+  smartPreselectMods: true,
   catalogRefreshMinutes: 20,
   catalogEntries: 0,
   tradeStatsCount: 0,
@@ -179,6 +181,12 @@ describe("SettingsWindow", () => {
       screen.getByLabelText(enStrings.league.refreshIntervalLabel),
       { target: { value: "15" } }
     );
+    const smartCheckbox = screen.getByLabelText(
+      enStrings.tolerance.smartPreselectLabel
+    );
+    expect(smartCheckbox).toBeChecked();
+    fireEvent.click(smartCheckbox);
+    expect(smartCheckbox).not.toBeChecked();
 
     await act(async () => {
       fireEvent.click(
@@ -192,6 +200,7 @@ describe("SettingsWindow", () => {
       league: "Dawn of the Hunt",
       modTolerancePercent: 7.5,
       modToleranceMode: "symmetric",
+      smartPreselectMods: false,
       displayCurrency: "chaos",
       catalogRefreshMinutes: 15,
     });

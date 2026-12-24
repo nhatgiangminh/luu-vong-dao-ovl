@@ -24,6 +24,7 @@ interface EditableFilterRow {
   value?: number;
   isFloat?: boolean;
   checked: boolean;
+  smartDefault: boolean;
   min: string;
   max: string;
   manual: boolean;
@@ -74,6 +75,7 @@ function toModRows(mods: GearModFilter[]): EditableFilterRow[] {
     value: m.value,
     isFloat: m.isFloat,
     checked: m.checked,
+    smartDefault: Boolean(m.smartDefault),
     min: m.min !== undefined ? String(m.min) : "",
     max: m.max !== undefined ? String(m.max) : "",
     manual: false,
@@ -97,6 +99,7 @@ function buildNormalizedStatRows(
       value: val,
       isFloat,
       checked: false,
+      smartDefault: false,
       min: bounds.min,
       max: bounds.max,
       manual: false,
@@ -156,6 +159,48 @@ function affixBadge(row: EditableFilterRow): string | null {
   if (row.affix === "Suffix") return row.tier ? `S${row.tier}` : "S";
   if (row.tier) return `T${row.tier}`;
   return null;
+}
+
+// Minimalist tier highlighting: distinctly accent Fractured, Socketed, T1 (gold),
+// and T2 (emerald/cyan), while keeping T3+ and untiered lines calm and neutral.
+function getRowTierStyle(row: EditableFilterRow): {
+  highlight: "fractured" | "socketed" | "t1" | "t2" | "neutral";
+  rowClass: string;
+  badgeClass: string;
+} {
+  if (row.kind === "fractured") {
+    return {
+      highlight: "fractured",
+      rowClass: "border-fuchsia-400/45 border-l-2 border-l-fuchsia-400 bg-fuchsia-950/20",
+      badgeClass: "border border-fuchsia-400/50 bg-fuchsia-500/20 font-semibold text-fuchsia-200",
+    };
+  }
+  if (row.kind === "socketed") {
+    return {
+      highlight: "socketed",
+      rowClass: "border-cyan-800/60 bg-cyan-950/20",
+      badgeClass: "bg-cyan-950/80 text-cyan-300",
+    };
+  }
+  if (row.tier === 1) {
+    return {
+      highlight: "t1",
+      rowClass: "border-amber-500/45 bg-amber-950/20",
+      badgeClass: "bg-amber-500/25 font-semibold text-amber-200 ring-1 ring-amber-400/40",
+    };
+  }
+  if (row.tier === 2) {
+    return {
+      highlight: "t2",
+      rowClass: "border-emerald-500/35 bg-emerald-950/15",
+      badgeClass: "bg-emerald-500/20 font-semibold text-emerald-300 ring-1 ring-emerald-400/30",
+    };
+  }
+  return {
+    highlight: "neutral",
+    rowClass: "border-zinc-800/90 bg-zinc-900/60",
+    badgeClass: "bg-zinc-800 text-zinc-400",
+  };
 }
 
 export function GearCheckPanel({ bridge }: Props) {
@@ -364,6 +409,21 @@ export function GearCheckPanel({ bridge }: Props) {
     patch: Partial<EditableFilterRow>
   ) => {
     setter((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  };
+
+  // Quick-select helpers affect native modifiers only, leaving Socketed Mods untouched.
+  const applyNativePreset = (preset: "smart" | "all" | "none") => {
+    setNativeRows((prev) =>
+      prev.map((row) => ({
+        ...row,
+        checked:
+          preset === "all"
+            ? true
+            : preset === "none"
+              ? false
+              : row.smartDefault,
+      }))
+    );
   };
 
   const handleOpenTradeWeb = () => {
@@ -642,31 +702,57 @@ export function GearCheckPanel({ bridge }: Props) {
             )}
 
             {summary.listings.length > 0 && (
-              <ul className="mt-2.5 divide-y divide-zinc-800/80 border-t border-zinc-800/80">
-                {summary.listings.map((item, idx) => (
-                  <li
-                    key={`${item.account ?? "seller"}-${idx}`}
-                    className="flex items-center justify-between gap-2 py-1 text-[11px]"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono font-medium text-zinc-100">
-                        {item.pricePrimary}
-                      </span>
-                      {item.originalPrice && (
-                        <span className="text-zinc-500">
-                          ({item.originalPrice})
-                        </span>
-                      )}
-                      {item.instantBuyout && (
-                        <span className="rounded bg-emerald-950/70 px-1 py-0.2 text-[9px] text-emerald-300">
-                          Buyout
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-zinc-400">{item.age}</span>
-                  </li>
-                ))}
-              </ul>
+              <div className="mt-2.5 border-t border-zinc-800/80 pt-1.5">
+                <table
+                  aria-label="Listing Summary table"
+                  className="w-full border-collapse text-[11px]"
+                >
+                  <thead>
+                    <tr className="border-b border-zinc-800/80 text-[10px] font-medium uppercase tracking-wide text-zinc-500">
+                      <th scope="col" className="pb-1 pr-2 text-left">
+                        Price
+                      </th>
+                      <th scope="col" className="px-2 pb-1 text-right">
+                        iLvl
+                      </th>
+                      <th scope="col" className="pb-1 pl-2 text-right">
+                        Age
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/80">
+                    {summary.listings.map((item, idx) => (
+                      <tr key={`${item.account ?? "seller"}-${idx}`}>
+                        <td className="py-1 pr-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-medium text-zinc-100">
+                              {item.pricePrimary}
+                            </span>
+                            {item.originalPrice && (
+                              <span className="text-zinc-500">
+                                ({item.originalPrice})
+                              </span>
+                            )}
+                            {item.instantBuyout && (
+                              <span className="rounded bg-emerald-950/70 px-1 py-0.2 text-[9px] text-emerald-300">
+                                Buyout
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1 text-right font-mono text-zinc-300">
+                          {item.itemLevel && item.itemLevel > 0
+                            ? item.itemLevel
+                            : "—"}
+                        </td>
+                        <td className="whitespace-nowrap py-1 pl-2 text-right text-zinc-400">
+                          {item.age}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
 
             {summary.skippedMods && summary.skippedMods.length > 0 && (
@@ -710,8 +796,39 @@ export function GearCheckPanel({ bridge }: Props) {
         )}
 
         <div>
-          <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-zinc-400">
-            Modifiers ({nativeRows.length})
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-wide text-zinc-400">
+              Modifiers ({nativeRows.length})
+            </span>
+            {nativeRows.length > 0 && (
+              <div
+                role="group"
+                aria-label="Modifier selection shortcuts"
+                className="inline-flex rounded border border-zinc-800 bg-zinc-900 p-0.5 text-[10px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => applyNativePreset("smart")}
+                  className="rounded px-1.5 py-0.5 text-amber-200 hover:bg-amber-500/20"
+                >
+                  Smart
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyNativePreset("all")}
+                  className="rounded px-1.5 py-0.5 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyNativePreset("none")}
+                  className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  None
+                </button>
+              </div>
+            )}
           </div>
           {nativeRows.length === 0 ? (
             <p className="text-xs text-zinc-500">No native modifiers parsed.</p>
@@ -786,8 +903,12 @@ interface FilterRowProps {
 
 function FilterRow({ row, onToggle, onMinChange, onMaxChange }: FilterRowProps) {
   const badge = affixBadge(row);
+  const tierStyle = getRowTierStyle(row);
   return (
-    <div className="flex items-center justify-between gap-2 rounded border border-zinc-800/90 bg-zinc-900/60 px-2 py-1.5">
+    <div
+      data-tier-highlight={tierStyle.highlight}
+      className={`flex items-center justify-between gap-2 rounded border px-2 py-1.5 ${tierStyle.rowClass}`}
+    >
       <label className="flex min-w-0 flex-1 items-center gap-2">
         <input
           type="checkbox"
@@ -802,7 +923,9 @@ function FilterRow({ row, onToggle, onMinChange, onMaxChange }: FilterRowProps) 
 
       <div className="flex shrink-0 items-center gap-1">
         {badge && (
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${tierStyle.badgeClass}`}
+          >
             {badge}
           </span>
         )}

@@ -67,9 +67,10 @@ type GearModFilter struct {
 	Text      string         `json:"text"`
 	Value     *float64       `json:"value,omitempty"`
 	IsFloat   bool           `json:"isFloat,omitempty"`
-	Min       *float64       `json:"min,omitempty"`
-	Max       *float64       `json:"max,omitempty"`
-	Checked   bool           `json:"checked"`
+	Min          *float64       `json:"min,omitempty"`
+	Max          *float64       `json:"max,omitempty"`
+	Checked      bool           `json:"checked"`
+	SmartDefault bool           `json:"smartDefault,omitempty"`
 }
 
 // GearCheckPayload is emitted to the interactive Gear Check Panel when identified Rare/Magic gear is captured.
@@ -142,6 +143,7 @@ type SettingsUpdate struct {
 	League                string  `json:"league"`
 	ModTolerancePercent   float64 `json:"modTolerancePercent"`
 	ModToleranceMode      string  `json:"modToleranceMode"`
+	SmartPreselectMods    *bool   `json:"smartPreselectMods,omitempty"`
 	DisplayCurrency       string  `json:"displayCurrency"`
 	CatalogRefreshMinutes int     `json:"catalogRefreshMinutes"`
 }
@@ -720,6 +722,9 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	nextCfg.DisplayCurrency = displayCurrency
 	nextCfg.ModToleranceMode = toleranceMode
 	nextCfg.ModTolerancePercent = update.ModTolerancePercent
+	if update.SmartPreselectMods != nil {
+		nextCfg.SmartPreselectMods = *update.SmartPreselectMods
+	}
 	nextCfg.CatalogRefreshMinutes = update.CatalogRefreshMinutes
 	nextCfg = nextCfg.Normalize()
 
@@ -1416,6 +1421,10 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 		title = parsed.BaseType
 	}
 
+	// Compute Smart Mod Pre-Selection strictly on native modifiers; Socketed Mods are never pre-checked.
+	// Opening Gear Check Panel still never auto-queries Official Trade2.
+	smartSelected := item.SmartSelectMods(parsed.NativeMods, parsed.ItemClass, parsed.GearGroup)
+
 	return GearCheckPayload{
 		League:                 cfg.League,
 		Title:                  title,
@@ -1429,8 +1438,8 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 		Corrupted:              parsed.Corrupted,
 		DefaultCorruptedFilter: corruptedDefault,
 		NormalizedStats:        parsed.NormalizedStats,
-		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta),
-		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta),
+		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, smartSelected, cfg.SmartPreselectMods),
+		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, nil, false),
 		TolerancePercent:       cfg.ModTolerancePercent,
 		ToleranceMode:          cfg.ModToleranceMode,
 		RateLimitRetrySeconds:  rateLimitRetrySec,
@@ -1438,20 +1447,22 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 	}
 }
 
-func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string, tradeMeta *trade.MetadataService) []GearModFilter {
+func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string, tradeMeta *trade.MetadataService, smartSelected map[string]bool, applySmart bool) []GearModFilter {
 	out := make([]GearModFilter, 0, len(mods))
 	for _, m := range mods {
+		isSmart := smartSelected != nil && smartSelected[m.ID]
 		f := GearModFilter{
-			ID:        m.ID,
-			Kind:      m.Kind,
-			Affix:     m.Affix,
-			AffixName: m.AffixName,
-			Tier:      m.Tier,
-			IsHybrid:  m.IsHybrid,
-			Text:      m.Text,
-			Value:     m.Value,
-			IsFloat:   m.IsFloat,
-			Checked:   false, // Never pre-check mods or auto-query Trade2 on open.
+			ID:           m.ID,
+			Kind:         m.Kind,
+			Affix:        m.Affix,
+			AffixName:    m.AffixName,
+			Tier:         m.Tier,
+			IsHybrid:     m.IsHybrid,
+			Text:         m.Text,
+			Value:        m.Value,
+			IsFloat:      m.IsFloat,
+			SmartDefault: isSmart,
+			Checked:      applySmart && isSmart,
 		}
 		if tradeMeta != nil {
 			if stat, ok := tradeMeta.ResolveStatID(m.Kind, m.Text); ok {

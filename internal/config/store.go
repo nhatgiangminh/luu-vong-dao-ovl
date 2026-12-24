@@ -20,6 +20,7 @@ const (
 	DefaultCatalogRefreshMinutes = 20
 	DefaultModTolerancePercent   = 10.0
 	DefaultModToleranceMode      = "min"
+	DefaultSmartPreselectMods    = true
 	DefaultTooltipTimeoutMs      = 4000
 	DefaultDismissRadiusPx       = 80
 	DefaultTooltipWidth          = 320
@@ -48,6 +49,7 @@ type Config struct {
 	CatalogRefreshMinutes  int     `json:"catalogRefreshMinutes"`
 	ModTolerancePercent    float64 `json:"modTolerancePercent"`
 	ModToleranceMode       string  `json:"modToleranceMode"`
+	SmartPreselectMods     bool    `json:"smartPreselectMods"`
 	TooltipTimeoutMs       int     `json:"tooltipTimeoutMs"`
 	TooltipDismissRadiusPx int     `json:"tooltipDismissRadiusPx"`
 	TooltipWidth           int     `json:"tooltipWidth"`
@@ -65,6 +67,7 @@ func DefaultConfig() Config {
 		CatalogRefreshMinutes:  DefaultCatalogRefreshMinutes,
 		ModTolerancePercent:    DefaultModTolerancePercent,
 		ModToleranceMode:       DefaultModToleranceMode,
+		SmartPreselectMods:     DefaultSmartPreselectMods,
 		TooltipTimeoutMs:       DefaultTooltipTimeoutMs,
 		TooltipDismissRadiusPx: DefaultDismissRadiusPx,
 		TooltipWidth:           DefaultTooltipWidth,
