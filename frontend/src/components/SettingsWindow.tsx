@@ -11,11 +11,12 @@ interface Props {
   strings?: UIStrings;
 }
 
-type HotkeyField = "unifiedHotkey" | "quickCheckHotkey";
+type HotkeyField = "unifiedHotkey" | "quickCheckHotkey" | "groundCheckHotkey";
 
 interface FormState {
   unifiedHotkey: string;
   quickCheckHotkey: string;
+  groundCheckHotkey: string;
   league: string;
   modTolerancePercent: string;
   modToleranceMode: "min" | "symmetric";
@@ -28,6 +29,7 @@ function formFromStatus(status: OverlayStatus): FormState {
   return {
     unifiedHotkey: status.unifiedHotkey,
     quickCheckHotkey: status.quickCheckHotkey ?? "",
+    groundCheckHotkey: status.groundCheckHotkey ?? "",
     league: status.league,
     modTolerancePercent: String(status.modTolerancePercent),
     modToleranceMode: status.modToleranceMode,
@@ -261,7 +263,12 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
 
     const unified = form.unifiedHotkey.trim();
     const quick = form.quickCheckHotkey.trim();
-    if (quick !== "" && unified.toLowerCase() === quick.toLowerCase()) {
+    const ground = form.groundCheckHotkey.trim();
+    if (
+      (quick !== "" && unified.toLowerCase() === quick.toLowerCase()) ||
+      (ground !== "" && unified.toLowerCase() === ground.toLowerCase()) ||
+      (quick !== "" && ground !== "" && quick.toLowerCase() === ground.toLowerCase())
+    ) {
       setError(strings.errors.hotkeyConflict);
       setNotice(null);
       return;
@@ -291,6 +298,7 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
     const payload: SettingsUpdate = {
       unifiedHotkey: unified,
       quickCheckHotkey: quick,
+      groundCheckHotkey: ground,
       league: form.league.trim(),
       modTolerancePercent: tolPct,
       modToleranceMode: form.modToleranceMode,
@@ -418,100 +426,71 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
               {strings.sections.hotkeys}
             </h2>
             <div className="space-y-3 text-xs">
-              <div>
-                <label
-                  htmlFor="unified-hotkey-input"
-                  className="block font-medium text-zinc-200"
-                >
-                  {strings.hotkeys.unifiedLabel}
-                </label>
-                <div className="mt-1 flex items-center gap-2">
-                  <input
-                    id="unified-hotkey-input"
-                    aria-label={strings.hotkeys.unifiedLabel}
-                    type="text"
-                    value={
-                      recordingField === "unifiedHotkey"
-                        ? strings.hotkeys.recordingHint
-                        : form.unifiedHotkey
-                    }
-                    readOnly={recordingField === "unifiedHotkey"}
-                    onChange={(e) => patchForm({ unifiedHotkey: e.target.value })}
-                    className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRecordingField(
-                        recordingField === "unifiedHotkey" ? null : "unifiedHotkey"
-                      )
-                    }
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
-                  >
-                    {strings.hotkeys.recordButton}
-                  </button>
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-500">
-                  {strings.hotkeys.unifiedHelp}
-                </p>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="quick-check-hotkey-input"
-                  className="block font-medium text-zinc-200"
-                >
-                  {strings.hotkeys.quickCheckLabel}
-                </label>
-                <div className="mt-1 flex items-center gap-2">
-                  <input
-                    id="quick-check-hotkey-input"
-                    aria-label={strings.hotkeys.quickCheckLabel}
-                    type="text"
-                    placeholder={strings.hotkeys.notSet}
-                    value={
-                      recordingField === "quickCheckHotkey"
-                        ? strings.hotkeys.recordingHint
-                        : form.quickCheckHotkey
-                    }
-                    readOnly={recordingField === "quickCheckHotkey"}
-                    onChange={(e) =>
-                      patchForm({ quickCheckHotkey: e.target.value })
-                    }
-                    className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRecordingField(
-                        recordingField === "quickCheckHotkey"
-                          ? null
-                          : "quickCheckHotkey"
-                      )
-                    }
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
-                  >
-                    {strings.hotkeys.recordButton}
-                  </button>
-                  {form.quickCheckHotkey && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (recordingField === "quickCheckHotkey") {
-                          setRecordingField(null);
-                        }
-                        patchForm({ quickCheckHotkey: "" });
-                      }}
-                      className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
-                    >
-                      {strings.hotkeys.clearButton}
-                    </button>
-                  )}
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-500">
-                  {strings.hotkeys.quickCheckHelp}
-                </p>
-              </div>
+              <HotkeyFieldRow
+                id="unified-hotkey-input"
+                label={strings.hotkeys.unifiedLabel}
+                help={strings.hotkeys.unifiedHelp}
+                value={form.unifiedHotkey}
+                recording={recordingField === "unifiedHotkey"}
+                recordingHint={strings.hotkeys.recordingHint}
+                recordLabel={strings.hotkeys.recordButton}
+                onChange={(val) => patchForm({ unifiedHotkey: val })}
+                onToggleRecord={() =>
+                  setRecordingField(
+                    recordingField === "unifiedHotkey" ? null : "unifiedHotkey"
+                  )
+                }
+              />
+              <HotkeyFieldRow
+                id="quick-check-hotkey-input"
+                label={strings.hotkeys.quickCheckLabel}
+                help={strings.hotkeys.quickCheckHelp}
+                placeholder={strings.hotkeys.notSet}
+                value={form.quickCheckHotkey}
+                recording={recordingField === "quickCheckHotkey"}
+                recordingHint={strings.hotkeys.recordingHint}
+                recordLabel={strings.hotkeys.recordButton}
+                clearLabel={strings.hotkeys.clearButton}
+                onChange={(val) => patchForm({ quickCheckHotkey: val })}
+                onToggleRecord={() =>
+                  setRecordingField(
+                    recordingField === "quickCheckHotkey"
+                      ? null
+                      : "quickCheckHotkey"
+                  )
+                }
+                onClear={() => {
+                  if (recordingField === "quickCheckHotkey") {
+                    setRecordingField(null);
+                  }
+                  patchForm({ quickCheckHotkey: "" });
+                }}
+              />
+              <HotkeyFieldRow
+                id="ground-check-hotkey-input"
+                label={strings.hotkeys.groundCheckLabel}
+                help={strings.hotkeys.groundCheckHelp}
+                placeholder={strings.hotkeys.notSet}
+                value={form.groundCheckHotkey}
+                recording={recordingField === "groundCheckHotkey"}
+                recordingHint={strings.hotkeys.recordingHint}
+                recordLabel={strings.hotkeys.recordButton}
+                clearLabel={strings.hotkeys.clearButton}
+                onChange={(val) => patchForm({ groundCheckHotkey: val })}
+                onToggleRecord={() =>
+                  setRecordingField(
+                    recordingField === "groundCheckHotkey"
+                      ? null
+                      : "groundCheckHotkey"
+                  )
+                }
+                onClear={() => {
+                  if (recordingField === "groundCheckHotkey") {
+                    setRecordingField(null);
+                  }
+                  patchForm({ groundCheckHotkey: "" });
+                }}
+              />
             </div>
           </section>
 
@@ -790,5 +769,72 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
         </section>
       )}
     </main>
+  );
+}
+
+interface HotkeyFieldRowProps {
+  id: string;
+  label: string;
+  help: string;
+  placeholder?: string;
+  value: string;
+  recording: boolean;
+  recordingHint: string;
+  recordLabel: string;
+  clearLabel?: string;
+  onChange: (value: string) => void;
+  onToggleRecord: () => void;
+  onClear?: () => void;
+}
+
+function HotkeyFieldRow({
+  id,
+  label,
+  help,
+  placeholder,
+  value,
+  recording,
+  recordingHint,
+  recordLabel,
+  clearLabel,
+  onChange,
+  onToggleRecord,
+  onClear,
+}: HotkeyFieldRowProps) {
+  return (
+    <div>
+      <label htmlFor={id} className="block font-medium text-zinc-200">
+        {label}
+      </label>
+      <div className="mt-1 flex items-center gap-2">
+        <input
+          id={id}
+          aria-label={label}
+          type="text"
+          placeholder={placeholder}
+          value={recording ? recordingHint : value}
+          readOnly={recording}
+          onChange={(e) => onChange(e.target.value)}
+          className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
+        />
+        <button
+          type="button"
+          onClick={onToggleRecord}
+          className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+        >
+          {recordLabel}
+        </button>
+        {onClear && clearLabel && value && (
+          <button
+            type="button"
+            onClick={onClear}
+            className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
+          >
+            {clearLabel}
+          </button>
+        )}
+      </div>
+      <p className="mt-1 text-[11px] text-zinc-500">{help}</p>
+    </div>
   );
 }

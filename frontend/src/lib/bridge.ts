@@ -3,6 +3,7 @@ import { Call, Events } from "@wailsio/runtime";
 export interface TooltipPayload {
   title: string;
   subtitle: string;
+  sourceBadge?: string;
   pricePrimary?: string;
   priceSecondary?: string;
   currency?: string;
@@ -71,6 +72,7 @@ export interface OverlayStatus {
   paused: boolean;
   unifiedHotkey: string;
   quickCheckHotkey?: string;
+  groundCheckHotkey?: string;
   league: string;
   leagues?: TradeLeague[];
   displayCurrency: "auto" | "chaos" | "exalted" | "divine";
@@ -91,6 +93,7 @@ export interface OverlayStatus {
 export interface SettingsUpdate {
   unifiedHotkey: string;
   quickCheckHotkey: string;
+  groundCheckHotkey?: string;
   league: string;
   modTolerancePercent: number;
   modToleranceMode: "min" | "symmetric";

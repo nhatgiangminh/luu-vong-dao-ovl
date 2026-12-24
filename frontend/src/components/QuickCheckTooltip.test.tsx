@@ -148,4 +148,39 @@ describe("QuickCheckTooltip", () => {
     expect(screen.getByText("1 div")).toBeInTheDocument();
     expect(screen.getByRole("note")).toHaveTextContent("Stale price (updated 3h ago)");
   });
+
+  it("renders an explicit OCR source badge for Ground Check valuations and omits it on clipboard Quick Checks", () => {
+    const fake = createFakeBridge();
+    render(<QuickCheckTooltip bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitUpdate({
+        title: "Exalted Orb",
+        subtitle: "Currency · Stack x3",
+        sourceBadge: "OCR",
+        pricePrimary: "3 ex",
+        priceSecondary: "Unit: 1 ex",
+        currency: "exalted",
+        snapshot: "3x EXALTED ORB",
+        capturedAt: "2026-12-24T10:00:00Z",
+      });
+    });
+
+    expect(screen.getByText("OCR")).toBeInTheDocument();
+    expect(screen.getByText("3 ex")).toBeInTheDocument();
+    expect(screen.getByText("Unit: 1 ex")).toBeInTheDocument();
+
+    act(() => {
+      fake.emitUpdate({
+        title: "Chaos Orb",
+        subtitle: "Currency",
+        pricePrimary: "0.4 ex",
+        currency: "exalted",
+        snapshot: "Rarity: Currency\nChaos Orb",
+        capturedAt: "2026-12-24T10:01:00Z",
+      });
+    });
+
+    expect(screen.queryByText("OCR")).not.toBeInTheDocument();
+  });
 });

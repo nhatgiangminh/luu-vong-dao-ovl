@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/ocr"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/overlay"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
 )
@@ -3182,12 +3185,12 @@ func TestSettingsLiveHotkeyRebindRollbackToleranceCurrencyIntervalAndPersistence
 
 	reg := newFakeHotkeyRegistrar()
 	reg.conflictKeys["Alt+D"] = errors.New("already in use by another app")
-	svc.SetHotkeyRegistrar(reg, func() {}, func() {})
+	svc.SetHotkeyRegistrar(reg, func() {}, func() {}, func() {})
 	if err := svc.RegisterHotkeys(); err != nil {
 		t.Fatalf("RegisterHotkeys: %v", err)
 	}
-	if !reg.has("Ctrl+D") {
-		t.Fatalf("expected default Ctrl+D registered")
+	if !reg.has("Ctrl+D") || !reg.has("Ctrl+Shift+D") {
+		t.Fatalf("expected default Ctrl+D and Ctrl+Shift+D registered")
 	}
 
 	// Start periodic catalog sync so we can verify live refresh interval reset.
@@ -3382,5 +3385,289 @@ func TestNormalizeHotkeyValidationRules(t *testing.T) {
 		if got, err := overlay.NormalizeHotkey(invalid); err == nil {
 			t.Errorf("NormalizeHotkey(%q) unexpectedly succeeded with %q", invalid, got)
 		}
+	}
+}
+
+type fakeGroundCapturer struct {
+	img   image.Image
+	calls int
+}
+
+func (f *fakeGroundCapturer) CaptureAround(x, y, width, height int) (image.Image, error) {
+	f.calls++
+	return f.img, nil
+}
+
+type fakeGroundRecognizer struct {
+	lines  []string
+	err    error
+	calls  int
+	closed bool
+}
+
+func (f *fakeGroundRecognizer) Recognize(ctx context.Context, img image.Image) ([]string, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.lines, nil
+}
+
+func (f *fakeGroundRecognizer) Close() error {
+	f.closed = true
+	return nil
+}
+
+type staticGroundCatalogProvider struct {
+	snap catalog.Snapshot
+}
+
+func (p staticGroundCatalogProvider) Fetch(ctx context.Context, league string) (catalog.Snapshot, error) {
+	return p.snap, nil
+}
+
+func TestGroundCheckHotkeyFlowOCRBadgeIsolationAndLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	clk := newFakeClock()
+	provider := staticGroundCatalogProvider{
+		snap: catalog.Snapshot{
+			League:    "Standard",
+			Source:    "poe.ninja",
+			UpdatedAt: clk.Now(),
+			Rates:     catalog.Rates{ExaltedPerDivine: 120, ExaltedPerChaos: 0.4},
+			Entries: []catalog.Entry{
+				{Name: "Exalted Orb", Category: "Currency", ExaltedValue: 1},
+				{Name: "Divine Orb", Category: "Currency", ExaltedValue: 120},
+			},
+		},
+	}
+	priceCatalog := catalog.NewService(dir, provider, clk.Now)
+	if _, err := priceCatalog.Refresh(context.Background(), "Standard"); err != nil {
+		t.Fatalf("Refresh catalog: %v", err)
+	}
+
+	cb := &fakeClipboard{captureChg: false}
+	desktop := newFakeDesktop(overlay.Point{X: 400, Y: 300}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 64; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 10, G: 20, B: 20, A: 255})
+		}
+	}
+	capturer := &fakeGroundCapturer{img: img}
+	recognizer := &fakeGroundRecognizer{lines: []string{"3x EXALTED ORB"}}
+	svc.SetGroundOCR(ocr.NewEngine(capturer, recognizer))
+
+	reg := newFakeHotkeyRegistrar()
+	svc.SetHotkeyRegistrar(reg, func() {}, func() {}, func() {})
+	if err := svc.RegisterHotkeys(); err != nil {
+		t.Fatalf("RegisterHotkeys: %v", err)
+	}
+	if !reg.has("Ctrl+Shift+D") {
+		t.Fatalf("expected default Ground Check hotkey Ctrl+Shift+D registered")
+	}
+
+	// Invariant 1: Unified Hotkey (Ctrl+D) with unchanged clipboard MUST NOT fall back to OCR.
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey empty ground: %v", err)
+	}
+	if capturer.calls != 0 || recognizer.calls != 0 {
+		t.Fatalf("Unified Hotkey must NEVER trigger OCR fallback (capture=%d ocr=%d)", capturer.calls, recognizer.calls)
+	}
+
+	// Step 2: Dedicated Ground Check hotkey prices stack + unit and sets SourceBadge="OCR".
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey match: %v", err)
+	}
+	tip := desktop.lastShow().payload
+	if tip.SourceBadge != "OCR" || tip.Title != "Exalted Orb" || tip.PricePrimary != "3 ex" || tip.Subtitle != "Currency · Stack x3" {
+		t.Fatalf("unexpected Ground Check tooltip payload: %+v", tip)
+	}
+	if tip.PriceSecondary != "Unit: 1 ex · ≈ 7.5 chaos" {
+		t.Fatalf("expected stack unit breakdown, got %q", tip.PriceSecondary)
+	}
+
+	// Step 3: Unrecognized ground text shows concise non-blocking notice with OCR badge.
+	recognizer.lines = []string{"MAP BOSS SLAIN"}
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey miss: %v", err)
+	}
+	missTip := desktop.lastShow().payload
+	if missTip.SourceBadge != "OCR" || missTip.Subtitle != "No currency label detected" || missTip.PricePrimary != "" {
+		t.Fatalf("unexpected miss tooltip payload: %+v", missTip)
+	}
+
+	// Step 4: Missing OCR language pack, timeout, canceled context, stale price, paused, and empty catalog.
+	recognizer.err = errors.New("windows ocr: Windows.Media.Ocr engine unavailable (install English language pack)")
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey ocr error: %v", err)
+	}
+	errTip := desktop.lastShow().payload
+	if errTip.SourceBadge != "OCR" || errTip.Note != "Windows OCR unavailable — install English language pack" {
+		t.Fatalf("unexpected OCR error tooltip payload: %+v", errTip)
+	}
+
+	recognizer.err = context.DeadlineExceeded
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey timeout: %v", err)
+	}
+	if timeoutTip := desktop.lastShow().payload; timeoutTip.SourceBadge != "OCR" || timeoutTip.Note != "Ground Check timed out — try again" {
+		t.Fatalf("unexpected timeout tooltip payload: %+v", timeoutTip)
+	}
+
+	showsBeforeCancel := desktop.showCount()
+	recognizer.err = context.Canceled
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey canceled: %v", err)
+	}
+	if desktop.showCount() != showsBeforeCancel {
+		t.Fatalf("canceled Ground Check must not flash an error tooltip")
+	}
+
+	// Advance clock past staleness threshold -> matched Ground Check carries StaleNotice + OCR badge.
+	recognizer.err = nil
+	recognizer.lines = []string{"DIVINE ORB"}
+	clk.Advance(3 * time.Hour)
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey stale: %v", err)
+	}
+	if staleTip := desktop.lastShow().payload; staleTip.SourceBadge != "OCR" || staleTip.StaleNotice == "" {
+		t.Fatalf("expected stale Ground Check tooltip with OCR badge + StaleNotice, got %+v", staleTip)
+	}
+
+	// Paused service ignores Ground Check hotkey without capturing or showing tooltip.
+	if err := svc.SetPaused(true); err != nil {
+		t.Fatalf("SetPaused(true): %v", err)
+	}
+	callsBeforePaused := capturer.calls
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey paused: %v", err)
+	}
+	if capturer.calls != callsBeforePaused {
+		t.Fatalf("paused Ground Check must not capture")
+	}
+	if err := svc.SetPaused(false); err != nil {
+		t.Fatalf("SetPaused(false): %v", err)
+	}
+
+	// Empty catalog short-circuits before capturing/spawning OCR worker.
+	emptyCatalog := catalog.NewService(t.TempDir(), provider, clk.Now)
+	emptySvc, err := overlay.NewService(store, cb, desktop, clk, emptyCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService empty catalog: %v", err)
+	}
+	emptyCap := &fakeGroundCapturer{img: img}
+	emptyRec := &fakeGroundRecognizer{lines: []string{"DIVINE ORB"}}
+	emptySvc.SetGroundOCR(ocr.NewEngine(emptyCap, emptyRec))
+	if err := emptySvc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey empty catalog: %v", err)
+	}
+	if emptyCap.calls != 0 || emptyRec.calls != 0 {
+		t.Fatalf("empty catalog must not invoke capture/OCR (cap=%d rec=%d)", emptyCap.calls, emptyRec.calls)
+	}
+	if emptyTip := desktop.lastShow().payload; emptyTip.SourceBadge != "OCR" || emptyTip.Subtitle != "Price Catalog empty" {
+		t.Fatalf("unexpected empty catalog Ground Check tooltip: %+v", emptyTip)
+	}
+	emptySvc.Close()
+
+	// Step 5: Startup conflict on Ctrl+Shift+D keeps Ctrl+D active; UpdateSettings rolls back on
+	// 3rd-hotkey OS conflict and preserves suspended state on rejected omitted-GroundCheck conflict.
+	startupReg := newFakeHotkeyRegistrar()
+	startupReg.conflictKeys["Ctrl+Shift+D"] = errors.New("held by another app")
+	startupSvc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService startup conflict: %v", err)
+	}
+	startupSvc.SetHotkeyRegistrar(startupReg, func() {}, func() {}, func() {})
+	if err := startupSvc.RegisterHotkeys(); err == nil {
+		t.Fatalf("expected RegisterHotkeys error when Ctrl+Shift+D conflicts")
+	}
+	if !startupReg.has("Ctrl+D") || startupReg.has("Ctrl+Shift+D") {
+		t.Fatalf("expected Ctrl+D to remain active when optional Ctrl+Shift+D fails at startup")
+	}
+	// Pause -> Resume with optional Ctrl+Shift+D still conflicted must resume Active with Ctrl+D working.
+	if err := startupSvc.SetPaused(true); err != nil {
+		t.Fatalf("startupSvc.SetPaused(true): %v", err)
+	}
+	if err := startupSvc.SetPaused(false); err == nil {
+		t.Fatalf("expected partial-conflict error on resume when Ctrl+Shift+D is held")
+	}
+	if startupSvc.IsPaused() || !startupReg.has("Ctrl+D") || startupReg.has("Ctrl+Shift+D") {
+		t.Fatalf("expected resume to stay Active with Ctrl+D registered despite Ctrl+Shift+D conflict (paused=%v)", startupSvc.IsPaused())
+	}
+	startupSvc.Close()
+
+	// OS registration conflict on 3rd hotkey rolls back Unified + QuickCheck cleanly.
+	reg.conflictKeys["Alt+G"] = errors.New("occupied")
+	badGround := "Alt+G"
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+Q",
+		QuickCheckHotkey:      "F4",
+		GroundCheckHotkey:     &badGround,
+		League:                "Standard",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err == nil {
+		t.Fatalf("expected OS conflict error on 3rd hotkey Alt+G")
+	}
+	if !reg.has("Ctrl+D") || !reg.has("Ctrl+Shift+D") || reg.has("Ctrl+Q") || reg.has("F4") {
+		t.Fatalf("expected full rollback to Ctrl+D + Ctrl+Shift+D after 3rd hotkey conflict")
+	}
+
+	// Omitting GroundCheckHotkey while suspended and colliding with saved Ctrl+Shift+D must keep
+	// hotkeysSuspended=true so SetHotkeySuspended(false) restores all shortcuts cleanly.
+	if err := svc.SetHotkeySuspended(true); err != nil {
+		t.Fatalf("SetHotkeySuspended(true): %v", err)
+	}
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+Shift+D",
+		League:                "Standard",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err == nil {
+		t.Fatalf("expected conflict error when UnifiedHotkey collides with preserved GroundCheckHotkey")
+	}
+	if err := svc.SetHotkeySuspended(false); err != nil {
+		t.Fatalf("SetHotkeySuspended(false) after rejected save: %v", err)
+	}
+	if !reg.has("Ctrl+D") || !reg.has("Ctrl+Shift+D") {
+		t.Fatalf("expected hotkeys restored by SetHotkeySuspended(false) after rejected omitted-ground conflict")
+	}
+
+	// Clearing GroundCheckHotkey unregisters Ctrl+Shift+D and persists empty.
+	clearedGround := ""
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+D",
+		GroundCheckHotkey:     &clearedGround,
+		League:                "Standard",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err != nil {
+		t.Fatalf("UpdateSettings clear GroundCheckHotkey: %v", err)
+	}
+	if reg.has("Ctrl+Shift+D") || svc.Config().GroundCheckHotkey != "" {
+		t.Fatalf("expected cleared GroundCheckHotkey unregistered and persisted empty")
+	}
+
+	// Step 6: Closing Service shuts down the attached lazy OCR recognizer cleanly.
+	svc.Close()
+	if !recognizer.closed {
+		t.Fatalf("expected Service.Close() to close attached ground OCR recognizer")
 	}
 }

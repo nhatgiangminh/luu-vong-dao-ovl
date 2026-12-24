@@ -2,6 +2,7 @@ package overlay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/item"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/ocr"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
 )
 
@@ -45,6 +47,7 @@ type Rect struct {
 type TooltipPayload struct {
 	Title          string    `json:"title"`
 	Subtitle       string    `json:"subtitle"`
+	SourceBadge    string    `json:"sourceBadge,omitempty"`
 	PricePrimary   string    `json:"pricePrimary,omitempty"`
 	PriceSecondary string    `json:"priceSecondary,omitempty"`
 	Currency       string    `json:"currency,omitempty"`
@@ -140,6 +143,7 @@ type HotkeyRegistrar interface {
 type SettingsUpdate struct {
 	UnifiedHotkey         string  `json:"unifiedHotkey"`
 	QuickCheckHotkey      string  `json:"quickCheckHotkey"`
+	GroundCheckHotkey     *string `json:"groundCheckHotkey,omitempty"`
 	League                string  `json:"league"`
 	ModTolerancePercent   float64 `json:"modTolerancePercent"`
 	ModToleranceMode      string  `json:"modToleranceMode"`
@@ -222,8 +226,11 @@ type Service struct {
 	hotkeys              HotkeyRegistrar
 	onUnifiedTrigger     func()
 	onQuickCheckTrigger  func()
+	onGroundCheckTrigger func()
 	registeredUnified    string
 	registeredQuick      string
+	registeredGround     string
+	groundOCR            *ocr.Engine
 	syncResetCh          chan struct{}
 	generation           uint64
 	cancelWatch          context.CancelFunc
@@ -601,20 +608,29 @@ func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catal
 	}
 }
 
+// SetGroundOCR attaches the optional on-demand Ground Check OCR engine.
+// When closed via Service.Close(), the engine's lazy OCR worker is shut down cleanly.
+func (s *Service) SetGroundOCR(engine *ocr.Engine) {
+	s.mu.Lock()
+	s.groundOCR = engine
+	s.mu.Unlock()
+}
+
 // SetHotkeyRegistrar wires the OS global shortcut registrar and callbacks so Pause/Resume
 // and live Settings hotkey rebinding stay synchronized with the active config.
-func (s *Service) SetHotkeyRegistrar(reg HotkeyRegistrar, onUnified, onQuickCheck func()) {
+func (s *Service) SetHotkeyRegistrar(reg HotkeyRegistrar, onUnified, onQuickCheck, onGroundCheck func()) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	s.mu.Lock()
 	s.hotkeys = reg
 	s.onUnifiedTrigger = onUnified
 	s.onQuickCheckTrigger = onQuickCheck
+	s.onGroundCheckTrigger = onGroundCheck
 	s.mu.Unlock()
 }
 
-// RegisterHotkeys registers the currently configured Unified Hotkey and optional Quick Check
-// shortcut with the OS registrar (no-op when paused, suspended, or no registrar is configured).
+// RegisterHotkeys registers each configured shortcut independently on startup so an OS conflict
+// on an optional shortcut (such as Ground Check Ctrl+Shift+D) never disables Unified Hotkey.
 func (s *Service) RegisterHotkeys() error {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
@@ -627,7 +643,7 @@ func (s *Service) RegisterHotkeys() error {
 	if paused || suspended {
 		return nil
 	}
-	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+	return s.syncHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey, cfg.GroundCheckHotkey, false)
 }
 
 // SetHotkeySuspended temporarily unregisters OS global shortcuts while the Settings window is
@@ -652,7 +668,7 @@ func (s *Service) SetHotkeySuspended(suspended bool) error {
 	if paused {
 		return nil
 	}
-	return s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey)
+	return s.syncHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey, cfg.GroundCheckHotkey, false)
 }
 
 // UpdateSettings validates, live-applies (including atomic hotkey re-registration with rollback
@@ -671,6 +687,26 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 		}
 		if strings.EqualFold(unified, quick) {
 			return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Unified Hotkey and Quick Check Hotkey cannot both be %s", unified)
+		}
+	}
+
+	var (
+		hasGroundUpdate bool
+		ground          string
+	)
+	if update.GroundCheckHotkey != nil {
+		hasGroundUpdate = true
+		if strings.TrimSpace(*update.GroundCheckHotkey) != "" {
+			ground, err = NormalizeHotkey(*update.GroundCheckHotkey)
+			if err != nil {
+				return SettingsUpdateResult{}, fmt.Errorf("invalid Ground Check Hotkey: %w", err)
+			}
+			if strings.EqualFold(unified, ground) {
+				return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Unified Hotkey and Ground Check Hotkey cannot both be %s", unified)
+			}
+			if quick != "" && strings.EqualFold(quick, ground) {
+				return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Quick Check Hotkey and Ground Check Hotkey cannot both be %s", quick)
+			}
 		}
 	}
 
@@ -710,14 +746,33 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	prevCfg := s.cfg
 	paused := s.paused
 	wasSuspended := s.hotkeysSuspended
-	s.hotkeysSuspended = false
 	regUnified := s.registeredUnified
 	regQuick := s.registeredQuick
+	regGround := s.registeredGround
+	s.mu.Unlock()
+
+	// Preserve existing GroundCheckHotkey when caller omits it, and validate 3-way uniqueness
+	// BEFORE clearing hotkeysSuspended so a rejected save never strands suspended shortcuts.
+	effectiveGround := prevCfg.GroundCheckHotkey
+	if hasGroundUpdate {
+		effectiveGround = ground
+	} else if effectiveGround != "" {
+		if strings.EqualFold(unified, effectiveGround) {
+			return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Unified Hotkey and Ground Check Hotkey cannot both be %s", unified)
+		}
+		if quick != "" && strings.EqualFold(quick, effectiveGround) {
+			return SettingsUpdateResult{}, fmt.Errorf("hotkey conflict: Quick Check Hotkey and Ground Check Hotkey cannot both be %s", quick)
+		}
+	}
+
+	s.mu.Lock()
+	s.hotkeysSuspended = false
 	s.mu.Unlock()
 
 	nextCfg := prevCfg
 	nextCfg.UnifiedHotkey = unified
 	nextCfg.QuickCheckHotkey = quick
+	nextCfg.GroundCheckHotkey = effectiveGround
 	nextCfg.League = league
 	nextCfg.DisplayCurrency = displayCurrency
 	nextCfg.ModToleranceMode = toleranceMode
@@ -732,14 +787,15 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	// during recording) so saving ALWAYS enforces OS conflict checks and activates shortcuts.
 	needsHotkeyApply := !paused && (wasSuspended ||
 		!strings.EqualFold(regUnified, nextCfg.UnifiedHotkey) ||
-		!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey))
+		!strings.EqualFold(regQuick, nextCfg.QuickCheckHotkey) ||
+		!strings.EqualFold(regGround, nextCfg.GroundCheckHotkey))
 
 	// Step 3: Live re-register global hotkeys BEFORE persisting so OS conflicts abort cleanly.
 	if needsHotkeyApply {
-		if err := s.applyHotkeysLocked(nextCfg.UnifiedHotkey, nextCfg.QuickCheckHotkey); err != nil {
+		if err := s.syncHotkeysLocked(nextCfg.UnifiedHotkey, nextCfg.QuickCheckHotkey, nextCfg.GroundCheckHotkey, true); err != nil {
 			// Restore previous saved shortcuts if hotkeys were suspended prior to this failed save.
-			if wasSuspended && regUnified == "" && regQuick == "" {
-				_ = s.applyHotkeysLocked(prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey)
+			if wasSuspended && regUnified == "" && regQuick == "" && regGround == "" {
+				_ = s.syncHotkeysLocked(prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey, prevCfg.GroundCheckHotkey, false)
 			}
 			return SettingsUpdateResult{}, err
 		}
@@ -748,11 +804,11 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	// Step 4: Persist atomically to config.json; roll back hotkeys if disk save fails.
 	if err := s.store.Save(nextCfg); err != nil {
 		if needsHotkeyApply {
-			rollbackUnified, rollbackQuick := regUnified, regQuick
-			if wasSuspended && rollbackUnified == "" && rollbackQuick == "" {
-				rollbackUnified, rollbackQuick = prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey
+			rollbackUnified, rollbackQuick, rollbackGround := regUnified, regQuick, regGround
+			if wasSuspended && rollbackUnified == "" && rollbackQuick == "" && rollbackGround == "" {
+				rollbackUnified, rollbackQuick, rollbackGround = prevCfg.UnifiedHotkey, prevCfg.QuickCheckHotkey, prevCfg.GroundCheckHotkey
 			}
-			_ = s.applyHotkeysLocked(rollbackUnified, rollbackQuick)
+			_ = s.syncHotkeysLocked(rollbackUnified, rollbackQuick, rollbackGround, false)
 		}
 		return SettingsUpdateResult{}, fmt.Errorf("save settings: %w", err)
 	}
@@ -779,68 +835,83 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 	}, nil
 }
 
-// applyHotkeysLocked atomically swaps OS global shortcuts with full rollback on conflict.
-func (s *Service) applyHotkeysLocked(unified, quick string) error {
+type hotkeySlot struct {
+	label string
+	key   string
+	fn    func()
+}
+
+// syncHotkeysLocked swaps OS global shortcuts across all 3 slots (Unified, Quick Check, Ground Check).
+// When atomicRollback is true (Settings save), any conflict unregisters newly applied slots and
+// restores the previous set; when false (startup / unsuspend / resume), each slot is registered
+// independently so an external conflict on an optional shortcut never kills Unified Hotkey.
+func (s *Service) syncHotkeysLocked(unified, quick, ground string, atomicRollback bool) error {
 	s.mu.Lock()
 	reg := s.hotkeys
-	onUnified := s.onUnifiedTrigger
-	onQuick := s.onQuickCheckTrigger
-	oldUnified := s.registeredUnified
-	oldQuick := s.registeredQuick
+	oldSlots := [3]hotkeySlot{
+		{"Unified Hotkey", s.registeredUnified, s.onUnifiedTrigger},
+		{"Quick Check Hotkey", s.registeredQuick, s.onQuickCheckTrigger},
+		{"Ground Check Hotkey", s.registeredGround, s.onGroundCheckTrigger},
+	}
+	newSlots := [3]hotkeySlot{
+		{"Unified Hotkey", unified, s.onUnifiedTrigger},
+		{"Quick Check Hotkey", quick, s.onQuickCheckTrigger},
+		{"Ground Check Hotkey", ground, s.onGroundCheckTrigger},
+	}
 	s.mu.Unlock()
 
 	if reg == nil {
 		return nil
 	}
 
-	// Unregister old shortcuts first so rebinding e.g. Unified <-> Quick Check does not self-conflict.
-	if oldUnified != "" {
-		_ = reg.Unregister(oldUnified)
-	}
-	if oldQuick != "" {
-		_ = reg.Unregister(oldQuick)
+	// Unregister old shortcuts first so swapping keys between slots never self-conflicts.
+	for _, slot := range oldSlots {
+		if slot.key != "" {
+			_ = reg.Unregister(slot.key)
+		}
 	}
 
-	restoreOld := func() {
-		var restoredUnified, restoredQuick string
-		if oldUnified != "" && onUnified != nil {
-			if err := reg.Register(oldUnified, onUnified); err == nil {
-				restoredUnified = oldUnified
+	var (
+		applied  [3]string
+		firstErr error
+	)
+	for i, slot := range newSlots {
+		if slot.key == "" || slot.fn == nil {
+			continue
+		}
+		if err := reg.Register(slot.key, slot.fn); err != nil {
+			wrapped := fmt.Errorf("register %s %q failed (may conflict with another app): %w", slot.label, slot.key, err)
+			if atomicRollback {
+				for j := i - 1; j >= 0; j-- {
+					if applied[j] != "" {
+						_ = reg.Unregister(applied[j])
+					}
+				}
+				var restored [3]string
+				for j, old := range oldSlots {
+					if old.key != "" && old.fn != nil {
+						if rErr := reg.Register(old.key, old.fn); rErr == nil {
+							restored[j] = old.key
+						}
+					}
+				}
+				s.mu.Lock()
+				s.registeredUnified, s.registeredQuick, s.registeredGround = restored[0], restored[1], restored[2]
+				s.mu.Unlock()
+				return wrapped
 			}
-		}
-		if oldQuick != "" && onQuick != nil {
-			if err := reg.Register(oldQuick, onQuick); err == nil {
-				restoredQuick = oldQuick
+			if firstErr == nil {
+				firstErr = wrapped
 			}
+			continue
 		}
-		// Record ONLY the shortcuts that actually re-registered so future saves can recover failures.
-		s.mu.Lock()
-		s.registeredUnified = restoredUnified
-		s.registeredQuick = restoredQuick
-		s.mu.Unlock()
-	}
-
-	if unified != "" && onUnified != nil {
-		if err := reg.Register(unified, onUnified); err != nil {
-			restoreOld()
-			return fmt.Errorf("register Unified Hotkey %q failed (may conflict with another app): %w", unified, err)
-		}
-	}
-	if quick != "" && onQuick != nil {
-		if err := reg.Register(quick, onQuick); err != nil {
-			if unified != "" {
-				_ = reg.Unregister(unified)
-			}
-			restoreOld()
-			return fmt.Errorf("register Quick Check Hotkey %q failed (may conflict with another app): %w", quick, err)
-		}
+		applied[i] = slot.key
 	}
 
 	s.mu.Lock()
-	s.registeredUnified = unified
-	s.registeredQuick = quick
+	s.registeredUnified, s.registeredQuick, s.registeredGround = applied[0], applied[1], applied[2]
 	s.mu.Unlock()
-	return nil
+	return firstErr
 }
 
 func (s *Service) unregisterHotkeysLocked() error {
@@ -848,21 +919,21 @@ func (s *Service) unregisterHotkeysLocked() error {
 	reg := s.hotkeys
 	oldUnified := s.registeredUnified
 	oldQuick := s.registeredQuick
+	oldGround := s.registeredGround
 	s.registeredUnified = ""
 	s.registeredQuick = ""
+	s.registeredGround = ""
 	s.mu.Unlock()
 
 	if reg == nil {
 		return nil
 	}
 	var firstErr error
-	if oldUnified != "" {
-		if err := reg.Unregister(oldUnified); err != nil {
-			firstErr = err
+	for _, key := range []string{oldUnified, oldQuick, oldGround} {
+		if key == "" {
+			continue
 		}
-	}
-	if oldQuick != "" {
-		if err := reg.Unregister(oldQuick); err != nil && firstErr == nil {
+		if err := reg.Unregister(key); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -886,12 +957,19 @@ func (s *Service) SetPaused(paused bool) error {
 	if paused {
 		firstErr = s.unregisterHotkeysLocked()
 	} else if !suspended {
-		if err := s.applyHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey); err != nil {
-			// Roll back paused state so the tray/UI never displays "Active" with zero registered hotkeys.
-			s.mu.Lock()
-			s.paused = prevPaused
-			s.mu.Unlock()
+		if err := s.syncHotkeysLocked(cfg.UnifiedHotkey, cfg.QuickCheckHotkey, cfg.GroundCheckHotkey, false); err != nil {
 			firstErr = err
+			// Only roll back paused state if the required Unified Hotkey itself failed to register;
+			// an external conflict on an optional shortcut (e.g. Ctrl+Shift+D) leaves Ctrl+D active.
+			s.mu.Lock()
+			unifiedMissing := s.hotkeys != nil && cfg.UnifiedHotkey != "" && s.onUnifiedTrigger != nil && s.registeredUnified == ""
+			s.mu.Unlock()
+			if unifiedMissing {
+				_ = s.unregisterHotkeysLocked()
+				s.mu.Lock()
+				s.paused = prevPaused
+				s.mu.Unlock()
+			}
 		}
 	}
 	s.configMu.Unlock()
@@ -931,6 +1009,86 @@ func (s *Service) HandleUnifiedHotkey(ctx context.Context) error {
 // Quick Check Tooltip without ever opening the interactive Gear Check Panel.
 func (s *Service) HandleQuickCheckHotkey(ctx context.Context) error {
 	return s.handleHotkeyCapture(ctx, false)
+}
+
+// HandleGroundCheckHotkey triggers on-demand local OCR around the cursor for currency &
+// league consumable ground labels and renders the valuation in Quick Check Tooltip with
+// an explicit "OCR" badge. Never triggered automatically by Unified Hotkey (ADR 0004).
+func (s *Service) HandleGroundCheckHotkey(ctx context.Context) error {
+	if !s.captureMu.TryLock() {
+		return nil
+	}
+	defer s.captureMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.paused {
+		s.mu.Unlock()
+		return nil
+	}
+	cfg := s.cfg
+	groundOCR := s.groundOCR
+	s.mu.Unlock()
+
+	cursor, err := s.desktop.CursorPos()
+	if err != nil {
+		return fmt.Errorf("read cursor position: %w", err)
+	}
+	mon, err := s.desktop.MonitorAt(cursor)
+	if err != nil {
+		return fmt.Errorf("read monitor info: %w", err)
+	}
+
+	now := s.clock.Now()
+	var (
+		payload TooltipPayload
+		snap    catalog.Snapshot
+	)
+	if s.catalog != nil {
+		snap = s.catalog.Snapshot()
+	}
+
+	switch {
+	case groundOCR == nil:
+		payload = TooltipPayload{
+			Title:       "Ground Check",
+			Subtitle:    "OCR unavailable",
+			SourceBadge: "OCR",
+			Note:        "Ground Check OCR engine is not configured",
+			CapturedAt:  now,
+		}
+	case len(snap.Entries) == 0:
+		payload = TooltipPayload{
+			Title:       "Ground Check",
+			Subtitle:    "Price Catalog empty",
+			SourceBadge: "OCR",
+			Note:        "Price Catalog not synced yet — use Refresh Price Catalog in tray",
+			CapturedAt:  now,
+		}
+	default:
+		match, ocrErr := groundOCR.RecognizeCurrencyAt(ctx, cursor.X, cursor.Y, snap)
+		if ocrErr != nil {
+			if errors.Is(ocrErr, ocr.ErrClosed) || errors.Is(ocrErr, context.Canceled) {
+				return nil
+			}
+			note := "Windows OCR unavailable"
+			if errors.Is(ocrErr, context.DeadlineExceeded) {
+				note = "Ground Check timed out — try again"
+			} else if strings.Contains(strings.ToLower(ocrErr.Error()), "language pack") {
+				note = "Windows OCR unavailable — install English language pack"
+			}
+			payload = TooltipPayload{
+				Title:       "Ground Check",
+				Subtitle:    "OCR error",
+				SourceBadge: "OCR",
+				Note:        note,
+				CapturedAt:  now,
+			}
+		} else {
+			payload = buildGroundCheckPayload(match, snap, cfg, now)
+		}
+	}
+
+	return s.showTooltip(cfg, cursor, mon, payload)
 }
 
 func (s *Service) handleHotkeyCapture(ctx context.Context, allowGearPanel bool) error {
@@ -1004,21 +1162,38 @@ func (s *Service) handleHotkeyCapture(ctx context.Context, allowGearPanel bool) 
 		return restoreErr
 	}
 
+	payload := buildTooltipPayload(parsed, cfg, s.catalog, s.clock.Now())
+	if err := s.showTooltip(cfg, cursor, mon, payload); err != nil {
+		return err
+	}
+	return restoreErr
+}
+
+// showTooltip displays payload in the non-activating, click-through Quick Check Tooltip
+// anchored near cursor and arms the auto-dismiss timer + cursor movement watcher.
+func (s *Service) showTooltip(cfg config.Config, cursor Point, mon MonitorInfo, payload TooltipPayload) error {
+	scale := mon.DPIScale
+	if scale <= 0 {
+		scale = 1.0
+	}
+	offset := Point{
+		X: scalePx(defaultCursorOffsetX, scale),
+		Y: scalePx(defaultCursorOffsetY, scale),
+	}
 	tooltipSize := Size{
 		Width:  scalePx(cfg.TooltipWidth, scale),
 		Height: scalePx(cfg.TooltipHeight, scale),
 	}
 	dismissRadius := scalePx(cfg.TooltipDismissRadiusPx, scale)
 	pos := ClampTooltipPosition(cursor, tooltipSize, mon.WorkArea, offset)
-	payload := buildTooltipPayload(parsed, cfg, s.catalog, s.clock.Now())
 
-	// Step 5: Serialize tooltip visibility updates with HideTooltip/Close to prevent stuck windows.
+	// Serialize tooltip visibility updates with HideTooltip/Close to prevent stuck windows.
 	s.displayMu.Lock()
 	s.mu.Lock()
 	if s.closed || s.paused {
 		s.mu.Unlock()
 		s.displayMu.Unlock()
-		return restoreErr
+		return nil
 	}
 	if s.cancelWatch != nil {
 		s.cancelWatch()
@@ -1059,8 +1234,7 @@ func (s *Service) handleHotkeyCapture(ctx context.Context, allowGearPanel bool) 
 	s.displayMu.Unlock()
 
 	go s.watchAutoDismiss(watchCtx, gen, cursor, time.Duration(cfg.TooltipTimeoutMs)*time.Millisecond, dismissRadius)
-
-	return restoreErr
+	return nil
 }
 
 // openGearPanel hides any active Quick Check Tooltip and opens the interactive Gear Check Panel
@@ -1179,6 +1353,7 @@ func (s *Service) Close() {
 	}
 	wasVisible := s.visible
 	wasGearOpen := s.gearOpen
+	groundOCR := s.groundOCR
 	s.visible = false
 	s.gearOpen = false
 	s.gearPrevHWND = 0
@@ -1192,6 +1367,11 @@ func (s *Service) Close() {
 		_ = s.desktop.HideGearPanel(0)
 	}
 	s.displayMu.Unlock()
+
+	// Close the lazy OCR subprocess outside displayMu so reaping never stalls UI window hiding.
+	if groundOCR != nil {
+		_ = groundOCR.Close()
+	}
 
 	s.wg.Wait()
 }
@@ -1356,20 +1536,24 @@ func buildTooltipPayload(parsed item.Snapshot, cfg config.Config, cat *catalog.S
 	totalFmt := catalog.FormatPrice(res.TotalExalted, rates, cfg.DisplayCurrency)
 	payload.PricePrimary = totalFmt.Primary
 	payload.Currency = totalFmt.Currency
-
-	// Show per-unit breakdown for stacks and equivalent currency conversion where helpful.
-	if res.StackSize > 1 {
-		unitFmt := catalog.FormatPrice(res.UnitExalted, rates, cfg.DisplayCurrency)
-		if totalFmt.Secondary != "" {
-			payload.PriceSecondary = fmt.Sprintf("Unit: %s · ≈ %s", unitFmt.Primary, totalFmt.Secondary)
-		} else {
-			payload.PriceSecondary = fmt.Sprintf("Unit: %s", unitFmt.Primary)
-		}
-	} else if totalFmt.Secondary != "" {
-		payload.PriceSecondary = "≈ " + totalFmt.Secondary
-	}
+	payload.PriceSecondary = formatSecondaryPrice(res.StackSize, res.UnitExalted, totalFmt, rates, cfg.DisplayCurrency)
 
 	return payload
+}
+
+// formatSecondaryPrice renders the per-unit breakdown for stacks and/or cross-currency equivalent.
+func formatSecondaryPrice(stack int, unitExalted float64, totalFmt catalog.FormattedPrice, rates catalog.Rates, displayCurrency string) string {
+	if stack > 1 {
+		unitFmt := catalog.FormatPrice(unitExalted, rates, displayCurrency)
+		if totalFmt.Secondary != "" {
+			return fmt.Sprintf("Unit: %s · ≈ %s", unitFmt.Primary, totalFmt.Secondary)
+		}
+		return fmt.Sprintf("Unit: %s", unitFmt.Primary)
+	}
+	if totalFmt.Secondary != "" {
+		return "≈ " + totalFmt.Secondary
+	}
+	return ""
 }
 
 func formatItemSubtitle(parsed item.Snapshot) string {
@@ -1475,6 +1659,49 @@ func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string
 		out = append(out, f)
 	}
 	return out
+}
+
+// buildGroundCheckPayload formats a Ground Check OCR match into a Quick Check Tooltip payload
+// carrying an explicit "OCR" badge, stack total + unit breakdown, and staleness warning.
+func buildGroundCheckPayload(match ocr.MatchResult, snap catalog.Snapshot, cfg config.Config, now time.Time) TooltipPayload {
+	if !match.Found {
+		return TooltipPayload{
+			Title:       "Ground Check",
+			Subtitle:    "No currency label detected",
+			SourceBadge: "OCR",
+			Note:        "Point directly at a currency or league drop label",
+			CapturedAt:  now,
+		}
+	}
+
+	stack := match.StackSize
+	if stack <= 0 {
+		stack = 1
+	}
+	category := strings.TrimSpace(match.Entry.Category)
+	if category == "" {
+		category = "Currency"
+	}
+	subtitle := category
+	if stack > 1 {
+		subtitle = fmt.Sprintf("%s · Stack x%d", category, stack)
+	}
+
+	unitEx := match.Entry.ExaltedValue
+	totalEx := unitEx * float64(stack)
+	totalFmt := catalog.FormatPrice(totalEx, snap.Rates, cfg.DisplayCurrency)
+
+	return TooltipPayload{
+		Title:          match.Entry.Name,
+		Subtitle:       subtitle,
+		SourceBadge:    "OCR",
+		PricePrimary:   totalFmt.Primary,
+		PriceSecondary: formatSecondaryPrice(stack, unitEx, totalFmt, snap.Rates, cfg.DisplayCurrency),
+		Currency:       totalFmt.Currency,
+		StaleNotice:    formatStaleNotice(snap.UpdatedAt, now, staleThresholdFor(cfg)),
+		Snapshot:       match.RawText,
+		CapturedAt:     now,
+	}
 }
 
 // formatStaleNotice returns a human-readable badge like "Stale price (updated 2h ago)"

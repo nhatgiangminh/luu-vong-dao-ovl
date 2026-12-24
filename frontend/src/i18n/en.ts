@@ -29,6 +29,9 @@ export const enStrings = {
     quickCheckLabel: "Quick Check Shortcut (Optional)",
     quickCheckHelp:
       "Optional dedicated hotkey that always opens Quick Check Tooltip without stealing focus.",
+    groundCheckLabel: "Ground Check Hotkey (OCR, Optional)",
+    groundCheckHelp:
+      "Dedicated on-demand OCR hotkey for currency & league drop labels on the ground (clear to disable).",
     recordButton: "Rebind",
     recordingHint: "Press key combo (Esc to cancel)...",
     clearButton: "Clear",
@@ -81,7 +84,7 @@ export const enStrings = {
     loadFailed: "Failed to load overlay settings.",
     saveFailed: "Failed to save settings.",
     hotkeyConflict:
-      "Unified Hotkey and Quick Check Shortcut cannot use the same key combination.",
+      "Hotkeys cannot share the same key combination.",
     invalidTolerance: "Mod Roll Tolerance must be between 0% and 50%.",
     invalidInterval: "Price Catalog refresh interval must be between 5 and 240 minutes.",
     openTradeBrowserFailed: "Failed to open Trade Browser.",

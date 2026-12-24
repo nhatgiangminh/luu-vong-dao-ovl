@@ -40,8 +40,15 @@ export function QuickCheckTooltip({ bridge }: Props) {
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="truncate text-sm font-semibold tracking-tight text-amber-200">
-            {payload.title}
+          <div className="flex items-center gap-1.5">
+            <div className="truncate text-sm font-semibold tracking-tight text-amber-200">
+              {payload.title}
+            </div>
+            {payload.sourceBadge && (
+              <span className="shrink-0 rounded border border-cyan-400/50 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none tracking-wide text-cyan-200">
+                {payload.sourceBadge}
+              </span>
+            )}
           </div>
           <div className="mt-0.5 truncate text-xs text-zinc-400">
             {payload.subtitle}
