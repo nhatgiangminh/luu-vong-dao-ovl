@@ -44,6 +44,7 @@ type statusPayload struct {
 	DisplayCurrency       string         `json:"displayCurrency"`
 	ModTolerancePercent   float64        `json:"modTolerancePercent"`
 	ModToleranceMode      string         `json:"modToleranceMode"`
+	SmartPreselectMods    bool           `json:"smartPreselectMods"`
 	CatalogRefreshMinutes int            `json:"catalogRefreshMinutes"`
 	CatalogEntries        int            `json:"catalogEntries"`
 	CatalogSource         string         `json:"catalogSource,omitempty"`
@@ -89,6 +90,7 @@ func (b *OverlayBindings) Status() statusPayload {
 		DisplayCurrency:       cfg.DisplayCurrency,
 		ModTolerancePercent:   cfg.ModTolerancePercent,
 		ModToleranceMode:      cfg.ModToleranceMode,
+		SmartPreselectMods:    cfg.SmartPreselectMods,
 		CatalogRefreshMinutes: cfg.CatalogRefreshMinutes,
 		CatalogEntries:        count,
 		CatalogSource:         source,

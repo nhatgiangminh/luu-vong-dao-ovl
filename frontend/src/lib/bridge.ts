@@ -37,6 +37,7 @@ export interface GearModFilter {
   min?: number;
   max?: number;
   checked: boolean;
+  smartDefault?: boolean;
 }
 
 export interface GearCheckPayload {
@@ -75,6 +76,7 @@ export interface OverlayStatus {
   displayCurrency: "auto" | "chaos" | "exalted" | "divine";
   modTolerancePercent: number;
   modToleranceMode: "min" | "symmetric";
+  smartPreselectMods?: boolean;
   catalogRefreshMinutes: number;
   catalogEntries: number;
   catalogSource?: string;
@@ -92,6 +94,7 @@ export interface SettingsUpdate {
   league: string;
   modTolerancePercent: number;
   modToleranceMode: "min" | "symmetric";
+  smartPreselectMods?: boolean;
   displayCurrency: "auto" | "chaos" | "exalted" | "divine";
   catalogRefreshMinutes: number;
 }

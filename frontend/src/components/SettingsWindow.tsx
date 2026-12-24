@@ -19,6 +19,7 @@ interface FormState {
   league: string;
   modTolerancePercent: string;
   modToleranceMode: "min" | "symmetric";
+  smartPreselectMods: boolean;
   displayCurrency: "auto" | "chaos" | "exalted" | "divine";
   catalogRefreshMinutes: string;
 }
@@ -30,6 +31,7 @@ function formFromStatus(status: OverlayStatus): FormState {
     league: status.league,
     modTolerancePercent: String(status.modTolerancePercent),
     modToleranceMode: status.modToleranceMode,
+    smartPreselectMods: status.smartPreselectMods ?? true,
     displayCurrency: status.displayCurrency,
     catalogRefreshMinutes: String(status.catalogRefreshMinutes),
   };
@@ -292,6 +294,7 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
       league: form.league.trim(),
       modTolerancePercent: tolPct,
       modToleranceMode: form.modToleranceMode,
+      smartPreselectMods: form.smartPreselectMods,
       displayCurrency: form.displayCurrency,
       catalogRefreshMinutes: refreshMins,
     };
@@ -628,6 +631,29 @@ export function SettingsWindow({ bridge, strings = enStrings }: Props) {
                     {strings.tolerance.modeSymmetric}
                   </option>
                 </select>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="flex items-start gap-2 text-zinc-200">
+                  <input
+                    id="smart-preselect-mods-checkbox"
+                    aria-label={strings.tolerance.smartPreselectLabel}
+                    type="checkbox"
+                    checked={form.smartPreselectMods}
+                    onChange={(e) =>
+                      patchForm({ smartPreselectMods: e.target.checked })
+                    }
+                    className="mt-0.5 shrink-0 accent-amber-500"
+                  />
+                  <span>
+                    <span className="block font-medium">
+                      {strings.tolerance.smartPreselectLabel}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-zinc-500">
+                      {strings.tolerance.smartPreselectHelp}
+                    </span>
+                  </span>
+                </label>
               </div>
 
               <div className="sm:col-span-2">

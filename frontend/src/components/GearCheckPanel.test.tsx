@@ -238,11 +238,14 @@ describe("GearCheckPanel", () => {
       })
     );
 
-    // Listing Summary renders median, 25th-75th band, Instant Buyout badge, outliers trimmed, and listings with age.
+    // Listing Summary renders median, 25th-75th band, Instant Buyout badge, outliers trimmed, and listings table with iLvl & age.
     expect(screen.getByText("1.25 div")).toBeInTheDocument();
     expect(screen.getByText(/25th–75th: 1.1 div – 1.5 div/)).toBeInTheDocument();
     expect(screen.getByText("Instant Buyout")).toBeInTheDocument();
     expect(screen.getByText(/2 outliers trimmed/)).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "iLvl" })).toBeInTheDocument();
+    expect(screen.getByText("81")).toBeInTheDocument();
+    expect(screen.getByText("82")).toBeInTheDocument();
     expect(screen.getByText("5m ago")).toBeInTheDocument();
     expect(screen.getByText("22m ago")).toBeInTheDocument();
 
@@ -404,5 +407,136 @@ describe("GearCheckPanel", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("supports Smart/All/None native mod presets, minimalist T1/T2/Fractured/Socketed highlighting, and fallback dash for missing listing iLvl", async () => {
+    const fake = createFakeBridge(async () => ({
+      ...defaultSummary,
+      listings: [
+        {
+          pricePrimary: "1.0 div",
+          age: "3m ago",
+          instantBuyout: true,
+          account: "no-ilvl",
+        },
+      ],
+    }));
+    render(<GearCheckPanel bridge={fake.bridge} />);
+
+    act(() => {
+      fake.emitGearUpdate({
+        ...sampleWeaponPayload,
+        nativeMods: [
+          {
+            id: "m-t1",
+            kind: "explicit",
+            affix: "Prefix",
+            tier: 1,
+            text: "35% increased Movement Speed",
+            value: 35,
+            min: 33,
+            checked: true,
+            smartDefault: true,
+          },
+          {
+            id: "m-t2",
+            kind: "explicit",
+            affix: "Prefix",
+            tier: 2,
+            text: "+85 to Maximum Life",
+            value: 85,
+            min: 80,
+            checked: true,
+            smartDefault: true,
+          },
+          {
+            id: "m-frac",
+            kind: "fractured",
+            affix: "Suffix",
+            tier: 2,
+            text: "+42% to Cold Resistance",
+            value: 42,
+            min: 40,
+            checked: true,
+            smartDefault: true,
+          },
+          {
+            id: "m-t5",
+            kind: "explicit",
+            affix: "Suffix",
+            tier: 5,
+            text: "10% increased Light Radius",
+            value: 10,
+            min: 9,
+            checked: false,
+            smartDefault: false,
+          },
+        ],
+      });
+    });
+
+    // Opening with smart-preselected mods must NEVER auto-trigger Trade2 search.
+    expect(fake.searchGear).not.toHaveBeenCalled();
+
+    const t1Check = screen.getByLabelText("35% increased Movement Speed");
+    const t2Check = screen.getByLabelText("+85 to Maximum Life");
+    const fracCheck = screen.getByLabelText("+42% to Cold Resistance");
+    const t5Check = screen.getByLabelText("10% increased Light Radius");
+    const runeCheck = screen.getByLabelText("20% increased Physical Damage");
+
+    expect(t1Check).toBeChecked();
+    expect(t2Check).toBeChecked();
+    expect(fracCheck).toBeChecked();
+    expect(t5Check).not.toBeChecked();
+    expect(runeCheck).not.toBeChecked();
+
+    // Minimalist tier highlighting attributes distinguish T1, T2, Fractured, Socketed, and muted T3+.
+    expect(t1Check.closest("[data-tier-highlight]")).toHaveAttribute(
+      "data-tier-highlight",
+      "t1"
+    );
+    expect(t2Check.closest("[data-tier-highlight]")).toHaveAttribute(
+      "data-tier-highlight",
+      "t2"
+    );
+    expect(fracCheck.closest("[data-tier-highlight]")).toHaveAttribute(
+      "data-tier-highlight",
+      "fractured"
+    );
+    expect(t5Check.closest("[data-tier-highlight]")).toHaveAttribute(
+      "data-tier-highlight",
+      "neutral"
+    );
+    expect(runeCheck.closest("[data-tier-highlight]")).toHaveAttribute(
+      "data-tier-highlight",
+      "socketed"
+    );
+
+    // None -> unchecks all native mods, leaving Socketed untouched.
+    fireEvent.click(screen.getByRole("button", { name: "None" }));
+    expect(t1Check).not.toBeChecked();
+    expect(t2Check).not.toBeChecked();
+    expect(fracCheck).not.toBeChecked();
+    expect(t5Check).not.toBeChecked();
+    expect(runeCheck).not.toBeChecked();
+
+    // All -> checks all native mods, leaving Socketed untouched.
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(t1Check).toBeChecked();
+    expect(t5Check).toBeChecked();
+    expect(runeCheck).not.toBeChecked();
+
+    // Smart -> restores smartDefault flags only.
+    fireEvent.click(screen.getByRole("button", { name: "Smart" }));
+    expect(t1Check).toBeChecked();
+    expect(t2Check).toBeChecked();
+    expect(fracCheck).toBeChecked();
+    expect(t5Check).not.toBeChecked();
+
+    // Missing listing itemLevel renders an em-dash placeholder cleanly.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Search Market" }));
+    });
+    expect(screen.getByText("—")).toBeInTheDocument();
   });
 });
