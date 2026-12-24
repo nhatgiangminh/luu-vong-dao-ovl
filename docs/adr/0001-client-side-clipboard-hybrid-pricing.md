@@ -5,7 +5,7 @@
 ## Considered Options
 
 - **Đọc bộ nhớ RAM / Inject vào DirectX/Vulkan / Bắt gói tin mạng**: Bị loại vì vi phạm trực tiếp ToS của GGG và dẫn đến khóa tài khoản vĩnh viễn.
-- **Auto-OCR quét màn hình liên tục trên mặt đất**: Bị loại vì tốn tài nguyên lớn khi đang combat, rơi vào vùng xám ToS, và không giải quyết được đồ Rare rơi trên đất (mặc định chưa giám định nên không có thông tin mods).
+- **Auto-OCR quét màn hình liên tục trên mặt đất**: Bị loại vì tốn tài nguyên lớn khi đang combat, rơi vào vùng xám ToS, và không giải quyết được đồ Rare rơi trên đất (mặc định chưa giám định nên không có thông tin mods). *(Lưu ý: v1.2 bổ sung **Ground Check** OCR thủ công theo phím nóng riêng ở vùng nhỏ quanh con trỏ chuột — xem ADR 0004).*
 - **Dựng Backend Server riêng để proxy/cache giá và chạy ML định giá đồ Rare**: Bị loại ở v1 vì phát sinh chi phí hạ tầng và độ phức tạp vận hành cho một công cụ miễn phí/mã nguồn mở.
 
 ## Consequences
