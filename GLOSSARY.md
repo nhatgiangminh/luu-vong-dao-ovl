@@ -51,3 +51,23 @@ _Avoid_: Base unit, price unit
 **Trade Session**:
 Phiên đăng nhập hợp lệ của người chơi với hệ thống giao dịch chính thức của Path of Exile 2, được duy trì cục bộ để phục vụ các truy vấn **Gear Check** mà không yêu cầu người chơi trích xuất cookie thủ công.
 _Avoid_: POESESSID, API key, token
+
+**Ground Check**:
+Thao tác tra cứu giá theo yêu cầu đối với nhãn vật phẩm rơi trên mặt đất dưới con trỏ chuột bằng cách đọc chữ trực tiếp từ vùng ảnh cục bộ rồi đối chiếu với **Price Catalog**, kích hoạt qua phím nóng riêng tách biệt với **Quick Check**.
+_Avoid_: Ground scan, auto-OCR, screen watch
+
+**Smart Mod Pre-Selection**:
+Cơ chế tự tích sẵn tối đa 3–4 dòng thuộc tính gốc có giá trị cao nhất khi mở **Gear Check Panel**, nhưng vẫn không tự kích hoạt truy vấn thị trường cho tới khi người chơi chủ động bấm tìm kiếm.
+_Avoid_: Auto-search, auto-filter
+
+**Dynamic Loot Filter**:
+Tệp bộ lọc vật phẩm `.filter` đầu ra cho Path of Exile 2 được sinh tự động bằng cách kết hợp luật tùy biến của người chơi, các tầng **Economy Tier** cập nhật theo **Price Catalog**, và một tệp bộ lọc nền chỉ đọc.
+_Avoid_: Static filter, filter patch
+
+**Economy Tier**:
+Một bậc ngưỡng giá trị có thể cấu hình trong **Dynamic Loot Filter** dùng để ánh xạ các vật phẩm chuẩn hóa từ **Price Catalog** sang trạng thái hiển thị (hiện hoặc ẩn) và phong cách hiển thị/âm thanh tương ứng.
+_Avoid_: Price bucket, loot rank
+
+**Tier Override**:
+Lựa chọn ghim cố định một vật phẩm cụ thể vào một **Economy Tier** do người chơi chỉ định, luôn được ưu tiên và bảo toàn qua mọi lần đồng bộ **Price Catalog** cho tới khi người chơi trả về chế độ tự động.
+_Avoid_: Manual rule hack, hardcoded item
