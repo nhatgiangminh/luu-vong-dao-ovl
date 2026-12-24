@@ -15,6 +15,7 @@ const (
 	fileName   = "config.json"
 
 	DefaultUnifiedHotkey         = "Ctrl+D"
+	DefaultGroundCheckHotkey     = "Ctrl+Shift+D"
 	DefaultLeague                = "Standard"
 	DefaultDisplayCurrency       = "auto"
 	DefaultCatalogRefreshMinutes = 20
@@ -44,6 +45,7 @@ const (
 type Config struct {
 	UnifiedHotkey          string  `json:"unifiedHotkey"`
 	QuickCheckHotkey       string  `json:"quickCheckHotkey,omitempty"`
+	GroundCheckHotkey      string  `json:"groundCheckHotkey"`
 	League                 string  `json:"league"`
 	DisplayCurrency        string  `json:"displayCurrency"`
 	CatalogRefreshMinutes  int     `json:"catalogRefreshMinutes"`
@@ -62,6 +64,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		UnifiedHotkey:          DefaultUnifiedHotkey,
+		GroundCheckHotkey:      DefaultGroundCheckHotkey,
 		League:                 DefaultLeague,
 		DisplayCurrency:        DefaultDisplayCurrency,
 		CatalogRefreshMinutes:  DefaultCatalogRefreshMinutes,
@@ -89,6 +92,13 @@ func (c Config) Normalize() Config {
 	c.QuickCheckHotkey = strings.TrimSpace(c.QuickCheckHotkey)
 	if strings.EqualFold(c.QuickCheckHotkey, c.UnifiedHotkey) {
 		c.QuickCheckHotkey = ""
+	}
+	// Preserve empty GroundCheckHotkey as intentionally disabled; only clear collisions.
+	c.GroundCheckHotkey = strings.TrimSpace(c.GroundCheckHotkey)
+	if c.GroundCheckHotkey != "" &&
+		(strings.EqualFold(c.GroundCheckHotkey, c.UnifiedHotkey) ||
+			(c.QuickCheckHotkey != "" && strings.EqualFold(c.GroundCheckHotkey, c.QuickCheckHotkey))) {
+		c.GroundCheckHotkey = ""
 	}
 	c.League = strings.TrimSpace(c.League)
 	if c.League == "" {

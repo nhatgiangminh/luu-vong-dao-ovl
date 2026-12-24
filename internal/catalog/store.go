@@ -220,6 +220,18 @@ func (s *Service) EntryCount() int {
 	return len(s.byName)
 }
 
+// Snapshot returns a read-only copy of the currently loaded Price Catalog snapshot.
+func (s *Service) Snapshot() Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap := s.snapshot
+	if len(s.snapshot.Entries) > 0 {
+		snap.Entries = make([]Entry, len(s.snapshot.Entries))
+		copy(snap.Entries, s.snapshot.Entries)
+	}
+	return snap
+}
+
 func (s *Service) resetActiveLeague(league string) {
 	s.mu.Lock()
 	s.activeLeague = strings.TrimSpace(league)

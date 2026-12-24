@@ -24,6 +24,7 @@ function createFakeBridge(
         ...initial,
         unifiedHotkey: u.unifiedHotkey,
         quickCheckHotkey: u.quickCheckHotkey,
+        groundCheckHotkey: u.groundCheckHotkey ?? initial.groundCheckHotkey,
         league: u.league,
         modTolerancePercent: u.modTolerancePercent,
         modToleranceMode: u.modToleranceMode,
@@ -82,6 +83,7 @@ const baseStatus: OverlayStatus = {
   paused: false,
   unifiedHotkey: "Ctrl+D",
   quickCheckHotkey: "",
+  groundCheckHotkey: "Ctrl+Shift+D",
   league: "Standard",
   leagues: [
     { id: "Dawn of the Hunt", text: "Dawn of the Hunt", realm: "poe2" },
@@ -167,6 +169,22 @@ describe("SettingsWindow", () => {
       "Alt+F2"
     );
 
+    // Record a custom Ground Check OCR hotkey (Ctrl+Shift+G).
+    await act(async () => {
+      fireEvent.click(rebindButtons[2]);
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, {
+        key: "G",
+        code: "KeyG",
+        ctrlKey: true,
+        shiftKey: true,
+      });
+    });
+    expect(screen.getByLabelText(enStrings.hotkeys.groundCheckLabel)).toHaveValue(
+      "Ctrl+Shift+G"
+    );
+
     // Customize Mod Roll Tolerance (including decimal support), Display Currency, and Catalog Refresh Interval.
     fireEvent.change(screen.getByLabelText(enStrings.tolerance.percentLabel), {
       target: { value: "7.5" },
@@ -197,6 +215,7 @@ describe("SettingsWindow", () => {
     expect(fake.updateSettings).toHaveBeenCalledWith({
       unifiedHotkey: "Ctrl+Shift+1",
       quickCheckHotkey: "Alt+F2",
+      groundCheckHotkey: "Ctrl+Shift+G",
       league: "Dawn of the Hunt",
       modTolerancePercent: 7.5,
       modToleranceMode: "symmetric",
@@ -315,13 +334,32 @@ describe("SettingsWindow", () => {
       fireEvent.click(rebindButtons[1]);
     });
     expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(true);
+    const clearButtons = screen.getAllByRole("button", {
+      name: enStrings.hotkeys.clearButton,
+    });
     await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: enStrings.hotkeys.clearButton })
-      );
+      fireEvent.click(clearButtons[0]);
     });
     expect(screen.getByLabelText(enStrings.hotkeys.quickCheckLabel)).toHaveValue("");
     expect(fake.setHotkeySuspended).toHaveBeenLastCalledWith(false);
+
+    // Setting Ground Check hotkey equal to Unified Hotkey fails locally without calling backend,
+    // and clearing Ground Check hotkey disables it cleanly.
+    fireEvent.change(screen.getByLabelText(enStrings.hotkeys.groundCheckLabel), {
+      target: { value: "Ctrl+D" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: enStrings.actions.save })
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      enStrings.errors.hotkeyConflict
+    );
+    expect(fake.updateSettings).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: enStrings.hotkeys.clearButton })
+    );
+    expect(screen.getByLabelText(enStrings.hotkeys.groundCheckLabel)).toHaveValue("");
 
     // Pick Alt+D -> backend OS conflict error is surfaced cleanly.
     fireEvent.change(screen.getByLabelText(enStrings.hotkeys.unifiedLabel), {
