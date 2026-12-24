@@ -11,6 +11,7 @@
 ## Consequences
 
 - Hỗ trợ 4 nguồn bộ lọc nền chỉ đọc: tự quét `Documents\My Games\Path of Exile 2\OnlineFilters\` (cache local của filter đang Follow trên server GGG) và các `.filter` cục bộ, tải nhanh 1-click 7 mức strictness từ kho chính thức `NeverSinkDev/NeverSink-Filter-for-PoE2`, chọn file `.filter` cục bộ bất kỳ, hoặc mẫu tối giản tích hợp sẵn.
+- Bộ phong cách nhãn mặc định sử dụng bảng màu đặc trưng **Lưu Vong Đạo — "Obsidian & Gold"** có độ tương phản cao trên mọi địa hình map (vàng ròng cho `Divine+`, ngọc bích trên nền hắc diện thạch cho `High`, lam băng cho `Valuable`, bạc khói cho `Standard`, tro mờ mặc định `Hide` cho `Low`), cho phép tùy chỉnh màu nền/chữ/viền, cỡ chữ (`SetFontSize` 18–45), beam, minimap icon, âm thanh và trạng thái `Show`/`Hide` cho từng bậc.
 - Mọi **Tier Override** (ghim cố định một vật phẩm vào **Economy Tier** bất kỳ) và thiết lập ẩn/hiện (`Show`/`Hide`) từng bậc đều sống trong `lootfilter.json` nên được bảo toàn tuyệt đối qua mỗi lần tự động đồng bộ **Price Catalog** và ghi đè lại file `.filter` đầu ra.
 - Đối với vật phẩm Unique dùng chung `BaseType` trên mặt đất, bộ sinh filter luôn phân bậc theo mức giá cao nhất (`MaxExalted`) trong nhóm đó (hoặc bậc cao nhất nếu có item được ghim) để không bao giờ ẩn nhầm Unique giá trị cao.
 - Người chơi chỉ cần chọn file `LuuVongDao_Dynamic.filter` một lần trong PoE2 và bấm Reload trong game bất cứ khi nào muốn áp dụng bảng giá mới nhất.
