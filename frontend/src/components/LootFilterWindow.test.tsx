@@ -1,0 +1,499 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { enStrings } from "../i18n/en";
+import { LootFilterWindow } from "./LootFilterWindow";
+import type {
+  LootFilterConfig,
+  LootFilterState,
+  OverlayBridge,
+  OverlayStatus,
+} from "../lib/bridge";
+
+const defaultObsidianConfig: LootFilterConfig = {
+  enabled: true,
+  autoSync: true,
+  baseSource: {
+    mode: "minimal",
+    neversinkPreset: "2-SEMI-STRICT",
+  },
+  tiers: [
+    {
+      id: "tier_divine",
+      name: "Divine+",
+      minExalted: 100,
+      useDivineThreshold: true,
+      minDivines: 1,
+      visible: true,
+      fontSize: 45,
+      bgColor: { r: 245, g: 198, b: 66, a: 250 },
+      textColor: { r: 15, g: 12, b: 10, a: 255 },
+      borderColor: { r: 255, g: 250, b: 230, a: 255 },
+      beamColor: "Yellow",
+      minimapIcon: { enabled: true, size: 0, color: "Yellow", shape: "Star" },
+      alertSound: { enabled: true, id: 6, volume: 300 },
+    },
+    {
+      id: "tier_high",
+      name: "High",
+      minExalted: 20,
+      useDivineThreshold: false,
+      visible: true,
+      fontSize: 41,
+      bgColor: { r: 7, g: 28, b: 26, a: 245 },
+      textColor: { r: 94, g: 242, b: 200, a: 255 },
+      borderColor: { r: 45, g: 212, b: 191, a: 255 },
+      beamColor: "Cyan",
+      minimapIcon: { enabled: true, size: 0, color: "Cyan", shape: "Diamond" },
+      alertSound: { enabled: true, id: 1, volume: 260 },
+    },
+    {
+      id: "tier_low",
+      name: "Low",
+      minExalted: 0,
+      useDivineThreshold: false,
+      visible: false,
+      fontSize: 28,
+      bgColor: { r: 12, g: 14, b: 18, a: 180 },
+      textColor: { r: 148, g: 163, b: 184, a: 235 },
+      borderColor: { r: 71, g: 85, b: 105, a: 160 },
+      beamColor: "",
+      minimapIcon: { enabled: false, size: 2, color: "Grey", shape: "Circle" },
+      alertSound: { enabled: false, id: 1, volume: 100 },
+    },
+  ],
+  overrides: {},
+  customRules: [],
+};
+
+const sampleInitialState: LootFilterState = {
+  league: "Dawn of the Hunt",
+  catalogCount: 2,
+  exaltedPerDivine: 120,
+  config: defaultObsidianConfig,
+  status: {
+    outputPath:
+      "C:\\Users\\player\\Documents\\My Games\\Path of Exile 2\\LuuVongDao_Dynamic.filter",
+    poe2Dir: "C:\\Users\\player\\Documents\\My Games\\Path of Exile 2",
+    tierCounts: { tier_divine: 1, tier_low: 1 },
+  },
+  discovered: [
+    {
+      name: "GGG_Followed.filter",
+      path: "C:\\Users\\player\\Documents\\My Games\\Path of Exile 2\\OnlineFilters\\GGG_Followed.filter",
+      online: true,
+      sizeBytes: 12000,
+      modTime: "2026-12-25T01:00:00Z",
+    },
+    {
+      name: "MyLocal.filter",
+      path: "C:\\Users\\player\\Documents\\My Games\\Path of Exile 2\\MyLocal.filter",
+      online: false,
+      sizeBytes: 8500,
+      modTime: "2026-12-25T01:00:00Z",
+    },
+  ],
+  neversinkPresets: [
+    {
+      id: "2-SEMI-STRICT",
+      label: "2 — Semi-Strict",
+      fileName: "NeverSink's filter 2 - 2-SEMI-STRICT.filter",
+      cached: false,
+    },
+    {
+      id: "3-STRICT",
+      label: "3 — Strict",
+      fileName: "NeverSink's filter 2 - 3-STRICT.filter",
+      cached: true,
+      cachePath: "C:\\Users\\player\\AppData\\Roaming\\luu-vong-dao-ovl\\filters\\neversink\\3-STRICT.filter",
+    },
+  ],
+  items: [
+    {
+      key: "divine orb",
+      name: "Divine Orb",
+      category: "Currency",
+      isUnique: false,
+      exaltedValue: 120,
+      autoTierId: "tier_divine",
+      effectiveTierId: "tier_divine",
+      pinned: false,
+    },
+    {
+      key: "orb of alchemy",
+      name: "Orb of Alchemy",
+      category: "Currency",
+      isUnique: false,
+      exaltedValue: 0.25,
+      autoTierId: "tier_low",
+      effectiveTierId: "tier_low",
+      pinned: false,
+    },
+  ],
+};
+
+function createFakeBridge(initial: LootFilterState = sampleInitialState) {
+  let onLootFilterUpdate: ((s: LootFilterState) => void) | null = null;
+  let currentState = initial;
+
+  const getLootFilterState = vi.fn(async () => currentState);
+  const saveLootFilterConfig = vi.fn(async (cfg: LootFilterConfig) => {
+    currentState = { ...currentState, config: cfg };
+    return currentState;
+  });
+  const downloadNeverSinkPreset = vi.fn(async (presetID: string) => {
+    currentState = {
+      ...currentState,
+      neversinkPresets: currentState.neversinkPresets.map((p) =>
+        p.id === presetID ? { ...p, cached: true } : p
+      ),
+    };
+    return currentState;
+  });
+  const syncLootFilter = vi.fn(async () => {
+    currentState = {
+      ...currentState,
+      status: {
+        ...currentState.status,
+        lastExportedAt: "2026-12-25T04:10:00Z",
+        lastLeague: currentState.league,
+        lastBaseSource: "NeverSink 2-SEMI-STRICT",
+        lastError: "",
+      },
+    };
+    return currentState;
+  });
+  const resetLootFilterDefaults = vi.fn(async () => {
+    currentState = {
+      ...currentState,
+      config: { ...currentState.config, tiers: defaultObsidianConfig.tiers },
+    };
+    return currentState;
+  });
+  const copyText = vi.fn(async () => {});
+
+  const bridge: OverlayBridge = {
+    onTooltipUpdate: () => () => {},
+    onTooltipHide: () => () => {},
+    onGearUpdate: () => () => {},
+    onGearHide: () => () => {},
+    onStatusUpdate: () => () => {},
+    onLootFilterUpdate(cb) {
+      onLootFilterUpdate = cb;
+      return () => {
+        onLootFilterUpdate = null;
+      };
+    },
+    async getStatus(): Promise<OverlayStatus> {
+      return {
+        paused: false,
+        unifiedHotkey: "Ctrl+D",
+        league: "Dawn of the Hunt",
+        displayCurrency: "auto",
+        modTolerancePercent: 10,
+        modToleranceMode: "min",
+        catalogRefreshMinutes: 20,
+        catalogEntries: 2,
+        configPath: "",
+      };
+    },
+    async closeGearPanel() {},
+    async openTradeBrowser() {},
+    async syncTradeMetadata() {},
+    async refreshCatalog() {},
+    async setHotkeySuspended() {},
+    async updateSettings() {
+      return this.getStatus();
+    },
+    async searchGear() {
+      return {
+        searchId: "",
+        searchUrl: "",
+        league: "Dawn of the Hunt",
+        totalMatches: 0,
+        fetchedCount: 0,
+        trimmedOutliers: 0,
+        instantBuyoutOnly: true,
+        listings: [],
+      };
+    },
+    async openTradeWebURL() {},
+    getLootFilterState,
+    saveLootFilterConfig,
+    downloadNeverSinkPreset,
+    syncLootFilter,
+    resetLootFilterDefaults,
+    copyText,
+  };
+
+  return {
+    bridge,
+    getLootFilterState,
+    saveLootFilterConfig,
+    downloadNeverSinkPreset,
+    syncLootFilter,
+    resetLootFilterDefaults,
+    copyText,
+    emitUpdate: (next: LootFilterState) => onLootFilterUpdate?.(next),
+  };
+}
+
+describe("LootFilterWindow", () => {
+  it("edits Economy Tiers visibility/font/reset, switches Base Filter sources with 1-click NeverSink download, pins/resets Tier Overrides, manages Custom Rules, and exports atomically", async () => {
+    const lf = enStrings.lootFilter;
+    const fake = createFakeBridge();
+    render(<LootFilterWindow bridge={fake.bridge} />);
+
+    // Initial load displays active league, output path, and Obsidian & Gold preview.
+    expect(await screen.findByText("Dawn of the Hunt")).toBeInTheDocument();
+    expect(screen.getByText(lf.tiers.previewTitle)).toBeInTheDocument();
+
+    // Copy output path button copies LuuVongDao_Dynamic.filter path.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: lf.copyPath }));
+    });
+    expect(fake.copyText).toHaveBeenCalledWith(
+      sampleInitialState.status.outputPath
+    );
+
+    // Toggle Low tier from Hide -> Show and type a multi-digit font size ("3" -> "36") without mid-keystroke clamping!
+    const lowVisBtn = screen.getByRole("button", { name: "Low visibility" });
+    expect(lowVisBtn).toHaveTextContent("Hide");
+    fireEvent.click(lowVisBtn);
+    expect(lowVisBtn).toHaveTextContent("Show");
+
+    const fontInput = screen.getByLabelText("Divine+ font size");
+    fireEvent.focus(fontInput);
+    fireEvent.change(fontInput, { target: { value: "" } });
+    expect(fontInput).toHaveValue("");
+    fireEvent.change(fontInput, { target: { value: "3" } });
+    expect(fontInput).toHaveValue("3");
+    fireEvent.change(fontInput, { target: { value: "36" } });
+    fireEvent.blur(fontInput);
+    expect(fontInput).toHaveValue("36");
+
+    // Background update while dirty must NOT wipe unsaved local edits.
+    act(() => {
+      fake.emitUpdate({
+        ...sampleInitialState,
+        catalogCount: 99,
+      });
+    });
+    expect(screen.getByText("99 catalog items")).toBeInTheDocument();
+    expect(fontInput).toHaveValue("36");
+
+    // Switch to Base Filter Source tab -> verify Custom -> Auto-Detected resets stale custom path!
+    fireEvent.click(screen.getByRole("tab", { name: lf.tabs.sources }));
+    expect(screen.getByText(/\[Online \/ GGG Followed\] GGG_Followed\.filter/)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(lf.sources.modeCustom));
+    fireEvent.change(screen.getByLabelText("Custom Base Filter Path"), {
+      target: { value: "D:\\Filters\\custom.filter" },
+    });
+    fireEvent.click(screen.getByLabelText(lf.sources.modeDetected));
+    expect(screen.getByLabelText("Detected Base Filter")).toHaveValue(
+      sampleInitialState.discovered[0].path
+    );
+
+    // Switch to NeverSink preset and trigger 1-click download.
+    fireEvent.click(screen.getByLabelText(lf.sources.modeNeverSink));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: lf.sources.downloadPreset })
+      );
+    });
+    expect(fake.downloadNeverSinkPreset).toHaveBeenCalledWith("2-SEMI-STRICT");
+
+    // Switch to Tier Overrides tab -> search and pin Orb of Alchemy to High, filter Pinned only, then verify.
+    fireEvent.click(screen.getByRole("tab", { name: /Tier Overrides/ }));
+    fireEvent.change(screen.getByLabelText("Search catalog items"), {
+      target: { value: "Alchemy" },
+    });
+    expect(screen.queryByText("Divine Orb")).not.toBeInTheDocument();
+    expect(screen.getByText("Orb of Alchemy")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Tier Override for Orb of Alchemy"), {
+      target: { value: "tier_high" },
+    });
+    fireEvent.change(screen.getByLabelText("Search catalog items"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByLabelText(/Pinned only/));
+    expect(screen.getByText("Orb of Alchemy")).toBeInTheDocument();
+    expect(screen.queryByText("Divine Orb")).not.toBeInTheDocument();
+
+    // Switch to Custom Rules tab -> add 2 rules, reorder Up/Down, delete one, and edit the remaining rule.
+    fireEvent.click(screen.getByRole("tab", { name: /Custom Rules/ }));
+    fireEvent.click(screen.getByRole("button", { name: lf.customRules.addRule }));
+    fireEvent.change(screen.getByLabelText("Custom rule name 1"), {
+      target: { value: "Rule A" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: lf.customRules.addRule }));
+    fireEvent.change(screen.getByLabelText("Custom rule name 2"), {
+      target: { value: "Show High Waystones" },
+    });
+    // Move rule #2 up to position #1, then delete rule #2 ("Rule A").
+    const upButtons = screen.getAllByRole("button", { name: lf.customRules.moveUp });
+    fireEvent.click(upButtons[1]);
+    expect(screen.getByLabelText("Custom rule name 1")).toHaveValue("Show High Waystones");
+    const deleteButtons = screen.getAllByRole("button", { name: lf.customRules.deleteRule });
+    fireEvent.click(deleteButtons[1]);
+    expect(screen.queryByDisplayValue("Rule A")).not.toBeInTheDocument();
+
+    // Clicking Sync & Export Filter auto-saves dirty config first (preserving Pin + Custom Rule + NeverSink),
+    // then calls syncLootFilter and renders the updated export timestamp.
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: lf.syncAndExport })
+      );
+    });
+    expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
+    const savedArg = fake.saveLootFilterConfig.mock.calls[0][0];
+    expect(savedArg.baseSource.mode).toBe("neversink");
+    expect(savedArg.overrides["orb of alchemy"]).toBe("tier_high");
+    expect(savedArg.customRules).toHaveLength(1);
+    expect(savedArg.customRules[0].name).toBe("Show High Waystones");
+    expect(fake.syncLootFilter).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/2026-12-25T04:10:00Z/)).toBeInTheDocument();
+
+    // Resetting Orb of Alchemy to Auto removes the pin cleanly.
+    fireEvent.click(screen.getByRole("tab", { name: /Tier Overrides/ }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset Orb of Alchemy to Auto" })
+    );
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: enStrings.actions.save })
+      );
+    });
+    expect(fake.saveLootFilterConfig.mock.calls[1][0].overrides).toEqual({});
+
+    // Editing only a tier and clicking Reset to Lưu Vong Đạo Default resets tiers AND clears dirty state.
+    fireEvent.click(screen.getByRole("tab", { name: lf.tabs.tiers }));
+    const divineFont = screen.getByLabelText("Divine+ font size");
+    fireEvent.focus(divineFont);
+    fireEvent.change(divineFont, { target: { value: "40" } });
+    fireEvent.blur(divineFont);
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: lf.tiers.resetDefaults })
+      );
+    });
+    expect(fake.resetLootFilterDefaults).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeDisabled();
+  });
+
+  it("exposes orphaned past-league pins for unpinning, shows >200 truncation notice, preserves edits made during async sync, and surfaces sync errors", async () => {
+    const lf = enStrings.lootFilter;
+    const manyItems = Array.from({ length: 215 }, (_, idx) => ({
+      key: `currency-${idx}`,
+      name: `Currency ${idx}`,
+      category: "Currency",
+      isUnique: false,
+      exaltedValue: 100 - idx * 0.2,
+      autoTierId: "tier_high",
+      effectiveTierId: "tier_high",
+      pinned: false,
+    }));
+
+    let rejectSync!: (err: Error) => void;
+    const fake = createFakeBridge({
+      ...sampleInitialState,
+      catalogCount: manyItems.length,
+      config: {
+        ...defaultObsidianConfig,
+        overrides: { "legacy league orb": "tier_divine" },
+      },
+      items: manyItems,
+    });
+    fake.syncLootFilter.mockImplementation(
+      () =>
+        new Promise<LootFilterState>((_, reject) => {
+          rejectSync = reject;
+        })
+    );
+
+    render(<LootFilterWindow bridge={fake.bridge} />);
+    await screen.findByText("Dawn of the Hunt");
+
+    // First-run state with omitted lastExportedAt shows the not-exported guidance cleanly.
+    expect(screen.getByText(lf.notExportedYet)).toBeInTheDocument();
+
+    // Switch to Tier Overrides: >200 items shows truncation note, and Pinned only exposes orphaned pin.
+    fireEvent.click(screen.getByRole("tab", { name: /Tier Overrides \(1\)/ }));
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /Showing 200 of 216 items/i
+    );
+
+    fireEvent.click(screen.getByLabelText(/Pinned only \(1\)/));
+    expect(screen.getByText("legacy league orb")).toBeInTheDocument();
+    expect(screen.getByText("Not in active catalog")).toBeInTheDocument();
+
+    // Start async Sync & Export, then unpin the orphan while sync is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: lf.syncAndExport }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset legacy league orb to Auto" })
+    );
+
+    await act(async () => {
+      rejectSync(new Error("invalid Custom Rule: missing Show"));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /invalid Custom Rule: missing Show/i
+    );
+    // In-flight edit made during sync must remain dirty and intact (orphan stays unpinned).
+    expect(screen.queryByText("legacy league orb")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeEnabled();
+  });
+
+  it("surfaces a missing Auto-Detected filter path and marks dirty when Refresh List resolves to an available file", async () => {
+    const lf = enStrings.lootFilter;
+    const missingPath = "C:\\Users\\Exile\\Documents\\My Games\\Path of Exile 2\\OnlineFilters\\Deleted.filter";
+    const replacementFilter = {
+      name: "Replacement.filter",
+      path: "C:\\Users\\Exile\\Documents\\My Games\\Path of Exile 2\\Replacement.filter",
+      online: false,
+      sizeBytes: 2048,
+      modTime: "2026-12-25T04:05:00Z",
+    };
+
+    const fake = createFakeBridge({
+      ...sampleInitialState,
+      config: {
+        ...defaultObsidianConfig,
+        baseSource: {
+          mode: "detected",
+          path: missingPath,
+          neversinkPreset: "2-SEMI-STRICT",
+        },
+      },
+      discovered: [replacementFilter],
+    });
+
+    render(<LootFilterWindow bridge={fake.bridge} />);
+    await screen.findByText("Dawn of the Hunt");
+
+    fireEvent.click(screen.getByRole("tab", { name: lf.tabs.sources }));
+    const detectedSelect = screen.getByLabelText("Detected Base Filter");
+    // Missing saved path must be shown explicitly instead of silently masking as discovered[0].
+    expect(detectedSelect).toHaveValue(missingPath);
+    expect(screen.getByText(`(Missing) ${missingPath}`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeDisabled();
+
+    // Clicking Refresh List falls back to the discovered file and marks the form dirty so Save/Sync persists it.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: lf.sources.refreshDetected }));
+    });
+    expect(detectedSelect).toHaveValue(replacementFilter.path);
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: lf.syncAndExport }));
+    });
+    expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
+    expect(fake.saveLootFilterConfig.mock.calls[0][0].baseSource.path).toBe(
+      replacementFilter.path
+    );
+    expect(fake.syncLootFilter).toHaveBeenCalledTimes(1);
+  });
+});

@@ -425,6 +425,14 @@ func (s *Service) CatalogStatus() (int, time.Time, string) {
 	return s.catalog.EntryCount(), s.catalog.UpdatedAt(), s.catalog.Source()
 }
 
+// CatalogSnapshot returns a read-only copy of the active league's Price Catalog snapshot.
+func (s *Service) CatalogSnapshot() catalog.Snapshot {
+	if s.catalog == nil {
+		return catalog.Snapshot{}
+	}
+	return s.catalog.Snapshot()
+}
+
 // OpenTradeBrowser opens the embedded WebView2 Trade Browser window on https://www.pathofexile.com/trade2
 // so the user can establish or refresh their Trade Session natively (ADR 0003).
 func (s *Service) OpenTradeBrowser() error {

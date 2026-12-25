@@ -30,11 +30,12 @@ import (
 var frontendAssets embed.FS
 
 const (
-	eventTooltipUpdate = "tooltip:update"
-	eventTooltipHide   = "tooltip:hide"
-	eventGearUpdate    = "gear:update"
-	eventGearHide      = "gear:hide"
-	eventStatusUpdate  = "status:update"
+	eventTooltipUpdate    = "tooltip:update"
+	eventTooltipHide      = "tooltip:hide"
+	eventGearUpdate       = "gear:update"
+	eventGearHide         = "gear:hide"
+	eventStatusUpdate     = "status:update"
+	eventLootFilterUpdate = "lootfilter:update"
 )
 
 type statusPayload struct {
@@ -59,12 +60,26 @@ type statusPayload struct {
 	ConfigPath            string         `json:"configPath"`
 }
 
+type lootFilterStatePayload struct {
+	League           string                        `json:"league"`
+	CatalogCount     int                           `json:"catalogCount"`
+	ExaltedPerDivine float64                       `json:"exaltedPerDivine"`
+	Config           lootfilter.Config             `json:"config"`
+	Status           lootfilter.Status             `json:"status"`
+	Discovered       []lootfilter.DiscoveredFilter `json:"discovered"`
+	NeverSinkPresets []lootfilter.NeverSinkPreset  `json:"neversinkPresets"`
+	Items            []lootfilter.ClassifiedItem   `json:"items"`
+}
+
 // OverlayBindings exposes lightweight state queries and actions to the frontend UI.
 type OverlayBindings struct {
 	appCtx                context.Context
 	svc                   *overlay.Service
+	lootFilter            *lootfilter.Manager
+	lootFilterInitErr     error
 	configPath            string
 	onStatusChanged       func()
+	onLeagueChanged       func()
 	triggerCatalogRefresh func()
 	triggerTradeSync      func()
 }
@@ -118,6 +133,9 @@ func (b *OverlayBindings) UpdateSettings(update overlay.SettingsUpdate) (statusP
 		b.onStatusChanged()
 	}
 	if res.LeagueChanged {
+		if b.onLeagueChanged != nil {
+			b.onLeagueChanged()
+		}
 		if b.triggerCatalogRefresh != nil {
 			b.triggerCatalogRefresh()
 		}
@@ -179,6 +197,139 @@ func (b *OverlayBindings) SearchGear(input trade.GearSearchInput) (trade.Listing
 // OpenTradeWebURL opens the exact Official PoE2 Trade Web search URL in the user's default browser.
 func (b *OverlayBindings) OpenTradeWebURL(rawURL string) error {
 	return b.svc.OpenTradeWebURL(rawURL)
+}
+
+func (b *OverlayBindings) requireLootFilter() (*lootfilter.Manager, error) {
+	if b.lootFilter != nil {
+		return b.lootFilter, nil
+	}
+	if b.lootFilterInitErr != nil {
+		return nil, fmt.Errorf("dynamic loot filter unavailable: %w", b.lootFilterInitErr)
+	}
+	return nil, fmt.Errorf("dynamic loot filter manager is not initialized")
+}
+
+// GetLootFilterState returns the current global Dynamic Loot Filter config, export status,
+// discovered read-only base filters, NeverSink preset cache metadata, and active-league items.
+func (b *OverlayBindings) GetLootFilterState() (lootFilterStatePayload, error) {
+	mgr, err := b.requireLootFilter()
+	if err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	cfg := mgr.Config()
+	snap := b.svc.CatalogSnapshot()
+	league := b.svc.Config().League
+	if strings.TrimSpace(snap.League) == "" {
+		snap.League = league
+	}
+	discovered, _ := mgr.DiscoverSources()
+	if discovered == nil {
+		discovered = []lootfilter.DiscoveredFilter{}
+	}
+	presets := mgr.ListNeverSinkPresets()
+	if presets == nil {
+		presets = []lootfilter.NeverSinkPreset{}
+	}
+	classified := lootfilter.Classify(cfg, snap)
+	items := classified.Items
+	if items == nil {
+		items = []lootfilter.ClassifiedItem{}
+	}
+
+	return lootFilterStatePayload{
+		League:           league,
+		CatalogCount:     len(snap.Entries),
+		ExaltedPerDivine: snap.Rates.ExaltedPerDivine,
+		Config:           cfg,
+		Status:           mgr.Status(),
+		Discovered:       discovered,
+		NeverSinkPresets: presets,
+		Items:            items,
+	}, nil
+}
+
+// SaveLootFilterConfig validates and persists Dynamic Loot Filter settings atomically to lootfilter.json.
+func (b *OverlayBindings) SaveLootFilterConfig(cfg lootfilter.Config) (lootFilterStatePayload, error) {
+	mgr, err := b.requireLootFilter()
+	if err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	if _, err := mgr.SaveConfig(cfg); err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	return b.GetLootFilterState()
+}
+
+// DownloadNeverSinkPreset downloads and caches an official NeverSink PoE2 strictness preset over HTTPS.
+func (b *OverlayBindings) DownloadNeverSinkPreset(presetID string) (lootFilterStatePayload, error) {
+	mgr, err := b.requireLootFilter()
+	if err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	parent := b.appCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+
+	if _, err := mgr.DownloadNeverSinkPreset(ctx, presetID); err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	return b.GetLootFilterState()
+}
+
+// SyncLootFilter compiles and atomically exports LuuVongDao_Dynamic.filter against the active league snapshot.
+func (b *OverlayBindings) SyncLootFilter() (lootFilterStatePayload, error) {
+	mgr, err := b.requireLootFilter()
+	if err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	parent := b.appCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+
+	snap := b.svc.CatalogSnapshot()
+	if strings.TrimSpace(snap.League) == "" {
+		snap.League = b.svc.Config().League
+	}
+	if _, err := mgr.SyncAndExport(ctx, snap); err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	return b.GetLootFilterState()
+}
+
+// ResetLootFilterDefaults restores the 5 Economy Tiers to the signature Obsidian & Gold palette
+// while preserving Base Filter source, Tier Overrides, and Custom Rules.
+func (b *OverlayBindings) ResetLootFilterDefaults() (lootFilterStatePayload, error) {
+	mgr, err := b.requireLootFilter()
+	if err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	if _, err := mgr.ResetDefaultPalette(); err != nil {
+		return lootFilterStatePayload{}, err
+	}
+	return b.GetLootFilterState()
+}
+
+const maxCopyTextBytes = 4096
+
+// CopyText copies a short plain-text string (such as the generated .filter output path)
+// to the Windows clipboard, rejecting empty, NUL-containing, or oversized inputs.
+func (b *OverlayBindings) CopyText(text string) error {
+	if text == "" {
+		return fmt.Errorf("text to copy cannot be empty")
+	}
+	if len(text) > maxCopyTextBytes {
+		return fmt.Errorf("text exceeds maximum clipboard copy length (%d bytes)", maxCopyTextBytes)
+	}
+	if strings.ContainsRune(text, '\x00') {
+		return fmt.Errorf("text contains invalid NUL byte")
+	}
+	return (win32.ClipboardAdapter{}).WriteText(text)
 }
 
 type wailsHotkeyRegistrar struct {
@@ -527,6 +678,42 @@ func main() {
 		}
 		settingsWin.Hide()
 	})
+	// Step 4c: Create the dedicated hidden Dynamic Loot Filter window (opened from System Tray).
+	lootFilterWin := app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:   "loot-filter",
+		Title:  "Lưu Vong Đạo Overlay — Dynamic Loot Filter",
+		Width:  900,
+		Height: 740,
+		Hidden: true,
+		URL:    "/?view=loot-filter",
+	})
+	lootFilterWin.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		e.Cancel()
+		lootFilterWin.Hide()
+	})
+
+	// Serialize Loot Filter UI pushes so concurrent triggers (e.g., catalog refresh
+	// followed immediately by SetOnExported) never deliver a stale pre-export
+	// snapshot after a newer export timestamp or error.
+	var emitLootFilterMu sync.Mutex
+	emitLootFilter := func() {
+		emitLootFilterMu.Lock()
+		defer emitLootFilterMu.Unlock()
+
+		state, err := bindings.GetLootFilterState()
+		if err != nil {
+			return
+		}
+		application.InvokeAsync(func() {
+			// Single-window dispatch only (never app.Event.Emit) so internal paths/config
+			// are never broadcast to the external Trade Browser window.
+			dispatchWindowEvent(lootFilterWin, eventLootFilterUpdate, state)
+		})
+	}
+	bindings.onLeagueChanged = func() {
+		go emitLootFilter()
+	}
+
 	emitStatus := func() {
 		status := bindings.Status()
 		application.InvokeAsync(func() {
@@ -569,18 +756,23 @@ func main() {
 	// Initialize the self-contained Dynamic Loot Filter manager and hook background atomic
 	// filter regeneration into Price Catalog syncs (non-blocking, preserves Tier Overrides).
 	if lfStore, err := lootfilter.NewStore(""); err != nil {
+		bindings.lootFilterInitErr = err
 		log.Printf("init lootfilter store: %v", err)
 	} else if nsDownloader, err := lootfilter.NewNeverSinkDownloader("", nil); err != nil {
+		bindings.lootFilterInitErr = err
 		log.Printf("init neversink downloader: %v", err)
 	} else if lfMgr, err := lootfilter.NewManager(lfStore, nsDownloader, "", "", nil); err != nil {
+		bindings.lootFilterInitErr = err
 		log.Printf("init lootfilter manager: %v", err)
 	} else {
+		bindings.lootFilter = lfMgr
 		lfMgr.SetOnExported(func(st lootfilter.Status) {
 			if st.LastError != "" {
 				log.Printf("dynamic loot filter export failed: %s", st.LastError)
-				return
+			} else {
+				log.Printf("dynamic loot filter exported: path=%q league=%q base=%q", st.OutputPath, st.LastLeague, st.LastBaseSource)
 			}
-			log.Printf("dynamic loot filter exported: path=%q league=%q base=%q", st.OutputPath, st.LastLeague, st.LastBaseSource)
+			go emitLootFilter()
 		})
 		svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
 			lfMgr.OnCatalogRefreshed(ctx, snap)
@@ -696,6 +888,7 @@ func main() {
 				}
 				log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
 				emitStatus()
+				go emitLootFilter()
 			}
 		}()
 	}
@@ -804,6 +997,14 @@ func main() {
 		}
 	})
 
+	trayMenu.Add("Loot Filter...").OnClick(func(*application.Context) {
+		go emitLootFilter()
+		if lootFilterWin.IsMinimised() {
+			lootFilterWin.UnMinimise()
+		}
+		lootFilterWin.Show()
+		lootFilterWin.Focus()
+	})
 	trayMenu.Add("Settings...").OnClick(func(*application.Context) {
 		emitStatus()
 		if settingsWin.IsMinimised() {
@@ -834,6 +1035,7 @@ func main() {
 		}
 		log.Printf("price catalog synced: source=%q league=%q entries=%d", snap.Source, snap.League, len(snap.Entries))
 		emitStatus()
+		go emitLootFilter()
 	})
 
 	if err := app.Run(); err != nil {

@@ -170,12 +170,124 @@ export interface ListingSummary {
   secondaryEstimate?: SecondaryValuation;
 }
 
+export interface LootFilterRGBA {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+export interface LootFilterMinimapIcon {
+  enabled: boolean;
+  size: number;
+  color: string;
+  shape: string;
+}
+
+export interface LootFilterAlertSound {
+  enabled: boolean;
+  id: number;
+  volume: number;
+  customPath?: string;
+}
+
+export interface LootFilterEconomyTier {
+  id: string;
+  name: string;
+  minExalted: number;
+  useDivineThreshold: boolean;
+  minDivines?: number;
+  visible: boolean;
+  fontSize: number;
+  textColor: LootFilterRGBA;
+  borderColor: LootFilterRGBA;
+  bgColor: LootFilterRGBA;
+  beamColor: string;
+  beamTemp?: boolean;
+  minimapIcon: LootFilterMinimapIcon;
+  alertSound: LootFilterAlertSound;
+}
+
+export interface LootFilterBaseSource {
+  mode: "detected" | "neversink" | "custom" | "minimal";
+  path?: string;
+  neversinkPreset?: string;
+}
+
+export interface LootFilterCustomRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  rawBlock: string;
+}
+
+export interface LootFilterConfig {
+  enabled: boolean;
+  autoSync: boolean;
+  baseSource: LootFilterBaseSource;
+  tiers: LootFilterEconomyTier[];
+  overrides: Record<string, string>;
+  customRules: LootFilterCustomRule[];
+}
+
+export interface LootFilterStatus {
+  outputPath: string;
+  poe2Dir: string;
+  lastExportedAt?: string;
+  lastLeague?: string;
+  lastBaseSource?: string;
+  lastError?: string;
+  tierCounts?: Record<string, number>;
+}
+
+export interface DiscoveredFilter {
+  name: string;
+  path: string;
+  online: boolean;
+  sizeBytes: number;
+  modTime: string;
+}
+
+export interface NeverSinkPreset {
+  id: string;
+  label: string;
+  fileName: string;
+  cached: boolean;
+  cachePath?: string;
+  updatedAt?: string;
+}
+
+export interface ClassifiedItem {
+  key: string;
+  name: string;
+  baseType?: string;
+  category: string;
+  isUnique: boolean;
+  exaltedValue: number;
+  autoTierId: string;
+  effectiveTierId: string;
+  pinned: boolean;
+  pinnedTierId?: string;
+}
+
+export interface LootFilterState {
+  league: string;
+  catalogCount: number;
+  exaltedPerDivine: number;
+  config: LootFilterConfig;
+  status: LootFilterStatus;
+  discovered: DiscoveredFilter[];
+  neversinkPresets: NeverSinkPreset[];
+  items: ClassifiedItem[];
+}
+
 export interface OverlayBridge {
   onTooltipUpdate(cb: (payload: TooltipPayload) => void): () => void;
   onTooltipHide(cb: () => void): () => void;
   onGearUpdate(cb: (payload: GearCheckPayload) => void): () => void;
   onGearHide(cb: () => void): () => void;
   onStatusUpdate(cb: (status: OverlayStatus) => void): () => void;
+  onLootFilterUpdate?(cb: (state: LootFilterState) => void): () => void;
   getStatus(): Promise<OverlayStatus>;
   closeGearPanel(restoreFocus: boolean): Promise<void>;
   openTradeBrowser(): Promise<void>;
@@ -185,6 +297,12 @@ export interface OverlayBridge {
   updateSettings(update: SettingsUpdate): Promise<OverlayStatus>;
   searchGear(req: GearSearchRequest): Promise<ListingSummary>;
   openTradeWebURL(url: string): Promise<void>;
+  getLootFilterState?(): Promise<LootFilterState>;
+  saveLootFilterConfig?(cfg: LootFilterConfig): Promise<LootFilterState>;
+  downloadNeverSinkPreset?(presetID: string): Promise<LootFilterState>;
+  syncLootFilter?(): Promise<LootFilterState>;
+  resetLootFilterDefaults?(): Promise<LootFilterState>;
+  copyText?(text: string): Promise<void>;
 }
 
 function unwrapEventData<T>(data: unknown): T | null {
@@ -226,6 +344,14 @@ export function createWailsBridge(): OverlayBridge {
         }
       });
     },
+    onLootFilterUpdate(cb) {
+      return Events.On("lootfilter:update", (ev) => {
+        const state = unwrapEventData<LootFilterState>(ev.data);
+        if (state) {
+          cb(state);
+        }
+      });
+    },
     async getStatus() {
       return Call.ByName("main.OverlayBindings.Status") as Promise<OverlayStatus>;
     },
@@ -258,6 +384,36 @@ export function createWailsBridge(): OverlayBridge {
     },
     async openTradeWebURL(url: string) {
       await Call.ByName("main.OverlayBindings.OpenTradeWebURL", url);
+    },
+    async getLootFilterState() {
+      return Call.ByName(
+        "main.OverlayBindings.GetLootFilterState"
+      ) as Promise<LootFilterState>;
+    },
+    async saveLootFilterConfig(cfg: LootFilterConfig) {
+      return Call.ByName(
+        "main.OverlayBindings.SaveLootFilterConfig",
+        cfg
+      ) as Promise<LootFilterState>;
+    },
+    async downloadNeverSinkPreset(presetID: string) {
+      return Call.ByName(
+        "main.OverlayBindings.DownloadNeverSinkPreset",
+        presetID
+      ) as Promise<LootFilterState>;
+    },
+    async syncLootFilter() {
+      return Call.ByName(
+        "main.OverlayBindings.SyncLootFilter"
+      ) as Promise<LootFilterState>;
+    },
+    async resetLootFilterDefaults() {
+      return Call.ByName(
+        "main.OverlayBindings.ResetLootFilterDefaults"
+      ) as Promise<LootFilterState>;
+    },
+    async copyText(text: string) {
+      await Call.ByName("main.OverlayBindings.CopyText", text);
     },
   };
 }
