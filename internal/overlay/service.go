@@ -231,6 +231,11 @@ type Service struct {
 	registeredQuick      string
 	registeredGround     string
 	groundOCR            *ocr.Engine
+	catalogSyncHook      func(context.Context, catalog.Snapshot)
+	hookRunning          bool
+	hookPending          bool
+	hookSnap             catalog.Snapshot
+	cancelHook           context.CancelFunc
 	syncResetCh          chan struct{}
 	generation           uint64
 	cancelWatch          context.CancelFunc
@@ -328,12 +333,88 @@ func (s *Service) IsGearPanelOpen() bool {
 	return s.gearOpen
 }
 
-// RefreshCatalog fetches and persists the latest Price Catalog for the active league.
+// RefreshCatalog fetches and persists the latest Price Catalog for the active league
+// and notifies any registered non-blocking background hook (e.g. Dynamic Loot Filter auto-sync).
 func (s *Service) RefreshCatalog(ctx context.Context) (catalog.Snapshot, error) {
 	if s.catalog == nil {
 		return catalog.Snapshot{}, fmt.Errorf("price catalog is not configured")
 	}
-	return s.catalog.Refresh(ctx, s.Config().League)
+	targetLeague := s.Config().League
+	snap, err := s.catalog.Refresh(ctx, targetLeague)
+	// Only notify background hooks if the league did not change while this HTTP fetch was in flight.
+	if err == nil && strings.EqualFold(targetLeague, s.Config().League) {
+		s.notifyCatalogSynced(snap)
+	}
+	return snap, err
+}
+
+// SetCatalogSyncHook wires an asynchronous background callback invoked whenever the active
+// Price Catalog updates (startup, periodic sync, manual refresh, or cached league switch).
+// Overlapping updates are coalesced so only the latest snapshot is exported without blocking hotkeys.
+func (s *Service) SetCatalogSyncHook(fn func(context.Context, catalog.Snapshot)) {
+	s.mu.Lock()
+	s.catalogSyncHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyCatalogSynced(snap catalog.Snapshot) {
+	if len(snap.Entries) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed || s.catalogSyncHook == nil {
+		s.mu.Unlock()
+		return
+	}
+	// Reject stale-league snapshots atomically under s.mu so an in-flight refresh from a
+	// previous league can never overwrite the active league's Dynamic Loot Filter.
+	if snap.League != "" && !strings.EqualFold(strings.TrimSpace(snap.League), strings.TrimSpace(s.cfg.League)) {
+		s.mu.Unlock()
+		return
+	}
+	s.hookSnap = snap
+	s.hookPending = true
+	if s.hookRunning {
+		s.mu.Unlock()
+		return
+	}
+	s.hookRunning = true
+	hookCtx, cancel := context.WithCancel(context.Background())
+	s.cancelHook = cancel
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		for {
+			s.mu.Lock()
+			if s.closed || !s.hookPending || s.catalogSyncHook == nil {
+				s.hookRunning = false
+				s.hookPending = false
+				if s.cancelHook != nil {
+					s.cancelHook()
+					s.cancelHook = nil
+				}
+				s.mu.Unlock()
+				return
+			}
+			nextSnap := s.hookSnap
+			s.hookPending = false
+			fn := s.catalogSyncHook
+			activeLeague := s.cfg.League
+			s.mu.Unlock()
+
+			// Skip queued snapshots whose league became stale before the worker popped them.
+			if nextSnap.League != "" && !strings.EqualFold(strings.TrimSpace(nextSnap.League), strings.TrimSpace(activeLeague)) {
+				continue
+			}
+
+			callCtx, callCancel := context.WithTimeout(hookCtx, 30*time.Second)
+			fn(callCtx, nextSnap)
+			callCancel()
+		}
+	}()
 }
 
 // CatalogStatus reports the loaded entry count, last update timestamp, and upstream source.
@@ -569,9 +650,17 @@ func (s *Service) StartCatalogSync(parentCtx context.Context, onRefreshed func(c
 
 		// Trigger an immediate sync on startup if no catalog is loaded or the cached snapshot
 		// is already older than the refresh interval (preventing false stale badges after restarts).
+		// When the startup cache is already fresh — or an offline startup refresh fails while a
+		// cached snapshot is loaded in RAM — still notify background hooks (e.g. loot filter).
 		count, updatedAt, _ := s.CatalogStatus()
 		if count == 0 || isCatalogStale(updatedAt, s.clock.Now(), interval) {
-			s.runPeriodicRefresh(syncCtx, onRefreshed)
+			if !s.runPeriodicRefresh(syncCtx, onRefreshed) {
+				if snap := s.catalog.Snapshot(); len(snap.Entries) > 0 {
+					s.notifyCatalogSynced(snap)
+				}
+			}
+		} else if snap := s.catalog.Snapshot(); len(snap.Entries) > 0 {
+			s.notifyCatalogSynced(snap)
 		}
 
 		ticker := s.clock.NewTicker(interval)
@@ -598,7 +687,7 @@ func (s *Service) StartCatalogSync(parentCtx context.Context, onRefreshed func(c
 	}()
 }
 
-func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catalog.Snapshot, error)) {
+func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catalog.Snapshot, error)) bool {
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -606,6 +695,7 @@ func (s *Service) runPeriodicRefresh(ctx context.Context, onRefreshed func(catal
 	if onRefreshed != nil {
 		onRefreshed(snap, err)
 	}
+	return err == nil
 }
 
 // SetGroundOCR attaches the optional on-demand Ground Check OCR engine.
@@ -813,13 +903,20 @@ func (s *Service) UpdateSettings(update SettingsUpdate) (SettingsUpdateResult, e
 		return SettingsUpdateResult{}, fmt.Errorf("save settings: %w", err)
 	}
 
+	leagueChanged := !strings.EqualFold(prevCfg.League, nextCfg.League)
 	s.mu.Lock()
 	s.cfg = nextCfg
+	if leagueChanged {
+		// Drop any pending hook snapshot belonging to the old league atomically with the league switch.
+		s.hookPending = false
+	}
 	s.mu.Unlock()
 
-	leagueChanged := !strings.EqualFold(prevCfg.League, nextCfg.League)
 	if leagueChanged && s.catalog != nil {
 		_ = s.catalog.LoadCached(nextCfg.League)
+		if snap := s.catalog.Snapshot(); len(snap.Entries) > 0 {
+			s.notifyCatalogSynced(snap)
+		}
 	}
 
 	if prevCfg.CatalogRefreshMinutes != nextCfg.CatalogRefreshMinutes {
@@ -1350,6 +1447,10 @@ func (s *Service) Close() {
 	if s.cancelSync != nil {
 		s.cancelSync()
 		s.cancelSync = nil
+	}
+	if s.cancelHook != nil {
+		s.cancelHook()
+		s.cancelHook = nil
 	}
 	wasVisible := s.visible
 	wasGearOpen := s.gearOpen
