@@ -2,6 +2,7 @@ package lootfilter
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -246,6 +247,22 @@ func TestManager_AllFourSourcesAndAutoSyncPreservesOverrides(t *testing.T) {
 	}
 
 	snap := sampleLootCatalog()
+
+	// 0. Zero-time Status.LastExportedAt and NeverSinkPreset.UpdatedAt must be omitted in JSON (never 0001-01-01).
+	rawStatus, err := json.Marshal(mgr.Status())
+	if err != nil {
+		t.Fatalf("marshal zero status: %v", err)
+	}
+	if strings.Contains(string(rawStatus), "lastExportedAt") || strings.Contains(string(rawStatus), "0001-01-01") {
+		t.Fatalf("expected zero LastExportedAt omitted from JSON, got %s", string(rawStatus))
+	}
+	rawPresets, err := json.Marshal(mgr.ListNeverSinkPresets())
+	if err != nil {
+		t.Fatalf("marshal uncached presets: %v", err)
+	}
+	if strings.Contains(string(rawPresets), "updatedAt") || strings.Contains(string(rawPresets), "0001-01-01") {
+		t.Fatalf("expected zero preset UpdatedAt omitted from JSON, got %s", string(rawPresets))
+	}
 
 	// 1. Default config has Enabled=false -> OnCatalogRefreshed must NOT write any output file yet.
 	mgr.OnCatalogRefreshed(context.Background(), snap)

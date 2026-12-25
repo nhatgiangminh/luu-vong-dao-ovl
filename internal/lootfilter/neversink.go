@@ -30,7 +30,7 @@ type NeverSinkPreset struct {
 	FileName  string    `json:"fileName"`
 	Cached    bool      `json:"cached"`
 	CachePath string    `json:"cachePath,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitzero"`
 }
 
 // Ordered allowlist matching the exact filenames in github.com/NeverSinkDev/NeverSink-Filter-for-PoE2 (main).

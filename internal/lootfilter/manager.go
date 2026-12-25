@@ -16,7 +16,7 @@ import (
 type Status struct {
 	OutputPath     string         `json:"outputPath"`
 	PoE2Dir        string         `json:"poe2Dir"`
-	LastExportedAt time.Time      `json:"lastExportedAt,omitempty"`
+	LastExportedAt time.Time      `json:"lastExportedAt,omitzero"`
 	LastLeague     string         `json:"lastLeague,omitempty"`
 	LastBaseSource string         `json:"lastBaseSource,omitempty"`
 	LastError      string         `json:"lastError,omitempty"`
