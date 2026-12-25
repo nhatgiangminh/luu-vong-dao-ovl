@@ -1,0 +1,411 @@
+package lootfilter
+
+import (
+	"math"
+	"strings"
+
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
+)
+
+const (
+	ConfigFileName = "lootfilter.json"
+	OutputFileName = "LuuVongDao_Dynamic.filter"
+
+	// Path of Exile 2 .filter directive bounds.
+	MinFontSize    = 18
+	MaxFontSize    = 45
+	MinMinimapSize = 0
+	MaxMinimapSize = 2
+	MinAlertID     = 1
+	MaxAlertID     = 16
+	MinAlertVolume = 0
+	MaxAlertVolume = 300
+
+	// Canonical Economy Tier identifiers (ordered highest -> lowest priority).
+	TierDivine   = "tier_divine"
+	TierHigh     = "tier_high"
+	TierValuable = "tier_valuable"
+	TierStandard = "tier_standard"
+	TierLow      = "tier_low"
+
+	// Supported read-only Base Filter source modes (ADR 0005).
+	BaseModeDetected  = "detected"
+	BaseModeNeverSink = "neversink"
+	BaseModeCustom    = "custom"
+	BaseModeMinimal   = "minimal"
+
+	DefaultNeverSinkPreset = "2-SEMI-STRICT"
+)
+
+var (
+	// Valid PoE2 PlayEffect and MinimapIcon color tokens.
+	validFilterColors = map[string]string{
+		"red":    "Red",
+		"green":  "Green",
+		"blue":   "Blue",
+		"brown":  "Brown",
+		"white":  "White",
+		"yellow": "Yellow",
+		"cyan":   "Cyan",
+		"grey":   "Grey",
+		"orange": "Orange",
+		"pink":   "Pink",
+		"purple": "Purple",
+	}
+
+	// Valid PoE2 MinimapIcon shape tokens.
+	validMinimapShapes = map[string]string{
+		"circle":          "Circle",
+		"diamond":         "Diamond",
+		"hexagon":         "Hexagon",
+		"square":          "Square",
+		"star":            "Star",
+		"triangle":        "Triangle",
+		"cross":           "Cross",
+		"moon":            "Moon",
+		"raindrop":        "Raindrop",
+		"kite":            "Kite",
+		"pentagon":        "Pentagon",
+		"upsidedownhouse": "UpsideDownHouse",
+	}
+)
+
+// RGBA stores a PoE2 .filter color with channels clamped to [0, 255].
+type RGBA struct {
+	R int `json:"r"`
+	G int `json:"g"`
+	B int `json:"b"`
+	A int `json:"a"`
+}
+
+// Clamp restricts all four color channels into the valid PoE2 [0, 255] range.
+func (c RGBA) Clamp() RGBA {
+	return RGBA{
+		R: clampInt(c.R, 0, 255),
+		G: clampInt(c.G, 0, 255),
+		B: clampInt(c.B, 0, 255),
+		A: clampInt(c.A, 0, 255),
+	}
+}
+
+// MinimapIcon configures the PoE2 MinimapIcon directive for an Economy Tier.
+type MinimapIcon struct {
+	Enabled bool   `json:"enabled"`
+	Size    int    `json:"size"`
+	Color   string `json:"color"`
+	Shape   string `json:"shape"`
+}
+
+// AlertSound configures the PoE2 PlayAlertSound or CustomAlertSound directive.
+type AlertSound struct {
+	Enabled    bool   `json:"enabled"`
+	ID         int    `json:"id"`
+	Volume     int    `json:"volume"`
+	CustomPath string `json:"customPath,omitempty"`
+}
+
+// EconomyTier defines one price threshold bucket, Show/Hide visibility, and label styling.
+type EconomyTier struct {
+	ID                 string      `json:"id"`
+	Name               string      `json:"name"`
+	MinExalted         float64     `json:"minExalted"`
+	UseDivineThreshold bool        `json:"useDivineThreshold"`
+	MinDivines         float64     `json:"minDivines,omitempty"`
+	Visible            bool        `json:"visible"`
+	FontSize           int         `json:"fontSize"`
+	TextColor          RGBA        `json:"textColor"`
+	BorderColor        RGBA        `json:"borderColor"`
+	BgColor            RGBA        `json:"bgColor"`
+	BeamColor          string      `json:"beamColor"`
+	BeamTemp           bool        `json:"beamTemp,omitempty"`
+	MinimapIcon        MinimapIcon `json:"minimapIcon"`
+	AlertSound         AlertSound  `json:"alertSound"`
+}
+
+// EffectiveMinExalted returns this tier's threshold converted into Exalted Orbs using active league rates.
+// When UseDivineThreshold is set and ExaltedPerDivine is unavailable (<= 0, NaN, or Inf), falls back to MinExalted.
+func (t EconomyTier) EffectiveMinExalted(rates catalog.Rates) float64 {
+	if t.UseDivineThreshold {
+		divs := t.MinDivines
+		if math.IsNaN(divs) || math.IsInf(divs, 0) || divs <= 0 {
+			divs = 1
+		}
+		if !math.IsNaN(rates.ExaltedPerDivine) && !math.IsInf(rates.ExaltedPerDivine, 0) && rates.ExaltedPerDivine > 0 {
+			return divs * rates.ExaltedPerDivine
+		}
+	}
+	if t.MinExalted < 0 || math.IsNaN(t.MinExalted) || math.IsInf(t.MinExalted, 0) {
+		return 0
+	}
+	return t.MinExalted
+}
+
+// BaseSourceConfig records which read-only Base Filter source is appended below Economy Tiers.
+type BaseSourceConfig struct {
+	Mode            string `json:"mode"`
+	Path            string `json:"path,omitempty"`
+	NeverSinkPreset string `json:"neversinkPreset,omitempty"`
+}
+
+// CustomRule holds a top-priority user-defined PoE2 .filter rule block.
+type CustomRule struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Enabled  bool   `json:"enabled"`
+	RawBlock string `json:"rawBlock"`
+}
+
+// Config holds the user's global Dynamic Loot Filter configuration persisted in lootfilter.json.
+// Settings and Tier Overrides are shared across leagues while item prices track the active league.
+type Config struct {
+	Enabled     bool              `json:"enabled"`
+	AutoSync    bool              `json:"autoSync"`
+	BaseSource  BaseSourceConfig  `json:"baseSource"`
+	Tiers       []EconomyTier     `json:"tiers"`
+	Overrides   map[string]string `json:"overrides"`
+	CustomRules []CustomRule      `json:"customRules"`
+}
+
+// DefaultPalette returns the signature "Lưu Vong Đạo — Obsidian & Gold" 5-tier palette
+// designed for WCAG AAA contrast across dark, fiery, and bright PoE2 map biomes.
+func DefaultPalette() []EconomyTier {
+	return []EconomyTier{
+		{
+			ID:                 TierDivine,
+			Name:               "Divine+",
+			MinExalted:         100,
+			UseDivineThreshold: true,
+			MinDivines:         1,
+			Visible:            true,
+			FontSize:           45,
+			BgColor:            RGBA{R: 245, G: 198, B: 66, A: 250},
+			TextColor:          RGBA{R: 15, G: 12, B: 10, A: 255},
+			BorderColor:        RGBA{R: 255, G: 250, B: 230, A: 255},
+			BeamColor:          "Yellow",
+			MinimapIcon:        MinimapIcon{Enabled: true, Size: 0, Color: "Yellow", Shape: "Star"},
+			AlertSound:         AlertSound{Enabled: true, ID: 6, Volume: 300},
+		},
+		{
+			ID:          TierHigh,
+			Name:        "High",
+			MinExalted:  20,
+			Visible:     true,
+			FontSize:    41,
+			BgColor:     RGBA{R: 7, G: 28, B: 26, A: 245},
+			TextColor:   RGBA{R: 94, G: 242, B: 200, A: 255},
+			BorderColor: RGBA{R: 45, G: 212, B: 191, A: 255},
+			BeamColor:   "Cyan",
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 0, Color: "Cyan", Shape: "Diamond"},
+			AlertSound:  AlertSound{Enabled: true, ID: 1, Volume: 260},
+		},
+		{
+			ID:          TierValuable,
+			Name:        "Valuable",
+			MinExalted:  5,
+			Visible:     true,
+			FontSize:    37,
+			BgColor:     RGBA{R: 12, G: 20, B: 38, A: 240},
+			TextColor:   RGBA{R: 125, G: 211, B: 252, A: 255},
+			BorderColor: RGBA{R: 56, G: 189, B: 248, A: 255},
+			BeamColor:   "Blue",
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 1, Color: "Blue", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: true, ID: 2, Volume: 200},
+		},
+		{
+			ID:          TierStandard,
+			Name:        "Standard",
+			MinExalted:  1,
+			Visible:     true,
+			FontSize:    33,
+			BgColor:     RGBA{R: 18, G: 20, B: 26, A: 225},
+			TextColor:   RGBA{R: 226, G: 232, B: 240, A: 255},
+			BorderColor: RGBA{R: 180, G: 154, B: 114, A: 215},
+			BeamColor:   "",
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 2, Color: "White", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 150},
+		},
+		{
+			ID:          TierLow,
+			Name:        "Low",
+			MinExalted:  0,
+			Visible:     false, // Default Hide (< 1 ex); still readable when holding Alt.
+			FontSize:    28,
+			BgColor:     RGBA{R: 12, G: 14, B: 18, A: 180},
+			TextColor:   RGBA{R: 148, G: 163, B: 184, A: 235},
+			BorderColor: RGBA{R: 71, G: 85, B: 105, A: 160},
+			BeamColor:   "",
+			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
+		},
+	}
+}
+
+// DefaultConfig returns a safe initial configuration using the Obsidian & Gold palette.
+func DefaultConfig() Config {
+	return Config{
+		Enabled:  false,
+		AutoSync: true,
+		BaseSource: BaseSourceConfig{
+			Mode:            BaseModeMinimal,
+			NeverSinkPreset: DefaultNeverSinkPreset,
+		},
+		Tiers:       DefaultPalette(),
+		Overrides:   make(map[string]string),
+		CustomRules: []CustomRule{},
+	}
+}
+
+// Normalize clamps all numeric fields, validates PoE2 color/shape tokens to prevent
+// invalid directive injection, and drops dangling Tier Overrides.
+func (c Config) Normalize() Config {
+	// Step 1: Validate base filter source configuration.
+	switch strings.ToLower(strings.TrimSpace(c.BaseSource.Mode)) {
+	case BaseModeDetected, BaseModeNeverSink, BaseModeCustom, BaseModeMinimal:
+		c.BaseSource.Mode = strings.ToLower(strings.TrimSpace(c.BaseSource.Mode))
+	default:
+		c.BaseSource.Mode = BaseModeMinimal
+	}
+	c.BaseSource.Path = strings.TrimSpace(c.BaseSource.Path)
+	c.BaseSource.NeverSinkPreset = strings.TrimSpace(c.BaseSource.NeverSinkPreset)
+	if c.BaseSource.NeverSinkPreset == "" {
+		c.BaseSource.NeverSinkPreset = DefaultNeverSinkPreset
+	}
+
+	// Step 2: Normalize Economy Tiers (falling back to the 5 default tiers if empty).
+	if len(c.Tiers) == 0 {
+		c.Tiers = DefaultPalette()
+	} else {
+		cleaned := make([]EconomyTier, 0, len(c.Tiers))
+		seenIDs := make(map[string]struct{}, len(c.Tiers))
+		for _, t := range c.Tiers {
+			t = normalizeTier(t)
+			if t.ID == "" {
+				continue
+			}
+			if _, dup := seenIDs[t.ID]; dup {
+				continue
+			}
+			seenIDs[t.ID] = struct{}{}
+			cleaned = append(cleaned, t)
+		}
+		if len(cleaned) == 0 {
+			c.Tiers = DefaultPalette()
+		} else {
+			c.Tiers = cleaned
+		}
+	}
+
+	validTierIDs := make(map[string]struct{}, len(c.Tiers))
+	for _, t := range c.Tiers {
+		validTierIDs[t.ID] = struct{}{}
+	}
+
+	// Step 3: Normalize Fixed-Pin Tier Overrides (keys lowercased, dangling tier IDs dropped).
+	normOverrides := make(map[string]string, len(c.Overrides))
+	for rawKey, rawTierID := range c.Overrides {
+		key := NormalizeItemKey(rawKey)
+		tid := strings.TrimSpace(rawTierID)
+		if key == "" {
+			continue
+		}
+		if _, ok := validTierIDs[tid]; !ok {
+			continue
+		}
+		normOverrides[key] = tid
+	}
+	c.Overrides = normOverrides
+
+	// Step 4: Normalize user Custom Rules (preserving order, stripping BOM/CR/nulls).
+	if c.CustomRules == nil {
+		c.CustomRules = []CustomRule{}
+	} else {
+		normRules := make([]CustomRule, 0, len(c.CustomRules))
+		for _, r := range c.CustomRules {
+			r.ID = strings.TrimSpace(r.ID)
+			r.Name = strings.TrimSpace(r.Name)
+			r.RawBlock = cleanFilterText(r.RawBlock)
+			normRules = append(normRules, r)
+		}
+		c.CustomRules = normRules
+	}
+
+	return c
+}
+
+// NormalizeItemKey canonicalizes an item or BaseType name for case-insensitive Tier Override lookups.
+func NormalizeItemKey(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func normalizeTier(t EconomyTier) EconomyTier {
+	t.ID = strings.TrimSpace(t.ID)
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Name == "" {
+		t.Name = t.ID
+	}
+	if math.IsNaN(t.MinExalted) || math.IsInf(t.MinExalted, 0) || t.MinExalted < 0 {
+		t.MinExalted = 0
+	}
+	if math.IsNaN(t.MinDivines) || math.IsInf(t.MinDivines, 0) || t.MinDivines < 0 {
+		t.MinDivines = 0
+	}
+	if t.UseDivineThreshold && t.MinDivines == 0 {
+		t.MinDivines = 1
+	}
+
+	t.FontSize = clampInt(t.FontSize, MinFontSize, MaxFontSize)
+	t.TextColor = t.TextColor.Clamp()
+	t.BorderColor = t.BorderColor.Clamp()
+	t.BgColor = t.BgColor.Clamp()
+
+	// Validate PoE2 beam & minimap tokens against the strict allowlist.
+	t.BeamColor = canonicalColor(t.BeamColor)
+	t.MinimapIcon.Size = clampInt(t.MinimapIcon.Size, MinMinimapSize, MaxMinimapSize)
+	if c := canonicalColor(t.MinimapIcon.Color); c != "" {
+		t.MinimapIcon.Color = c
+	} else {
+		t.MinimapIcon.Color = "White"
+	}
+	if s := canonicalShape(t.MinimapIcon.Shape); s != "" {
+		t.MinimapIcon.Shape = s
+	} else {
+		t.MinimapIcon.Shape = "Circle"
+	}
+
+	t.AlertSound.ID = clampInt(t.AlertSound.ID, MinAlertID, MaxAlertID)
+	t.AlertSound.Volume = clampInt(t.AlertSound.Volume, MinAlertVolume, MaxAlertVolume)
+	t.AlertSound.CustomPath = sanitizeSingleLine(t.AlertSound.CustomPath)
+	return t
+}
+
+func canonicalColor(raw string) string {
+	return validFilterColors[strings.ToLower(strings.TrimSpace(raw))]
+}
+
+func canonicalShape(raw string) string {
+	return validMinimapShapes[strings.ToLower(strings.TrimSpace(raw))]
+}
+
+var (
+	singleLineSanitizer = strings.NewReplacer("\r", "", "\n", "", "\x00", "", "\"", "")
+	filterTextCleaner   = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\x00", "")
+)
+
+func sanitizeSingleLine(s string) string {
+	return singleLineSanitizer.Replace(strings.TrimSpace(s))
+}
+
+func cleanFilterText(s string) string {
+	s = strings.TrimPrefix(s, "\uFEFF")
+	return filterTextCleaner.Replace(s)
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
