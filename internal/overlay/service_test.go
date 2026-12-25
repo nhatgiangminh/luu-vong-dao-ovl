@@ -3671,3 +3671,294 @@ func TestGroundCheckHotkeyFlowOCRBadgeIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("expected Service.Close() to close attached ground OCR recognizer")
 	}
 }
+
+type leagueSwitchingProvider struct {
+	mu      sync.Mutex
+	byKey   map[string]catalog.Snapshot
+	blockCh chan struct{}
+	started chan string
+}
+
+func (p *leagueSwitchingProvider) Fetch(ctx context.Context, league string) (catalog.Snapshot, error) {
+	if p.started != nil {
+		select {
+		case p.started <- league:
+		default:
+		}
+	}
+	if p.blockCh != nil {
+		select {
+		case <-p.blockCh:
+		case <-ctx.Done():
+			return catalog.Snapshot{}, ctx.Err()
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if snap, ok := p.byKey[league]; ok {
+		return snap, nil
+	}
+	return catalog.Snapshot{}, errors.New("offline")
+}
+
+func TestCatalogSyncHook_TriggersOnRefreshLeagueSwitchStartupCoalescesAndCancelsOnClose(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	clk := newFakeClock()
+	stdSnap := catalog.Snapshot{
+		League: "Standard",
+		Source: "poe.ninja",
+		Rates:  catalog.Rates{ExaltedPerDivine: 120},
+		Entries: []catalog.Entry{
+			{Name: "Divine Orb", Category: "Currency", ExaltedValue: 120},
+		},
+	}
+	dawnSnap := catalog.Snapshot{
+		League: "Dawn of the Hunt",
+		Source: "poe.ninja",
+		Rates:  catalog.Rates{ExaltedPerDivine: 150},
+		Entries: []catalog.Entry{
+			{Name: "Divine Orb", Category: "Currency", ExaltedValue: 150},
+		},
+	}
+	provider := &leagueSwitchingProvider{
+		byKey: map[string]catalog.Snapshot{
+			"Standard":         stdSnap,
+			"Dawn of the Hunt": dawnSnap,
+		},
+	}
+	priceCatalog := catalog.NewService(dir, provider, clk.Now)
+	// Pre-populate Dawn of the Hunt on disk so switching leagues loads cached entries immediately.
+	if _, err := priceCatalog.Refresh(context.Background(), "Dawn of the Hunt"); err != nil {
+		t.Fatalf("seed Dawn cache: %v", err)
+	}
+	if _, err := priceCatalog.Refresh(context.Background(), "Standard"); err != nil {
+		t.Fatalf("seed Standard cache: %v", err)
+	}
+
+	cb := &fakeClipboard{}
+	desktop := newFakeDesktop(overlay.Point{X: 200, Y: 200}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+	svc, err := overlay.NewService(store, cb, desktop, clk, priceCatalog, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Step 1: Startup with fresh cached catalog fires the sync hook cleanly via StartCatalogSync.
+	hookCh := make(chan catalog.Snapshot, 8)
+	svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+		hookCh <- snap
+	})
+	syncCtx, cancelSync := context.WithCancel(context.Background())
+	defer cancelSync()
+	svc.StartCatalogSync(syncCtx, nil)
+
+	select {
+	case got := <-hookCh:
+		if got.League != "Standard" || len(got.Entries) != 1 {
+			t.Fatalf("expected fresh-cache startup hook for Standard, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for fresh-cache startup catalog sync hook")
+	}
+
+	// Step 2: Switching leagues via UpdateSettings notifies hook immediately from cached new league.
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+D",
+		League:                "Dawn of the Hunt",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err != nil {
+		t.Fatalf("UpdateSettings switch league: %v", err)
+	}
+	select {
+	case got := <-hookCh:
+		if got.League != "Dawn of the Hunt" {
+			t.Fatalf("expected league-switch hook for Dawn of the Hunt, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for league-switch catalog sync hook")
+	}
+
+	// Step 3: Verify coalescing — while hook #1 blocks on releaseHook, two rapid RefreshCatalog
+	// calls with updated rates coalesce so only the latest snapshot runs once after releaseHook closes.
+	hook1Started := make(chan struct{}, 1)
+	releaseHook1 := make(chan struct{})
+	coalescedCh := make(chan catalog.Snapshot, 4)
+	var hookCalls atomic.Int32
+	svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+		n := hookCalls.Add(1)
+		if n == 1 {
+			hook1Started <- struct{}{}
+			select {
+			case <-releaseHook1:
+			case <-ctx.Done():
+			}
+			return
+		}
+		coalescedCh <- snap
+	})
+
+	start := time.Now()
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog #1: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("RefreshCatalog blocked on slow catalog sync hook (%v)", time.Since(start))
+	}
+	select {
+	case <-hook1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("slow hook #1 did not start")
+	}
+
+	// Queue two updates while hook #1 is busy: 160 ex then 175 ex -> only latest (175 ex) should run once.
+	provider.mu.Lock()
+	dawnSnap.Rates.ExaltedPerDivine = 160
+	provider.byKey["Dawn of the Hunt"] = dawnSnap
+	provider.mu.Unlock()
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog #2: %v", err)
+	}
+	provider.mu.Lock()
+	dawnSnap.Rates.ExaltedPerDivine = 175
+	provider.byKey["Dawn of the Hunt"] = dawnSnap
+	provider.mu.Unlock()
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog #3: %v", err)
+	}
+
+	close(releaseHook1)
+	select {
+	case got := <-coalescedCh:
+		if got.Rates.ExaltedPerDivine != 175 {
+			t.Fatalf("expected coalesced hook to receive latest rate 175, got %v", got.Rates.ExaltedPerDivine)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for coalesced hook")
+	}
+	if hookCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 hook invocations (initial + 1 coalesced), got %d", hookCalls.Load())
+	}
+
+	// Step 4: Stale in-flight refresh for old league must NOT invoke hook after switching to uncached league.
+	staleCh := make(chan catalog.Snapshot, 2)
+	svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+		staleCh <- snap
+	})
+	provider.mu.Lock()
+	provider.blockCh = make(chan struct{})
+	provider.started = make(chan string, 2)
+	provider.mu.Unlock()
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := svc.RefreshCatalog(context.Background())
+		refreshDone <- err
+	}()
+	select {
+	case lg := <-provider.started:
+		if lg != "Dawn of the Hunt" {
+			t.Fatalf("expected in-flight refresh for Dawn of the Hunt, got %q", lg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("in-flight refresh did not start")
+	}
+
+	// Switch to uncached "Hardcore" while Dawn refresh is still blocked, then unblock Dawn refresh.
+	if _, err := svc.UpdateSettings(overlay.SettingsUpdate{
+		UnifiedHotkey:         "Ctrl+D",
+		League:                "Hardcore",
+		ModTolerancePercent:   10,
+		ModToleranceMode:      "min",
+		DisplayCurrency:       "auto",
+		CatalogRefreshMinutes: 20,
+	}); err != nil {
+		t.Fatalf("UpdateSettings to Hardcore: %v", err)
+	}
+	close(provider.blockCh)
+	if err := <-refreshDone; err != nil {
+		t.Fatalf("in-flight Dawn refresh failed: %v", err)
+	}
+	select {
+	case leaked := <-staleCh:
+		t.Fatalf("stale-league refresh leaked into catalog sync hook: %+v", leaked)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Step 5: Slow hook cancels cleanly on Service.Close().
+	provider.mu.Lock()
+	provider.blockCh = nil
+	provider.started = nil
+	provider.byKey["Hardcore"] = catalog.Snapshot{
+		League:  "Hardcore",
+		Source:  "poe.ninja",
+		Rates:   catalog.Rates{ExaltedPerDivine: 100},
+		Entries: []catalog.Entry{{Name: "Divine Orb", Category: "Currency", ExaltedValue: 100}},
+	}
+	provider.mu.Unlock()
+
+	hookEntered := make(chan struct{}, 1)
+	hookCanceled := make(chan struct{}, 1)
+	svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+		hookEntered <- struct{}{}
+		<-ctx.Done()
+		hookCanceled <- struct{}{}
+	})
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("RefreshCatalog Hardcore: %v", err)
+	}
+	select {
+	case <-hookEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("slow Hardcore hook did not start")
+	}
+	svc.Close()
+	select {
+	case <-hookCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected Service.Close() to cancel slow catalog sync hook")
+	}
+
+	// Step 6: Offline stale-cache startup fallback still triggers hook with cached RAM snapshot.
+	offlineDir := t.TempDir()
+	offlineStore, err := config.NewStore(offlineDir)
+	if err != nil {
+		t.Fatalf("NewStore offline: %v", err)
+	}
+	offlineClk := newFakeClock()
+	seedCat := catalog.NewService(offlineDir, staticGroundCatalogProvider{snap: stdSnap}, offlineClk.Now)
+	if _, err := seedCat.Refresh(context.Background(), "Standard"); err != nil {
+		t.Fatalf("seed offline cache: %v", err)
+	}
+	// Advance clock past refresh interval so StartCatalogSync attempts a startup refresh and fails offline.
+	offlineClk.Advance(2 * time.Hour)
+	failingProvider := &leagueSwitchingProvider{byKey: map[string]catalog.Snapshot{}}
+	offlineCat := catalog.NewService(offlineDir, failingProvider, offlineClk.Now)
+	offlineSvc, err := overlay.NewService(offlineStore, cb, desktop, offlineClk, offlineCat, nil)
+	if err != nil {
+		t.Fatalf("NewService offline: %v", err)
+	}
+	defer offlineSvc.Close()
+
+	offlineHookCh := make(chan catalog.Snapshot, 2)
+	offlineSvc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+		offlineHookCh <- snap
+	})
+	offSyncCtx, offCancel := context.WithCancel(context.Background())
+	defer offCancel()
+	offlineSvc.StartCatalogSync(offSyncCtx, nil)
+	select {
+	case got := <-offlineHookCh:
+		if got.League != "Standard" || len(got.Entries) != 1 {
+			t.Fatalf("unexpected offline fallback startup hook snapshot: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected offline stale-cache startup fallback to trigger catalog sync hook")
+	}
+}

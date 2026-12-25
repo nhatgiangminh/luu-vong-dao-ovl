@@ -17,6 +17,7 @@ import (
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/assets"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/config"
+	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/lootfilter"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/ocr"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/overlay"
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/trade"
@@ -564,6 +565,27 @@ func main() {
 	// Attach the lazy pure-Go Win32 GDI + Windows.Media.Ocr Ground Check engine (0 MB RAM until invoked;
 	// shut down cleanly when svc.Close() runs on app exit).
 	svc.SetGroundOCR(ocr.NewEngine(win32.ScreenCapturer{}, ocr.NewWinRTRecognizer()))
+
+	// Initialize the self-contained Dynamic Loot Filter manager and hook background atomic
+	// filter regeneration into Price Catalog syncs (non-blocking, preserves Tier Overrides).
+	if lfStore, err := lootfilter.NewStore(""); err != nil {
+		log.Printf("init lootfilter store: %v", err)
+	} else if nsDownloader, err := lootfilter.NewNeverSinkDownloader("", nil); err != nil {
+		log.Printf("init neversink downloader: %v", err)
+	} else if lfMgr, err := lootfilter.NewManager(lfStore, nsDownloader, "", "", nil); err != nil {
+		log.Printf("init lootfilter manager: %v", err)
+	} else {
+		lfMgr.SetOnExported(func(st lootfilter.Status) {
+			if st.LastError != "" {
+				log.Printf("dynamic loot filter export failed: %s", st.LastError)
+				return
+			}
+			log.Printf("dynamic loot filter exported: path=%q league=%q base=%q", st.OutputPath, st.LastLeague, st.LastBaseSource)
+		})
+		svc.SetCatalogSyncHook(func(ctx context.Context, snap catalog.Snapshot) {
+			lfMgr.OnCatalogRefreshed(ctx, snap)
+		})
+	}
 
 	// Wire OS global shortcut registration into overlay.Service so live rebinding from
 	// Settings and Pause/Resume stay synchronized with the active hotkeys.
