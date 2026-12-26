@@ -77,9 +77,31 @@ while ($true) {
       try {
         $ocrRes = Await-WinRT ($engine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
         $lines = @()
+        $boxes = @()
         foreach ($l in $ocrRes.Lines) {
           if ($null -ne $l -and -not [string]::IsNullOrWhiteSpace($l.Text)) {
-            $lines += [string]$l.Text
+            $txt = [string]$l.Text
+            $lines += $txt
+            $hasBox = $false
+            $minX = [double]::PositiveInfinity
+            $minY = [double]::PositiveInfinity
+            $maxX = [double]::NegativeInfinity
+            $maxY = [double]::NegativeInfinity
+            foreach ($w in $l.Words) {
+              if ($null -ne $w) {
+                $r = $w.BoundingRect
+                if ($r.X -lt $minX) { $minX = [double]$r.X }
+                if ($r.Y -lt $minY) { $minY = [double]$r.Y }
+                if (($r.X + $r.Width) -gt $maxX) { $maxX = [double]($r.X + $r.Width) }
+                if (($r.Y + $r.Height) -gt $maxY) { $maxY = [double]($r.Y + $r.Height) }
+                $hasBox = $true
+              }
+            }
+            if ($hasBox) {
+              $boxes += @{ text = $txt; x = $minX; y = $minY; w = ($maxX - $minX); h = ($maxY - $minY); hasBox = $true }
+            } else {
+              $boxes += @{ text = $txt; hasBox = $false }
+            }
           }
         }
       } finally {
@@ -89,7 +111,7 @@ while ($true) {
       $ras.Dispose()
     }
 
-    $resp = ConvertTo-Json -Compress -InputObject @{ lines = @($lines); err = '' }
+    $resp = ConvertTo-Json -Compress -InputObject @{ lines = @($lines); boxes = @($boxes); err = '' }
     [Console]::Out.WriteLine($resp)
     [Console]::Out.Flush()
   } catch {

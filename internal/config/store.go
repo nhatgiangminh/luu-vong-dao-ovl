@@ -18,7 +18,7 @@ const (
 	DefaultGroundCheckHotkey     = "Ctrl+Shift+D"
 	DefaultLeague                = "Standard"
 	DefaultDisplayCurrency       = "auto"
-	DefaultCatalogRefreshMinutes = 20
+	DefaultCatalogRefreshMinutes = 60
 	DefaultModTolerancePercent   = 10.0
 	DefaultModToleranceMode      = "min"
 	DefaultSmartPreselectMods    = true

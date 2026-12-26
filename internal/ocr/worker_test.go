@@ -303,3 +303,35 @@ func TestEngine_RecognizeCurrencyFromImage_SkipsWorkerOnEmptyCatalog(t *testing.
 		t.Fatalf("expected 0 OCR calls when Price Catalog is empty, got %d", rec.calls)
 	}
 }
+
+type recordingCapturer struct {
+	img                  image.Image
+	gotX, gotY, gotW, gotH int
+}
+
+func (c *recordingCapturer) CaptureAround(x, y, width, height int) (image.Image, error) {
+	c.gotX, c.gotY, c.gotW, c.gotH = x, y, width, height
+	return c.img, nil
+}
+
+func TestEngine_RecognizeCurrencyAtWithScaleAndMissDiagnostic(t *testing.T) {
+	cap := &recordingCapturer{img: tinyImage()}
+	rec := &sequenceRecognizer{
+		responses: [][]string{
+			{"BREACH TABLET"},
+			{"BREACH TABLET"},
+		},
+	}
+	eng := NewEngine(cap, rec)
+
+	res, err := eng.RecognizeCurrencyAtWithScale(context.Background(), 1200, 700, 1.5, sampleCatalog())
+	if err != nil {
+		t.Fatalf("RecognizeCurrencyAtWithScale failed: %v", err)
+	}
+	if cap.gotW != 840 || cap.gotH != 210 {
+		t.Fatalf("expected 1.5x DPI-scaled capture 840x210, got %dx%d", cap.gotW, cap.gotH)
+	}
+	if res.Found || res.DiagnosticText != "BREACH TABLET" {
+		t.Fatalf("expected miss with DiagnosticText=%q, got %+v", "BREACH TABLET", res)
+	}
+}

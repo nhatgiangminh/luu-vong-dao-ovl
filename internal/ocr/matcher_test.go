@@ -1,6 +1,7 @@
 package ocr
 
 import (
+	"image"
 	"testing"
 
 	"github.com/nhatgiangminh/luu-vong-dao-ovl/internal/catalog"
@@ -28,7 +29,15 @@ func sampleCatalog() catalog.Snapshot {
 			{Name: "Omen of Whittling", Category: "Ritual", ExaltedValue: 260},
 			{Name: "Flesh Catalyst", Category: "Breach", ExaltedValue: 0.8},
 			{Name: "Distilled Isolation", Category: "Delirium", ExaltedValue: 45},
+			{Name: "Uruk's Smelting", Category: "LineageSupportGems", ExaltedValue: 25},
+			{Name: "Bat Idol", Category: "Idols", ExaltedValue: 12},
+			{Name: "Ancient Collarbone", Category: "Abyss", ExaltedValue: 40},
+			{Name: "Adaptive Alloy", Category: "Verisium", ExaltedValue: 15},
+			{Name: "Bloodvial of Eldra", Category: "Forgemarks", ExaltedValue: 30},
+			{Name: "Orb of Transmutation", Category: "Currency", ExaltedValue: 0.05},
 			// Must be strictly excluded from Ground Check OCR:
+			{Name: "Breach Tablet", BaseType: "Breach Tablet", Category: "PrecursorTablets", ExaltedValue: 8},
+			{Name: "Irradiated Tablet", Category: "PrecursorTablets", ExaltedValue: 15},
 			{Name: "Headhunter", BaseType: "Heavy Belt", Category: "UniqueAccessories", ExaltedValue: 4800},
 			{Name: "Astramentis", BaseType: "Stellar Amulet", Category: "UniqueAccessories", ExaltedValue: 9500},
 			{Name: "Uncut Skill Gem (Level 20)", Category: "UncutGems", ExaltedValue: 180},
@@ -69,6 +78,12 @@ func TestIsGroundCheckEligible(t *testing.T) {
 		{Name: "Soul Core of Azcapa", Category: "SoulCores", ExaltedValue: 95},
 		{Name: "Omen of Whittling", Category: "Ritual", ExaltedValue: 260},
 		{Name: "Distilled Isolation", Category: "Delirium", ExaltedValue: 45},
+		{Name: "Uruk's Smelting", Category: "LineageSupportGems", ExaltedValue: 25},
+		{Name: "Bat Idol", Category: "Idols", ExaltedValue: 12},
+		{Name: "Blazing Flux", Category: "Expedition", ExaltedValue: 10},
+		{Name: "Ancient Collarbone", Category: "Abyss", ExaltedValue: 40},
+		{Name: "Adaptive Alloy", Category: "Verisium", ExaltedValue: 15},
+		{Name: "Bloodvial of Eldra", Category: "Forgemarks", ExaltedValue: 30},
 		{Name: "Future League Orb", Category: "EventCurrency", ExaltedValue: 10},
 	}
 	for _, e := range eligible {
@@ -78,9 +93,13 @@ func TestIsGroundCheckEligible(t *testing.T) {
 	}
 
 	excluded := []catalog.Entry{
+		{Name: "Breach Tablet", BaseType: "Breach Tablet", Category: "PrecursorTablets", ExaltedValue: 8},
+		{Name: "Irradiated Tablet", Category: "PrecursorTablets", ExaltedValue: 15},
+		{Name: "Waystone (Tier 15)", Category: "Waystones", ExaltedValue: 5},
 		{Name: "Headhunter", BaseType: "Heavy Belt", Category: "UniqueAccessories", ExaltedValue: 4800},
 		{Name: "Unique No Base", Category: "UniqueWeapons", ExaltedValue: 50},
 		{Name: "Uncut Skill Gem (Level 20)", Category: "UncutGems", ExaltedValue: 180},
+		{Name: "Thaumaturgic Flux (Level 15)", Category: "Expedition", ExaltedValue: 4},
 		{Name: "Rare Body", Category: "Armour", ExaltedValue: 10},
 		{Name: "Zero Price Orb", Category: "Currency", ExaltedValue: 0},
 	}
@@ -172,6 +191,56 @@ func TestMatchCurrency(t *testing.T) {
 		res := MatchCurrency([]string{"Essence of Dire"}, tieSnap)
 		if res.Found {
 			t.Fatalf("expected ambiguous tie to be rejected, got %+v", res)
+		}
+	})
+
+	t.Run("matches Lineage Support Gem and strips vertical loot filter border artifacts", func(t *testing.T) {
+		for _, raw := range []string{"URUK’S SMELTING", "I URUK'S SMELTING I", "l EXALTED ORB 1", "[3x EXALTED ORB]"} {
+			res := MatchCurrency([]string{raw}, snap)
+			if !res.Found {
+				t.Errorf("expected match for %q, got miss", raw)
+			}
+		}
+		// Precursor Tablets must remain excluded even when present in Price Catalog.
+		for _, raw := range []string{"BREACH TABLET", "IRRADIATED TABLET"} {
+			if res := MatchCurrency([]string{raw}, snap); res.Found {
+				t.Errorf("expected tablet %q to be excluded from Ground Check OCR, got %+v", raw, res)
+			}
+		}
+	})
+
+	t.Run("token-window substring match recovers item and stack inside noisy HUD line", func(t *testing.T) {
+		res := MatchCurrency([]string{"WAYPOINT URUK'S SMELTING"}, snap)
+		if !res.Found || res.Entry.Name != "Uruk's Smelting" {
+			t.Fatalf("expected Uruk's Smelting via token window, got %+v", res)
+		}
+		resStack := MatchCurrency([]string{"GOLD 3x EXALTED ORB"}, snap)
+		if !resStack.Found || resStack.Entry.Name != "Exalted Orb" || resStack.StackSize != 3 {
+			t.Fatalf("expected 3x Exalted Orb via token window, got %+v", resStack)
+		}
+	})
+
+	t.Run("cursor-center BoundingRect priority wins over distant loot label", func(t *testing.T) {
+		bounds := image.Rect(0, 0, 1120, 280) // 2x upscaled 560x140 capture, center at (560, 140)
+		positioned := []RecognizedLine{
+			{Text: "ORB OF TRANSMUTATION", X: 300, Y: 10, Width: 400, Height: 28, HasBox: true},
+			{Text: "DIVINE ORB", X: 420, Y: 126, Width: 280, Height: 28, HasBox: true},
+			{Text: "CHAOS ORB", X: 420, Y: 235, Width: 260, Height: 28, HasBox: true},
+		}
+		res := MatchCurrencyPositioned(positioned, bounds, snap)
+		if !res.Found || res.Entry.Name != "Divine Orb" {
+			t.Fatalf("expected center-most Divine Orb to win, got %+v", res)
+		}
+
+		// Vertically adjacent split-line stack ("3x" directly above "EXALTED ORB") still pairs cleanly.
+		splitStack := []RecognizedLine{
+			{Text: "ORB OF TRANSMUTATION", X: 300, Y: 10, Width: 400, Height: 28, HasBox: true},
+			{Text: "3x", X: 520, Y: 112, Width: 60, Height: 24, HasBox: true},
+			{Text: "EXALTED ORB", X: 420, Y: 140, Width: 280, Height: 28, HasBox: true},
+		}
+		resSplit := MatchCurrencyPositioned(splitStack, bounds, snap)
+		if !resSplit.Found || resSplit.Entry.Name != "Exalted Orb" || resSplit.StackSize != 3 {
+			t.Fatalf("expected vertically adjacent 3x Exalted Orb to pair, got %+v", resSplit)
 		}
 	})
 }

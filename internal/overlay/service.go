@@ -1170,7 +1170,7 @@ func (s *Service) HandleGroundCheckHotkey(ctx context.Context) error {
 			CapturedAt:  now,
 		}
 	default:
-		match, ocrErr := groundOCR.RecognizeCurrencyAt(ctx, cursor.X, cursor.Y, snap)
+		match, ocrErr := groundOCR.RecognizeCurrencyAtWithScale(ctx, cursor.X, cursor.Y, mon.DPIScale, snap)
 		if ocrErr != nil {
 			if errors.Is(ocrErr, ocr.ErrClosed) || errors.Is(ocrErr, context.Canceled) {
 				return nil
@@ -1774,11 +1774,15 @@ func buildGearModFilters(mods []item.Modifier, gearGroup item.GearGroup, itemCla
 // carrying an explicit "OCR" badge, stack total + unit breakdown, and staleness warning.
 func buildGroundCheckPayload(match ocr.MatchResult, snap catalog.Snapshot, cfg config.Config, now time.Time) TooltipPayload {
 	if !match.Found {
+		note := "No text detected near cursor"
+		if diag := strings.TrimSpace(match.DiagnosticText); diag != "" {
+			note = fmt.Sprintf("OCR read: %q — not in eligible catalog", diag)
+		}
 		return TooltipPayload{
 			Title:       "Ground Check",
 			Subtitle:    "No currency label detected",
 			SourceBadge: "OCR",
-			Note:        "Point directly at a currency or league drop label",
+			Note:        note,
 			CapturedAt:  now,
 		}
 	}

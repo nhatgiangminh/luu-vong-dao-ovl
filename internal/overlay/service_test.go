@@ -1761,9 +1761,9 @@ func TestStartCatalogSyncRunsImmediatelyWhenCacheEmptyOrStale(t *testing.T) {
 		t.Fatal("timed out waiting for immediate startup sync on empty cache")
 	}
 
-	// Case 2: Restart with a 45-minute-old cache (overdue for 20m refresh, before 1h stale threshold)
+	// Case 2: Restart with a 65-minute-old cache (overdue for 60m default refresh)
 	// triggers an immediate startup sync so users do not see false stale warnings shortly after launch.
-	clk.Advance(45 * time.Minute)
+	clk.Advance(65 * time.Minute)
 	reloadedCatalog := catalog.NewService(dataDir, catalog.NewPoeNinjaClient(srv.Client(), srv.URL), clk.Now)
 	svc2, err := overlay.NewService(store, cb, desktop, clk, reloadedCatalog, nil)
 	if err != nil {
@@ -4170,5 +4170,122 @@ func TestQuickCheckNormalTabletAndNewPoE2StandardizedCategories(t *testing.T) {
 		if desktop.lastGearShow().payload.GearGroup != string(item.GearGroupPrecursorTablet) {
 			t.Fatalf("expected GearGroup Precursor Tablet, got %q", desktop.lastGearShow().payload.GearGroup)
 		}
+	}
+}
+
+type fakePositionedRecognizer struct {
+	lines []ocr.RecognizedLine
+}
+
+func (f *fakePositionedRecognizer) Recognize(_ context.Context, _ image.Image) ([]string, error) {
+	out := make([]string, 0, len(f.lines))
+	for _, l := range f.lines {
+		out = append(out, l.Text)
+	}
+	return out, nil
+}
+
+func (f *fakePositionedRecognizer) RecognizePositioned(_ context.Context, _ image.Image) ([]ocr.RecognizedLine, error) {
+	return f.lines, nil
+}
+
+func (f *fakePositionedRecognizer) Close() error { return nil }
+
+type recordingGroundCapturer struct {
+	img        image.Image
+	lastWidth  int
+	lastHeight int
+}
+
+func (c *recordingGroundCapturer) CaptureAround(_, _, width, height int) (image.Image, error) {
+	c.lastWidth, c.lastHeight = width, height
+	return c.img, nil
+}
+
+func TestGroundCheckDPIScaleCenterPriorityLineageGemAndMissDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	if cfg := store.Path(); cfg == "" {
+		t.Fatal("expected config path")
+	}
+	loadedCfg, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load default config failed: %v", err)
+	}
+	if loadedCfg.CatalogRefreshMinutes != 60 {
+		t.Fatalf("expected default CatalogRefreshMinutes=60, got %d", loadedCfg.CatalogRefreshMinutes)
+	}
+
+	snap := catalog.Snapshot{
+		League: "Standard",
+		Source: "poe.ninja",
+		Rates:  catalog.Rates{ExaltedPerDivine: 100, ExaltedPerChaos: 2},
+		Entries: []catalog.Entry{
+			{Name: "Orb of Transmutation", Category: "Currency", ExaltedValue: 0.05},
+			{Name: "Uruk's Smelting", Category: "LineageSupportGems", ExaltedValue: 25},
+			{Name: "Breach Tablet", BaseType: "Breach Tablet", Category: "PrecursorTablets", ExaltedValue: 8},
+		},
+	}
+	cat := catalog.NewService(dir, staticGroundCatalogProvider{snap: snap}, nil)
+	if _, err := cat.Refresh(context.Background(), "Standard"); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+
+	crop := image.NewRGBA(image.Rect(0, 0, 560, 140))
+	for y := 0; y < 140; y++ {
+		for x := 0; x < 560; x++ {
+			crop.Set(x, y, color.RGBA{R: 20, G: 20, B: 20, A: 255})
+		}
+	}
+	capturer := &recordingGroundCapturer{img: crop}
+	rec := &fakePositionedRecognizer{
+		lines: []ocr.RecognizedLine{
+			{Text: "ORB OF TRANSMUTATION", X: 300, Y: 10, Width: 400, Height: 28, HasBox: true},
+			{Text: "I URUK'S SMELTING I", X: 360, Y: 126, Width: 400, Height: 28, HasBox: true},
+		},
+	}
+
+	desktop := newFakeDesktop(overlay.Point{X: 1200, Y: 700}, overlay.Rect{Right: 2560, Bottom: 1440})
+	desktop.dpiScale = 1.5
+	svc, err := overlay.NewService(store, &fakeClipboard{}, desktop, newFakeClock(), cat, nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+	svc.SetGroundOCR(ocr.NewEngine(capturer, rec))
+
+	// Step 1: Center-most Lineage Support Gem wins over distant currency, using 1.5x DPI-scaled 840x210 capture.
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey hit failed: %v", err)
+	}
+	if capturer.lastWidth != 840 || capturer.lastHeight != 210 {
+		t.Fatalf("expected 1.5x DPI capture 840x210, got %dx%d", capturer.lastWidth, capturer.lastHeight)
+	}
+	tip := desktop.lastShow().payload
+	if tip.SourceBadge != "OCR" || tip.Title != "Uruk's Smelting" || tip.PricePrimary != "25 ex" {
+		t.Fatalf("expected OCR match for Uruk's Smelting (25 ex), got %+v", tip)
+	}
+
+	// Step 2: Miss on excluded Precursor Tablet surfaces concise raw OCR text diagnostic.
+	rec.lines = []ocr.RecognizedLine{{Text: "BREACH TABLET", X: 400, Y: 126, Width: 300, Height: 28, HasBox: true}}
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey tablet miss failed: %v", err)
+	}
+	missText := desktop.lastShow().payload
+	if missText.SourceBadge != "OCR" || missText.Note != `OCR read: "BREACH TABLET" — not in eligible catalog` {
+		t.Fatalf("expected diagnostic miss note for BREACH TABLET, got %+v", missText)
+	}
+
+	// Step 3: Miss with zero detected text reports "No text detected near cursor".
+	rec.lines = nil
+	if err := svc.HandleGroundCheckHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleGroundCheckHotkey empty miss failed: %v", err)
+	}
+	missEmpty := desktop.lastShow().payload
+	if missEmpty.Note != "No text detected near cursor" {
+		t.Fatalf("expected empty diagnostic note, got %+v", missEmpty)
 	}
 }
