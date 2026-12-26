@@ -112,6 +112,10 @@ export const enStrings = {
     },
     tiers: {
       previewTitle: "Live Ground Label Preview (Obsidian & Gold)",
+      themesLabel: "Filter Theme",
+      themesHelp:
+        "Switching themes updates colors, font sizes, beams, icons, and sounds while keeping your thresholds, Show/Hide, and Tier Overrides.",
+      themeAppliedPrefix: "Applied Filter Theme:",
       resetDefaults: "Reset to Lưu Vong Đạo Default",
       resetNotice: "Restored Lưu Vong Đạo Obsidian & Gold palette.",
       show: "Show",

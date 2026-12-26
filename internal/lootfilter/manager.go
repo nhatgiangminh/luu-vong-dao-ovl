@@ -129,6 +129,20 @@ func (m *Manager) ResetDefaultPalette() (Config, error) {
 	return m.saveConfigLocked(cfg)
 }
 
+// ApplyTheme applies visual and audio styling from a built-in Filter Theme onto existing Economy Tiers
+// while preserving thresholds, Show/Hide visibility, DisabledCategories, Tier Overrides, BaseSource, and Custom Rules.
+func (m *Manager) ApplyTheme(themeID string) (Config, error) {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+	cfg := m.Config()
+	styled, ok := ApplyThemeStyles(cfg.Tiers, themeID)
+	if !ok {
+		return Config{}, fmt.Errorf("unknown filter theme %q", themeID)
+	}
+	cfg.Tiers = styled
+	return m.saveConfigLocked(cfg)
+}
+
 func (m *Manager) saveConfigLocked(cfg Config) (Config, error) {
 	cfg = cfg.Normalize()
 	if err := m.store.Save(cfg); err != nil {

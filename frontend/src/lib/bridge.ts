@@ -272,11 +272,19 @@ export interface ClassifiedItem {
   pinnedTierId?: string;
 }
 
+export interface LootFilterTheme {
+  id: string;
+  name: string;
+  description: string;
+  tiers: LootFilterEconomyTier[];
+}
+
 export interface LootFilterState {
   league: string;
   catalogCount: number;
   exaltedPerDivine: number;
   categoryGroups?: string[];
+  themes?: LootFilterTheme[];
   config: LootFilterConfig;
   status: LootFilterStatus;
   discovered: DiscoveredFilter[];

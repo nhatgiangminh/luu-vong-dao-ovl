@@ -65,6 +65,7 @@ type lootFilterStatePayload struct {
 	CatalogCount     int                           `json:"catalogCount"`
 	ExaltedPerDivine float64                       `json:"exaltedPerDivine"`
 	CategoryGroups   []string                      `json:"categoryGroups"`
+	Themes           []lootfilter.FilterTheme      `json:"themes"`
 	Config           lootfilter.Config             `json:"config"`
 	Status           lootfilter.Status             `json:"status"`
 	Discovered       []lootfilter.DiscoveredFilter `json:"discovered"`
@@ -245,6 +246,7 @@ func (b *OverlayBindings) GetLootFilterState() (lootFilterStatePayload, error) {
 		CatalogCount:     len(snap.Entries),
 		ExaltedPerDivine: snap.Rates.ExaltedPerDivine,
 		CategoryGroups:   categoryGroups,
+		Themes:           lootfilter.BuiltInThemes(),
 		Config:           cfg,
 		Status:           mgr.Status(),
 		Discovered:       discovered,

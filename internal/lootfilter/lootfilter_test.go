@@ -505,3 +505,91 @@ func TestClassifyAndCompile_14CategoriesDisabledTogglesAndNormalTablets(t *testi
 		t.Fatalf("enabled category items should remain in compiled filter")
 	}
 }
+
+func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
+	themes := BuiltInThemes()
+	if len(themes) != 3 {
+		t.Fatalf("expected 3 built-in Filter Themes, got %d", len(themes))
+	}
+
+	// Step 1: Every built-in theme must have legal PoE2 styling bounds and compile cleanly.
+	snap := sampleLootCatalog()
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	for _, th := range themes {
+		if len(th.Tiers) != 5 {
+			t.Fatalf("theme %q expected 5 tiers, got %d", th.ID, len(th.Tiers))
+		}
+		cfg := DefaultConfig()
+		cfg.Tiers = th.Tiers
+		norm := cfg.Normalize()
+		for i, tier := range norm.Tiers {
+			if tier.FontSize != th.Tiers[i].FontSize || tier.BeamColor != th.Tiers[i].BeamColor ||
+				tier.MinimapIcon != th.Tiers[i].MinimapIcon || tier.AlertSound != th.Tiers[i].AlertSound {
+				t.Errorf("theme %q tier %q had out-of-bounds directives normalized away", th.ID, tier.ID)
+			}
+		}
+		out, _, err := Compile(norm, snap, "", now)
+		if err != nil {
+			t.Fatalf("Compile theme %q failed: %v", th.ID, err)
+		}
+		if !strings.Contains(out, "SetBackgroundColor") || !strings.Contains(out, "PlayAlertSound") {
+			t.Fatalf("theme %q compiled output missing expected directives", th.ID)
+		}
+	}
+
+	// Step 2: Manager.ApplyTheme updates only visual/audio style while preserving thresholds,
+	// Show/Hide visibility, DisabledCategories, Tier Overrides, BaseSource, and CustomRules.
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mgr, err := NewManager(store, nil, dir, filepath.Join(dir, OutputFileName), nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	custom := DefaultConfig()
+	custom.Enabled = true
+	custom.BaseSource = BaseSourceConfig{Mode: BaseModeNeverSink, NeverSinkPreset: "4-VERY-STRICT"}
+	custom.Tiers[0].MinDivines = 2.5
+	custom.Tiers[1].MinExalted = 35
+	custom.Tiers[4].Visible = true // user flipped Low -> Show
+	custom.Overrides["exalted orb"] = TierValuable
+	custom.DisabledCategories = []string{catalog.GroupUniques}
+	custom.CustomRules = []CustomRule{{ID: "r1", Name: "Keep Maps", Enabled: true, RawBlock: "Show\n    Class == \"Waystones\""}}
+	if _, err := mgr.SaveConfig(custom); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	applied, err := mgr.ApplyTheme(ThemeWraeclastClassic)
+	if err != nil {
+		t.Fatalf("ApplyTheme Wraeclast Classic+ failed: %v", err)
+	}
+	// Visual style switched to Wraeclast Classic+ (Warm Ivory / Crimson Divine+ with Red beam).
+	if applied.Tiers[0].BgColor != (RGBA{R: 247, G: 241, B: 227, A: 255}) || applied.Tiers[0].BeamColor != "Red" {
+		t.Fatalf("expected Wraeclast Classic+ Divine+ style, got %+v", applied.Tiers[0])
+	}
+	// Thresholds, visibility, overrides, disabled categories, base source, and custom rules MUST stay intact!
+	if applied.Tiers[0].MinDivines != 2.5 || applied.Tiers[1].MinExalted != 35 || !applied.Tiers[4].Visible {
+		t.Fatalf("ApplyTheme clobbered user thresholds or visibility: T0=%+v T1=%+v T4=%+v", applied.Tiers[0], applied.Tiers[1], applied.Tiers[4])
+	}
+	if applied.Overrides["exalted orb"] != TierValuable ||
+		len(applied.DisabledCategories) != 1 || applied.DisabledCategories[0] != catalog.GroupUniques ||
+		applied.BaseSource.NeverSinkPreset != "4-VERY-STRICT" ||
+		len(applied.CustomRules) != 1 {
+		t.Fatalf("ApplyTheme clobbered non-style config fields: %+v", applied)
+	}
+
+	// Switch to Vaal Arcana and verify crimson/magenta/violet styling + unknown theme rejection.
+	vaal, err := mgr.ApplyTheme(ThemeVaalArcana)
+	if err != nil {
+		t.Fatalf("ApplyTheme Vaal Arcana failed: %v", err)
+	}
+	if vaal.Tiers[0].BgColor != (RGBA{R: 220, G: 38, B: 38, A: 252}) || vaal.Tiers[1].BeamColor != "Pink" || vaal.Tiers[2].BeamColor != "Purple" {
+		t.Fatalf("unexpected Vaal Arcana palette: T0=%+v T1=%+v T2=%+v", vaal.Tiers[0], vaal.Tiers[1], vaal.Tiers[2])
+	}
+	if _, err := mgr.ApplyTheme("nonexistent_theme"); err == nil {
+		t.Fatalf("expected error for unknown theme ID")
+	}
+}
