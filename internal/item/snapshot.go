@@ -124,7 +124,7 @@ func Parse(raw string) Snapshot {
 	// Step 4: Classify high-level item category and gear group once all metadata flags are known.
 	snap.Category = classifyCategory(snap)
 	if snap.Category == CategoryGear {
-		snap.GearGroup = classifyGearGroup(snap.ItemClass, snap.BaseType)
+		snap.GearGroup = ClassifyGearGroup(snap.ItemClass, snap.BaseType)
 		// Parse modifiers and compute 20% Quality Normalized Gear Stats (excluding Socketed Mods).
 		if snap.IsGearCheckable() {
 			snap.NativeMods, snap.SocketedMods = parseModifiers(sections[1:])
@@ -350,8 +350,8 @@ func classifyCategory(snap Snapshot) Category {
 	return CategoryUnknown
 }
 
-// classifyGearGroup maps PoE2 Item Class (and BaseType fallback) to one of the 8 supported gear families.
-func classifyGearGroup(itemClass, baseType string) GearGroup {
+// ClassifyGearGroup maps PoE2 Item Class (and BaseType fallback) to one of the 8 supported gear families.
+func ClassifyGearGroup(itemClass, baseType string) GearGroup {
 	cls := strings.ToLower(strings.TrimSpace(itemClass))
 	base := strings.ToLower(strings.TrimSpace(baseType))
 

@@ -1731,8 +1731,8 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 		Corrupted:              parsed.Corrupted,
 		DefaultCorruptedFilter: corruptedDefault,
 		NormalizedStats:        parsed.NormalizedStats,
-		NativeMods:             buildGearModFilters(parsed.NativeMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, smartSelected, cfg.SmartPreselectMods),
-		SocketedMods:           buildGearModFilters(parsed.SocketedMods, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, nil, false),
+		NativeMods:             buildGearModFilters(parsed.NativeMods, parsed.GearGroup, parsed.ItemClass, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, smartSelected, cfg.SmartPreselectMods),
+		SocketedMods:           buildGearModFilters(parsed.SocketedMods, parsed.GearGroup, parsed.ItemClass, cfg.ModTolerancePercent, cfg.ModToleranceMode, tradeMeta, nil, false),
 		TolerancePercent:       cfg.ModTolerancePercent,
 		ToleranceMode:          cfg.ModToleranceMode,
 		RateLimitRetrySeconds:  rateLimitRetrySec,
@@ -1740,7 +1740,7 @@ func buildGearCheckPayload(parsed item.Snapshot, cfg config.Config, tradeMeta *t
 	}
 }
 
-func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string, tradeMeta *trade.MetadataService, smartSelected map[string]bool, applySmart bool) []GearModFilter {
+func buildGearModFilters(mods []item.Modifier, gearGroup item.GearGroup, itemClass string, tolerancePct float64, mode string, tradeMeta *trade.MetadataService, smartSelected map[string]bool, applySmart bool) []GearModFilter {
 	out := make([]GearModFilter, 0, len(mods))
 	for _, m := range mods {
 		isSmart := smartSelected != nil && smartSelected[m.ID]
@@ -1758,7 +1758,7 @@ func buildGearModFilters(mods []item.Modifier, tolerancePct float64, mode string
 			Checked:      applySmart && isSmart,
 		}
 		if tradeMeta != nil {
-			if stat, ok := tradeMeta.ResolveStatID(m.Kind, m.Text); ok {
+			if stat, ok := tradeMeta.ResolveStatIDForSlot(m.Kind, m.Text, gearGroup, itemClass); ok {
 				f.StatID = stat.ID
 			}
 		}

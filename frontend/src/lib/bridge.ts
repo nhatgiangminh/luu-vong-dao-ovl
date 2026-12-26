@@ -27,7 +27,7 @@ export interface NormalizedStats {
 export interface GearModFilter {
   id: string;
   statId?: string;
-  kind: "explicit" | "implicit" | "enchant" | "fractured" | "socketed";
+  kind: "explicit" | "implicit" | "enchant" | "fractured" | "desecrated" | "socketed";
   affix?: "Prefix" | "Suffix" | "";
   affixName?: string;
   tier?: number;

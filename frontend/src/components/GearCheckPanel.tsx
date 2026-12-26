@@ -154,6 +154,7 @@ function affixBadge(row: EditableFilterRow): string | null {
   if (row.kind === "implicit") return "Implicit";
   if (row.kind === "enchant") return "Enchant";
   if (row.kind === "fractured") return row.tier ? `Frac T${row.tier}` : "Fractured";
+  if (row.kind === "desecrated") return row.tier ? `Desec T${row.tier}` : "Desecrated";
   if (row.kind === "socketed") return "Rune";
   if (row.affix === "Prefix") return row.tier ? `P${row.tier}` : "P";
   if (row.affix === "Suffix") return row.tier ? `S${row.tier}` : "S";

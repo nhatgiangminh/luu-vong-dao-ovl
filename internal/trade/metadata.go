@@ -198,12 +198,20 @@ func (s *MetadataService) UpdatedAt() time.Time {
 }
 
 // ResolveStatID maps a parsed PoE2 modifier line and kind (explicit, implicit, enchant,
-// fractured, socketed) to its Official Trade2 StatEntry in O(1) time.
+// fractured, desecrated, socketed) to its Official Trade2 StatEntry in O(1) time.
 func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (StatEntry, bool) {
-	candidates := buildTemplateCandidates(modText)
-	if len(candidates) == 0 {
+	return s.ResolveStatIDForSlot(kind, modText, item.GearGroupNone, "")
+}
+
+// ResolveStatIDForSlot maps a modifier line to its Official Trade2 StatEntry using equipment
+// slot context so Armour/Weapon local rolls prefer "(Local)" stats and slot-scoped modifiers
+// prefer their matching Trade2 contextual tag (e.g. "(Jewel)", "(Charm)", "(Flask)", "(Global)").
+func (s *MetadataService) ResolveStatIDForSlot(kind item.ModKind, modText string, gearGroup item.GearGroup, itemClass string) (StatEntry, bool) {
+	baseCandidates := buildTemplateCandidates(modText)
+	if len(baseCandidates) == 0 {
 		return StatEntry{}, false
 	}
+	candidates := expandContextualTemplates(baseCandidates, gearGroup, itemClass)
 
 	preferredTypes := preferredStatTypesForKind(kind)
 	bestRank := len(preferredTypes) + 1
@@ -222,14 +230,15 @@ func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (Stat
 			bestRank = rank
 			found = true
 		}
-		// Rank 0 means an exact slot-kind match (e.g., explicit -> explicit, socketed -> rune).
+		// Rank 0 means an exact slot-kind match (e.g., explicit -> explicit, socketed -> augment).
 		return bestRank == 0
 	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// First pass: check exact normalized templates (preserving "+#" signs).
+	// First pass: check exact normalized templates (preserving "+#" signs), trying slot-contextual
+	// templates (e.g. "(local)") before global fallbacks.
 	for _, tmpl := range candidates {
 		if consider(s.statsByTemplate[tmpl]) {
 			return bestMatch, true
@@ -237,8 +246,7 @@ func (s *MetadataService) ResolveStatID(kind item.ModKind, modText string) (Stat
 	}
 
 	// Second pass: sign-insensitive fallback so negative rolls (e.g. "-10% to Fire Resistance")
-	// still prefer the matching slot kind (e.g. explicit "+#% to Fire Resistance") over an
-	// unrelated stat group (e.g. sanctum "#% to Fire Resistance") found in pass 1.
+	// or unsigned Trade2 templates still prefer the matching slot kind over unrelated groups.
 	for _, tmpl := range candidates {
 		if consider(s.statsByUnsignedTemplate[stripTemplateSign(tmpl)]) {
 			return bestMatch, true
@@ -610,10 +618,96 @@ func preferredStatTypesForKind(kind item.ModKind) []string {
 		return []string{"enchant", "explicit"}
 	case item.ModFractured:
 		return []string{"fractured", "explicit"}
+	case item.ModDesecrated:
+		return []string{"desecrated", "explicit"}
 	case item.ModSocketed:
-		return []string{"rune", "explicit"}
+		// Official Trade2 /data/stats tags Rune/Soul Core entries with type "augment" (IDs "rune.stat_*").
+		return []string{"augment", "rune", "explicit"}
 	default:
-		return []string{"explicit", "implicit", "enchant", "fractured", "rune"}
+		return []string{"explicit", "desecrated", "implicit", "enchant", "fractured", "augment", "rune"}
+	}
+}
+
+// expandContextualTemplates prepends Trade2 parenthetical scope variants (such as " (local)" or
+// " (jewel)") ahead of global templates only when appropriate for the item's equipment slot.
+func expandContextualTemplates(base []string, gearGroup item.GearGroup, itemClass string) []string {
+	// Step 1: Derive GearGroup from ItemClass when callers only populate ItemClass (e.g. direct search inputs).
+	if gearGroup == item.GearGroupNone && strings.TrimSpace(itemClass) != "" {
+		gearGroup = item.ClassifyGearGroup(itemClass, "")
+	}
+	if gearGroup == item.GearGroupNone {
+		return base
+	}
+
+	// Step 2: Prepend "(local)" candidates strictly for slot-valid local stats (Armour defences / Weapon attack mods).
+	tags := slotContextTags(gearGroup, itemClass)
+	out := make([]string, 0, len(base)*(1+len(tags)+1))
+	for _, tmpl := range base {
+		if shouldPreferLocalStat(stripTemplateSign(tmpl), gearGroup, itemClass) {
+			out = append(out, tmpl+" (local)")
+		}
+	}
+
+	// Step 3: Append slot-contextual Trade2 tags (e.g. "(jewel)", "(charm)", "(flask)", "(global)") before plain fallbacks.
+	for _, tag := range tags {
+		for _, tmpl := range base {
+			out = append(out, tmpl+" "+tag)
+		}
+	}
+	if len(out) == 0 {
+		return base
+	}
+	out = append(out, base...)
+	return out
+}
+
+func shouldPreferLocalStat(unsignedTmpl string, gearGroup item.GearGroup, itemClass string) bool {
+	cls := strings.ToLower(strings.TrimSpace(itemClass))
+	switch gearGroup {
+	case item.GearGroupArmour:
+		// Guard against Gloves/Helmets rolling global Attack Speed or Accuracy Rating.
+		return unsignedTmpl == "# to armour" ||
+			unsignedTmpl == "#% increased armour" ||
+			unsignedTmpl == "# to evasion rating" ||
+			unsignedTmpl == "#% increased evasion rating" ||
+			unsignedTmpl == "# to maximum energy shield" ||
+			unsignedTmpl == "#% increased energy shield" ||
+			unsignedTmpl == "#% increased block chance"
+	case item.GearGroupWeapon:
+		// Quivers are offhand accessories whose attack speed / accuracy modifiers are global.
+		if strings.Contains(cls, "quiver") {
+			return false
+		}
+		return unsignedTmpl == "#% increased attack speed" ||
+			unsignedTmpl == "# to accuracy rating" ||
+			unsignedTmpl == "culling strike"
+	default:
+		return false
+	}
+}
+
+func slotContextTags(gearGroup item.GearGroup, itemClass string) []string {
+	cls := strings.ToLower(strings.TrimSpace(itemClass))
+	switch gearGroup {
+	case item.GearGroupArmour:
+		return []string{"(armour)"}
+	case item.GearGroupWeapon:
+		if strings.Contains(cls, "quiver") {
+			return nil
+		}
+		return []string{"(weapons)"}
+	case item.GearGroupJewellery:
+		return []string{"(jewellery)", "(global)"}
+	case item.GearGroupJewel:
+		return []string{"(jewel)"}
+	case item.GearGroupCharm:
+		return []string{"(charm)"}
+	case item.GearGroupFlask:
+		return []string{"(flask)"}
+	case item.GearGroupPrecursorTablet:
+		return []string{"(tablets)"}
+	default:
+		return nil
 	}
 }
 

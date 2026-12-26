@@ -399,3 +399,157 @@ func TestIsOfficialTradeWebURL(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveStatIDForSlotAndSearchPayload(t *testing.T) {
+	meta := trade.NewMetadataService(t.TempDir(), &stubTransport{
+		handler: func(req trade.Request) (trade.Response, error) {
+			headers := map[string]string{"content-type": "application/json"}
+			switch req.Path {
+			case trade.PathLeagues:
+				return trade.Response{StatusCode: http.StatusOK, Headers: headers, Body: []byte(`{"result":[{"id":"Standard","text":"Standard","realm":"poe2"}]}`)}, nil
+			case trade.PathItems:
+				return trade.Response{StatusCode: http.StatusOK, Headers: headers, Body: []byte(`{"result":[{"label":"Armour","entries":[{"type":"Silk Robe","text":"Silk Robe"}]}]}`)}, nil
+			case trade.PathStats:
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers:    headers,
+					Body: []byte(`{
+						"result": [
+							{
+								"label": "Explicit",
+								"entries": [
+									{"id": "explicit.stat_ar_global", "text": "# to Armour", "type": "explicit"},
+									{"id": "explicit.stat_ar_local", "text": "# to Armour (Local)", "type": "explicit"},
+									{"id": "explicit.stat_ar_pct_global", "text": "#% increased Armour", "type": "explicit"},
+									{"id": "explicit.stat_ar_pct_local", "text": "#% increased Armour (Local)", "type": "explicit"},
+									{"id": "explicit.stat_ev_global", "text": "# to Evasion Rating", "type": "explicit"},
+									{"id": "explicit.stat_ev_local", "text": "# to Evasion Rating (Local)", "type": "explicit"},
+									{"id": "explicit.stat_ev_pct_global", "text": "#% increased Evasion Rating", "type": "explicit"},
+									{"id": "explicit.stat_ev_pct_local", "text": "#% increased Evasion Rating (Local)", "type": "explicit"},
+									{"id": "explicit.stat_es_global", "text": "# to maximum Energy Shield", "type": "explicit"},
+									{"id": "explicit.stat_es_local", "text": "# to maximum Energy Shield (Local)", "type": "explicit"},
+									{"id": "explicit.stat_block_global", "text": "#% increased Block chance", "type": "explicit"},
+									{"id": "explicit.stat_block_local", "text": "#% increased Block chance (Local)", "type": "explicit"},
+									{"id": "explicit.stat_as_global", "text": "#% increased Attack Speed", "type": "explicit"},
+									{"id": "explicit.stat_as_local", "text": "#% increased Attack Speed (Local)", "type": "explicit"},
+									{"id": "explicit.stat_acc_global", "text": "# to Accuracy Rating", "type": "explicit"},
+									{"id": "explicit.stat_acc_local", "text": "# to Accuracy Rating (Local)", "type": "explicit"},
+									{"id": "explicit.stat_mana_kill_global", "text": "Recover #% of maximum Mana on Kill", "type": "explicit"},
+									{"id": "explicit.stat_mana_kill_jewel", "text": "Recover #% of maximum Mana on Kill (Jewel)", "type": "explicit"},
+									{"id": "explicit.stat_dur_charm", "text": "#% increased Duration (Charm)", "type": "explicit"},
+									{"id": "explicit.stat_dur_flask", "text": "#% increased Duration (Flask)", "type": "explicit"},
+									{"id": "explicit.stat_charm_slot_global", "text": "# Charm Slot (Global)", "type": "explicit"},
+									{"id": "explicit.forgemark_weapon", "text": "Forgemark (Weapons)", "type": "explicit"},
+									{"id": "explicit.forgemark_armour", "text": "Forgemark (Armour)", "type": "explicit"},
+									{"id": "explicit.forgemark_jewellery", "text": "Forgemark (Jewellery)", "type": "explicit"}
+								]
+							},
+							{
+								"label": "Implicit",
+								"entries": [
+									{"id": "implicit.stat_cull_local", "text": "Culling Strike (Local)", "type": "implicit"}
+								]
+							},
+							{
+								"label": "Augment",
+								"entries": [
+									{"id": "rune.stat_ar_local", "text": "# to Armour (Local)", "type": "augment"},
+									{"id": "rune.stat_as_local", "text": "#% increased Attack Speed (Local)", "type": "augment"}
+								]
+							},
+							{
+								"label": "Desecrated",
+								"entries": [
+									{"id": "desecrated.stat_ev_pct_local", "text": "#% increased Evasion Rating (Local)", "type": "desecrated"},
+									{"id": "desecrated.stat_ev_pct_global", "text": "#% increased Evasion Rating", "type": "desecrated"}
+								]
+							}
+						]
+					}`),
+				}, nil
+			default:
+				return trade.Response{StatusCode: http.StatusNotFound}, nil
+			}
+		},
+	}, nil)
+	if _, err := meta.Sync(context.Background()); err != nil {
+		t.Fatalf("meta.Sync failed: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		kind      item.ModKind
+		text      string
+		gearGroup item.GearGroup
+		itemClass string
+		wantID    string
+	}{
+		{"armour flat armour -> local", item.ModExplicit, "+120 to Armour", item.GearGroupArmour, "Body Armours", "explicit.stat_ar_local"},
+		{"armour inc armour -> local", item.ModExplicit, "75% increased Armour", item.GearGroupArmour, "Body Armours", "explicit.stat_ar_pct_local"},
+		{"armour flat evasion -> local", item.ModExplicit, "+140 to Evasion Rating", item.GearGroupArmour, "Boots", "explicit.stat_ev_local"},
+		{"armour inc evasion -> local", item.ModExplicit, "88% increased Evasion Rating", item.GearGroupArmour, "Body Armours", "explicit.stat_ev_pct_local"},
+		{"armour flat es -> local", item.ModExplicit, "+90 to maximum Energy Shield", item.GearGroupArmour, "Helmets", "explicit.stat_es_local"},
+		{"shield block -> local", item.ModExplicit, "22% increased Block chance", item.GearGroupArmour, "Shields", "explicit.stat_block_local"},
+		{"gloves attack speed stays global", item.ModExplicit, "12% increased Attack Speed", item.GearGroupArmour, "Gloves", "explicit.stat_as_global"},
+		{"gloves accuracy stays global", item.ModExplicit, "+150 to Accuracy Rating", item.GearGroupArmour, "Gloves", "explicit.stat_acc_global"},
+		{"weapon attack speed -> local", item.ModExplicit, "18% increased Attack Speed", item.GearGroupWeapon, "Quarterstaves", "explicit.stat_as_local"},
+		{"weapon reduced attack speed -> local", item.ModExplicit, "10% reduced Attack Speed", item.GearGroupWeapon, "Two Hand Maces", "explicit.stat_as_local"},
+		{"weapon accuracy -> local", item.ModExplicit, "+210 to Accuracy Rating", item.GearGroupWeapon, "Bows", "explicit.stat_acc_local"},
+		{"weapon culling strike implicit -> local", item.ModImplicit, "Culling Strike", item.GearGroupWeapon, "One Hand Axes", "implicit.stat_cull_local"},
+		{"quiver attack speed stays global", item.ModExplicit, "10% increased Attack Speed", item.GearGroupWeapon, "Quivers", "explicit.stat_as_global"},
+		{"quiver accuracy stays global", item.ModExplicit, "+180 to Accuracy Rating", item.GearGroupWeapon, "Quivers", "explicit.stat_acc_global"},
+		{"ring flat armour stays global", item.ModExplicit, "+120 to Armour", item.GearGroupJewellery, "Rings", "explicit.stat_ar_global"},
+		{"belt charm slot -> global tag", item.ModExplicit, "+1 Charm Slot", item.GearGroupJewellery, "Belts", "explicit.stat_charm_slot_global"},
+		{"jewel mana on kill -> jewel tag", item.ModExplicit, "Recover 2% of maximum Mana on Kill", item.GearGroupJewel, "Jewels", "explicit.stat_mana_kill_jewel"},
+		{"charm duration -> charm tag", item.ModExplicit, "15% increased Duration", item.GearGroupCharm, "Charms", "explicit.stat_dur_charm"},
+		{"flask duration -> flask tag", item.ModExplicit, "20% increased Duration", item.GearGroupFlask, "Life Flasks", "explicit.stat_dur_flask"},
+		{"forgemark weapon", item.ModExplicit, "Forgemark", item.GearGroupWeapon, "Bows", "explicit.forgemark_weapon"},
+		{"forgemark armour", item.ModExplicit, "Forgemark", item.GearGroupArmour, "Body Armours", "explicit.forgemark_armour"},
+		{"forgemark jewellery", item.ModExplicit, "Forgemark", item.GearGroupJewellery, "Rings", "explicit.forgemark_jewellery"},
+		{"socketed armour rune prefers augment local", item.ModSocketed, "+50 to Armour", item.GearGroupArmour, "Body Armours", "rune.stat_ar_local"},
+		{"socketed weapon rune prefers augment local", item.ModSocketed, "5% increased Attack Speed", item.GearGroupWeapon, "Bows", "rune.stat_as_local"},
+		{"desecrated armour evasion prefers desecrated local", item.ModDesecrated, "40% increased Evasion Rating", item.GearGroupArmour, "Body Armours", "desecrated.stat_ev_pct_local"},
+		{"desecrated ring evasion prefers desecrated global", item.ModDesecrated, "20% increased Evasion Rating", item.GearGroupJewellery, "Rings", "desecrated.stat_ev_pct_global"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := meta.ResolveStatIDForSlot(tc.kind, tc.text, tc.gearGroup, tc.itemClass)
+			if !ok || got.ID != tc.wantID {
+				t.Fatalf("ResolveStatIDForSlot(%q, %q, %q, %q) = (%+v, %v), want %q",
+					tc.kind, tc.text, tc.gearGroup, tc.itemClass, got, ok, tc.wantID)
+			}
+		})
+	}
+
+	// Verify BuildSearchPayload resolves slot-aware (Local) IDs even when GearGroup is omitted
+	// (deriving from ItemClass) and negates bounds for polarity-swapped local mods.
+	payload, skipped, err := trade.BuildSearchPayload(trade.GearSearchInput{
+		ItemClass: "Body Armours",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "88% increased Evasion Rating", Min: f64Ptr(80)},
+			{Kind: item.ModDesecrated, Text: "40% increased Evasion Rating", Min: f64Ptr(36)},
+		},
+	}, meta, trade.StatusSecurable)
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("BuildSearchPayload armour failed: err=%v skipped=%v", err, skipped)
+	}
+	gotFilters := payload.Query.Stats[0].Filters
+	if len(gotFilters) != 2 || gotFilters[0].ID != "explicit.stat_ev_pct_local" || gotFilters[1].ID != "desecrated.stat_ev_pct_local" {
+		t.Fatalf("unexpected armour search stat filters: %+v", gotFilters)
+	}
+
+	weaponPayload, weaponSkipped, err := trade.BuildSearchPayload(trade.GearSearchInput{
+		ItemClass: "Two Hand Maces",
+		Stats: []trade.StatFilterInput{
+			{Kind: item.ModExplicit, Text: "10% reduced Attack Speed", Min: f64Ptr(9)},
+		},
+	}, meta, trade.StatusSecurable)
+	if err != nil || len(weaponSkipped) != 0 {
+		t.Fatalf("BuildSearchPayload reduced local attack speed failed: err=%v skipped=%v", err, weaponSkipped)
+	}
+	wFilters := weaponPayload.Query.Stats[0].Filters
+	if len(wFilters) != 1 || wFilters[0].ID != "explicit.stat_as_local" || wFilters[0].Value == nil || wFilters[0].Value.Max == nil || *wFilters[0].Value.Max != -9 {
+		t.Fatalf("expected polarity-negated local attack speed max:-9, got %+v", wFilters)
+	}
+}

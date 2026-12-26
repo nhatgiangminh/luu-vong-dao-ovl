@@ -101,10 +101,10 @@ func tierRank(tier int) int {
 	return tier
 }
 
-// isSmartCandidate restricts Smart Mod Pre-Selection to rolled explicit and fractured affixes,
-// strictly excluding Socketed Mods (Runes/Soul Cores), Implicits, and Enchants.
+// isSmartCandidate restricts Smart Mod Pre-Selection to rolled explicit, fractured, and desecrated
+// affixes, strictly excluding Socketed Mods (Runes/Soul Cores), Implicits, and Enchants.
 func isSmartCandidate(m Modifier) bool {
-	return m.Kind == ModExplicit || m.Kind == ModFractured
+	return m.Kind == ModExplicit || m.Kind == ModFractured || m.Kind == ModDesecrated
 }
 
 // scoreModifier evaluates a single modifier line using PoE2 trade valuation heuristics.

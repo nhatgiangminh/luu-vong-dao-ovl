@@ -12,11 +12,12 @@ import (
 type ModKind string
 
 const (
-	ModExplicit  ModKind = "explicit"
-	ModImplicit  ModKind = "implicit"
-	ModEnchant   ModKind = "enchant"
-	ModFractured ModKind = "fractured"
-	ModSocketed  ModKind = "socketed"
+	ModExplicit   ModKind = "explicit"
+	ModImplicit   ModKind = "implicit"
+	ModEnchant    ModKind = "enchant"
+	ModFractured  ModKind = "fractured"
+	ModDesecrated ModKind = "desecrated"
+	ModSocketed   ModKind = "socketed"
 )
 
 // AffixType indicates whether an explicit/fractured modifier is a Prefix or Suffix.
@@ -149,6 +150,8 @@ func parseAdvancedHeader(line string) (advancedHeader, bool) {
 		hdr.kind = ModSocketed
 	case strings.Contains(lower, "fractured"):
 		hdr.kind = ModFractured
+	case strings.Contains(lower, "desecrated"):
+		hdr.kind = ModDesecrated
 	case strings.Contains(lower, "enchant"):
 		hdr.kind = ModEnchant
 	case strings.Contains(lower, "implicit"):
@@ -225,6 +228,7 @@ func stripTrailingModTag(line string) (string, ModKind) {
 		{"(implicit)", ModImplicit},
 		{"(enchant)", ModEnchant},
 		{"(fractured)", ModFractured},
+		{"(desecrated)", ModDesecrated},
 	}
 	for _, t := range tags {
 		if strings.HasSuffix(lower, t.suffix) {
