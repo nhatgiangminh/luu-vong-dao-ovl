@@ -71,3 +71,7 @@ _Avoid_: Price bucket, loot rank
 **Tier Override**:
 Lựa chọn ghim cố định một vật phẩm cụ thể vào một **Economy Tier** do người chơi chỉ định, luôn được ưu tiên và bảo toàn qua mọi lần đồng bộ **Price Catalog** cho tới khi người chơi trả về chế độ tự động.
 _Avoid_: Manual rule hack, hardcoded item
+
+**Filter Theme**:
+Bộ phối màu, cỡ chữ, hiệu ứng cột sáng, biểu tượng bản đồ nhỏ và âm thanh đặt sẵn cho các **Economy Tier** trong **Dynamic Loot Filter**, cho phép chuyển đổi phong cách hiển thị mà không làm thay đổi ngưỡng giá hay **Tier Override**.
+_Avoid_: Color scheme, filter skin, palette preset
