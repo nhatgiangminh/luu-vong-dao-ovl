@@ -166,7 +166,9 @@ func TestClassify_ThresholdsFixedPinOverridesUniqueBaseSafetyAndTierCounts(t *te
 	assertContains(t, bucketByID[TierValuable].StandardBases, "Chaos Orb")
 	assertContains(t, bucketByID[TierStandard].StandardBases, "Exalted Orb")
 	assertContains(t, bucketByID[TierLow].StandardBases, "Orb of Transmutation")
-	assertContains(t, bucketByID[TierLow].StandardBases, "Breach Precursor Tablet")
+	// Non-Unique Precursor Tablets route to NormalBases (emitted under "Rarity Normal" to protect Magic/Rare tablets).
+	assertContains(t, bucketByID[TierLow].NormalBases, "Breach Precursor Tablet")
+	assertNotContains(t, bucketByID[TierLow].StandardBases, "Breach Precursor Tablet")
 
 	// Synthetic level-suffixed Uncut Gem and NaN/Inf/Neg items must NOT appear in any bucket.
 	for _, b := range res.Buckets {
@@ -277,9 +279,10 @@ func TestCompileAndWriteAtomic_PoE2SyntaxHideSafetyBOMValidationAndPathGuards(t 
 		t.Fatalf("disabled custom rule must not be emitted")
 	}
 
-	// Check Rarity != Unique on Standard blocks, Rarity Unique on Unique blocks, and Obsidian & Gold styles.
+	// Check Rarity != Unique on Standard blocks, Rarity Normal on non-Unique Tablets, Rarity Unique on Unique blocks.
 	for _, want := range []string{
 		"Show\n    Rarity != Unique\n    BaseType == \"Divine Orb\" \"Mirror of Kalandra\"",
+		"Hide\n    Rarity Normal\n    BaseType == \"Breach Precursor Tablet\"",
 		"Show\n    Rarity Unique\n    BaseType == \"Breach Precursor Tablet\" \"Emerald\" \"Heavy Belt\" \"Ruby\" \"Sapphire\"",
 		`SetBackgroundColor 245 198 66 250`,
 		`SetTextColor 15 12 10 255`,
@@ -415,5 +418,90 @@ func assertNotContains(t *testing.T, list []string, forbidden string) {
 		if v == forbidden {
 			t.Errorf("did not expect %q in %v", forbidden, list)
 		}
+	}
+}
+
+func TestClassifyAndCompile_14CategoriesDisabledTogglesAndNormalTablets(t *testing.T) {
+	snap := catalog.Snapshot{
+		League: "Conquerors of Wraeclast",
+		Source: "poe.ninja",
+		Rates:  catalog.Rates{ExaltedPerDivine: 100},
+		Entries: []catalog.Entry{
+			{Name: "Divine Orb", Category: "Currency", ExaltedValue: 100},
+			{Name: "Breachstone", Category: "Fragments", ExaltedValue: 30},
+			{Name: "Adaptive Catalyst", Category: "Breach", ExaltedValue: 10},
+			{Name: "Essence of Battle", Category: "Essences", ExaltedValue: 8},
+			{Name: "Iron Rune", Category: "Runes", ExaltedValue: 2},
+			{Name: "Soul Core of Azcapa", Category: "SoulCores", ExaltedValue: 60},
+			{Name: "Omen of Whittling", Category: "Ritual", ExaltedValue: 150},
+			{Name: "Liquid Isolation", Category: "Delirium", ExaltedValue: 25},
+			{Name: "Blazing Flux", Category: "Expedition", ExaltedValue: 6},
+			{Name: "Bat Idol", Category: "Idols", ExaltedValue: 12},
+			{Name: "Ancient Collarbone", Category: "Abyss", ExaltedValue: 40},
+			{Name: "Uruk's Smelting", Category: "LineageSupportGems", ExaltedValue: 25},
+			{Name: "Adaptive Alloy", Category: "Verisium", ExaltedValue: 15},
+			{Name: "Bloodvial of Eldra", Category: "Forgemarks", ExaltedValue: 30},
+			{Name: "Breach Tablet", BaseType: "Breach Tablet", Category: "PrecursorTablets", ExaltedValue: 0.5},
+			{Name: "Headhunter", BaseType: "Heavy Belt", Category: "UniqueAccessories", ExaltedValue: 2000},
+		},
+	}
+
+	// Step 1: Default config has all 14 category groups enabled; every item exports and Tablets emit Rarity Normal.
+	cfg := DefaultConfig()
+	compiledAll, classifiedAll, err := Compile(cfg, snap, "", time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Compile all categories failed: %v", err)
+	}
+	if len(classifiedAll.Items) != len(snap.Entries) {
+		t.Fatalf("expected all %d items classified, got %d", len(snap.Entries), len(classifiedAll.Items))
+	}
+	for _, want := range []string{
+		`"Liquid Isolation"`,
+		`"Blazing Flux"`,
+		`"Bat Idol"`,
+		`"Ancient Collarbone"`,
+		`"Uruk's Smelting"`,
+		`"Adaptive Alloy"`,
+		`"Bloodvial of Eldra"`,
+		"Hide\n    Rarity Normal\n    BaseType == \"Breach Tablet\"",
+		"Show\n    Rarity Unique\n    BaseType == \"Heavy Belt\"",
+	} {
+		if !strings.Contains(compiledAll, want) {
+			t.Errorf("expected compiled filter to include %s", want)
+		}
+	}
+
+	// Step 2: Disabling Uniques and Tablets (Normal) persists via Store and excludes them from compiled output.
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	cfg.DisabledCategories = []string{"uniques", catalog.GroupNormalTablets, "NotARealGroup", "Uniques"}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save disabledCategories failed: %v", err)
+	}
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load disabledCategories failed: %v", err)
+	}
+	if len(reloaded.DisabledCategories) != 2 ||
+		reloaded.DisabledCategories[0] != catalog.GroupNormalTablets ||
+		reloaded.DisabledCategories[1] != catalog.GroupUniques {
+		t.Fatalf("unexpected normalized DisabledCategories: %v", reloaded.DisabledCategories)
+	}
+
+	compiledFiltered, classifiedFiltered, err := Compile(reloaded, snap, "", time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Compile with disabled categories failed: %v", err)
+	}
+	if len(classifiedFiltered.Items) != len(snap.Entries)-2 {
+		t.Fatalf("expected 2 disabled items excluded, got %d items", len(classifiedFiltered.Items))
+	}
+	if strings.Contains(compiledFiltered, `"Breach Tablet"`) || strings.Contains(compiledFiltered, `"Heavy Belt"`) {
+		t.Fatalf("disabled category items leaked into compiled filter:\n%s", compiledFiltered)
+	}
+	if !strings.Contains(compiledFiltered, `"Uruk's Smelting"`) || !strings.Contains(compiledFiltered, `"Bat Idol"`) {
+		t.Fatalf("enabled category items should remain in compiled filter")
 	}
 }

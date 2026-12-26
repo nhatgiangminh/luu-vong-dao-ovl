@@ -19,7 +19,24 @@ interface Props {
 
 type ActiveTab = "tiers" | "sources" | "overrides" | "customRules";
 
-const MAX_RENDERED_ITEMS = 200;
+const DEFAULT_PAGE_SIZE = 200;
+
+const DEFAULT_CATEGORY_GROUPS = [
+  "Currency",
+  "Fragments & Breach",
+  "Essences",
+  "Runes",
+  "Soul Cores",
+  "Ritual",
+  "Delirium",
+  "Expedition",
+  "Idols",
+  "Abyss",
+  "Lineage Gems",
+  "Verisium & Forgemarks",
+  "Tablets (Normal)",
+  "Uniques",
+] as const;
 
 const POE2_COLORS = [
   "Red",
@@ -101,6 +118,7 @@ function cloneConfig(cfg: LootFilterConfig): LootFilterConfig {
       alertSound: { ...t.alertSound },
     })),
     overrides: { ...(cfg.overrides ?? {}) },
+    disabledCategories: [...(cfg.disabledCategories ?? [])],
     customRules: (cfg.customRules ?? []).map((r) => ({ ...r })),
   };
 }
@@ -146,6 +164,7 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [itemQuery, setItemQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
   const [pinnedOnly, setPinnedOnly] = useState(false);
 
   const hydrateDraft = (next: LootFilterState) => {
@@ -425,6 +444,35 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
     return [...baseItems, ...orphaned];
   }, [draft?.overrides, state?.items]);
 
+  const categoryGroups = useMemo<string[]>(() => {
+    if (state?.categoryGroups && state.categoryGroups.length > 0) {
+      return state.categoryGroups;
+    }
+    return [...DEFAULT_CATEGORY_GROUPS];
+  }, [state?.categoryGroups]);
+
+  const handleToggleCategoryGroup = (group: string, enabled: boolean) => {
+    updateDraft((prev) => {
+      const nextSet = new Set(prev.disabledCategories ?? []);
+      if (enabled) {
+        nextSet.delete(group);
+      } else {
+        nextSet.add(group);
+      }
+      return {
+        ...prev,
+        disabledCategories: categoryGroups.filter((g) => nextSet.has(g)),
+      };
+    });
+  };
+
+  const handleSetAllCategoryGroups = (enabled: boolean) => {
+    updateDraft((prev) => ({
+      ...prev,
+      disabledCategories: enabled ? [] : [...categoryGroups],
+    }));
+  };
+
   const filteredItems = useMemo(() => {
     const overrides = draft?.overrides ?? {};
     const q = itemQuery.trim().toLowerCase();
@@ -432,14 +480,19 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
     return combinedItems.filter((item) => {
       const isPinned = Boolean(overrides[item.key]);
       if (pinnedOnly && !isPinned) return false;
+      if (categoryFilter !== "") {
+        const itemGroup = item.categoryGroup || item.category;
+        if (itemGroup !== categoryFilter) return false;
+      }
       if (q === "") return true;
       return (
         item.name.toLowerCase().includes(q) ||
         (item.baseType?.toLowerCase().includes(q) ?? false) ||
-        item.category.toLowerCase().includes(q)
+        item.category.toLowerCase().includes(q) ||
+        (item.categoryGroup?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [combinedItems, draft?.overrides, itemQuery, pinnedOnly]);
+  }, [categoryFilter, combinedItems, draft?.overrides, itemQuery, pinnedOnly]);
 
   const pinnedCount = Object.keys(draft?.overrides ?? {}).length;
 
@@ -616,9 +669,13 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
             <EconomyTiersTab
               tiers={draft.tiers}
               tierCounts={state.status.tierCounts}
+              categoryGroups={categoryGroups}
+              disabledCategories={draft.disabledCategories ?? []}
               disabled={saving || syncing}
               strings={lf.tiers}
               onPatchTier={patchTier}
+              onToggleCategoryGroup={handleToggleCategoryGroup}
+              onSetAllCategoryGroups={handleSetAllCategoryGroups}
               onResetDefaults={() => void handleResetDefaults()}
             />
           )}
@@ -695,10 +752,13 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
               tiers={draft.tiers}
               overrides={draft.overrides}
               tierNameById={tierNameById}
+              categoryGroups={categoryGroups}
+              categoryFilter={categoryFilter}
               itemQuery={itemQuery}
               pinnedOnly={pinnedOnly}
               pinnedCount={pinnedCount}
               strings={lf.overrides}
+              onCategoryFilterChange={setCategoryFilter}
               onQueryChange={setItemQuery}
               onPinnedOnlyChange={setPinnedOnly}
               onPinChange={handlePinChange}
@@ -830,23 +890,37 @@ function NumericInput({
 interface EconomyTiersTabProps {
   tiers: LootFilterEconomyTier[];
   tierCounts?: Record<string, number>;
+  categoryGroups: string[];
+  disabledCategories: string[];
   disabled: boolean;
   strings: UIStrings["lootFilter"]["tiers"];
   onPatchTier: (
     tierId: string,
     updater: (tier: LootFilterEconomyTier) => LootFilterEconomyTier
   ) => void;
+  onToggleCategoryGroup: (group: string, enabled: boolean) => void;
+  onSetAllCategoryGroups: (enabled: boolean) => void;
   onResetDefaults: () => void;
 }
 
 function EconomyTiersTab({
   tiers,
   tierCounts,
+  categoryGroups,
+  disabledCategories,
   disabled,
   strings,
   onPatchTier,
+  onToggleCategoryGroup,
+  onSetAllCategoryGroups,
   onResetDefaults,
 }: EconomyTiersTabProps) {
+  const disabledSet = useMemo(
+    () => new Set(disabledCategories),
+    [disabledCategories]
+  );
+  const enabledCount = categoryGroups.length - disabledSet.size;
+
   return (
     <section className="space-y-3">
       {/* Live Label Preview Strip */}
@@ -896,6 +970,66 @@ function EconomyTiersTab({
                   </span>
                 </span>
               </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Per-Category Economy Filter Toggles (14 canonical groups) */}
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="font-semibold text-zinc-200">
+              {strings.categoriesHeading}
+            </span>
+            <span className="ml-2 text-[11px] text-zinc-400">
+              ({enabledCount}/{categoryGroups.length})
+            </span>
+            <p className="mt-0.5 text-[11px] text-zinc-400">
+              {strings.categoriesHelp}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onSetAllCategoryGroups(true)}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              {strings.categoriesAll}
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onSetAllCategoryGroups(false)}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            >
+              {strings.categoriesNone}
+            </button>
+          </div>
+        </div>
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {categoryGroups.map((group) => {
+            const checked = !disabledSet.has(group);
+            return (
+              <label
+                key={group}
+                className={
+                  checked
+                    ? "inline-flex cursor-pointer items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-100"
+                    : "inline-flex cursor-pointer items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1 text-[11px] text-zinc-500"
+                }
+              >
+                <input
+                  type="checkbox"
+                  aria-label={`Category ${group}`}
+                  disabled={disabled}
+                  checked={checked}
+                  onChange={(e) => onToggleCategoryGroup(group, e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>{group}</span>
+              </label>
             );
           })}
         </div>
@@ -1381,10 +1515,13 @@ interface TierOverridesTabProps {
   tiers: LootFilterEconomyTier[];
   overrides: Record<string, string>;
   tierNameById: Record<string, string>;
+  categoryGroups: string[];
+  categoryFilter: string;
   itemQuery: string;
   pinnedOnly: boolean;
   pinnedCount: number;
   strings: UIStrings["lootFilter"]["overrides"];
+  onCategoryFilterChange: (group: string) => void;
   onQueryChange: (q: string) => void;
   onPinnedOnlyChange: (pinnedOnly: boolean) => void;
   onPinChange: (itemKey: string, nextTierId: string) => void;
@@ -1396,16 +1533,25 @@ function TierOverridesTab({
   tiers,
   overrides,
   tierNameById,
+  categoryGroups,
+  categoryFilter,
   itemQuery,
   pinnedOnly,
   pinnedCount,
   strings,
+  onCategoryFilterChange,
   onQueryChange,
   onPinnedOnlyChange,
   onPinChange,
 }: TierOverridesTabProps) {
-  const truncated = items.length > MAX_RENDERED_ITEMS;
-  const visibleRows = truncated ? items.slice(0, MAX_RENDERED_ITEMS) : items;
+  // Progressive paging avoids rendering 1,300+ rows upfront while still letting users browse every item.
+  const [visibleLimit, setVisibleLimit] = useState(DEFAULT_PAGE_SIZE);
+  useEffect(() => {
+    setVisibleLimit(DEFAULT_PAGE_SIZE);
+  }, [categoryFilter, itemQuery, pinnedOnly]);
+
+  const hasMore = items.length > visibleLimit;
+  const visibleRows = hasMore ? items.slice(0, visibleLimit) : items;
 
   return (
     <section className="space-y-2.5 text-xs">
@@ -1418,8 +1564,21 @@ function TierOverridesTab({
           placeholder={strings.searchPlaceholder}
           value={itemQuery}
           onChange={(e) => onQueryChange(e.target.value)}
-          className="min-w-[200px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+          className="min-w-[180px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
         />
+        <select
+          aria-label="Filter by category group"
+          value={categoryFilter}
+          onChange={(e) => onCategoryFilterChange(e.target.value)}
+          className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100"
+        >
+          <option value="">{strings.allCategories}</option>
+          {categoryGroups.map((group) => (
+            <option key={group} value={group}>
+              {group}
+            </option>
+          ))}
+        </select>
         <label className="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-zinc-300">
           <input
             type="checkbox"
@@ -1485,7 +1644,7 @@ function TierOverridesTab({
                       )}
                     </td>
                     <td className="px-2 py-1.5 text-zinc-400">
-                      {item.category}
+                      {item.categoryGroup || item.category}
                     </td>
                     <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-zinc-200">
                       {item.autoTierId ? formatExalted(item.exaltedValue) : "—"}
@@ -1525,13 +1684,21 @@ function TierOverridesTab({
               })}
             </tbody>
           </table>
-          {truncated && (
+          {hasMore && (
             <div
               role="note"
-              className="border-t border-zinc-800 bg-zinc-900/80 px-3 py-2 text-center text-[11px] text-zinc-400"
+              className="flex items-center justify-center gap-2 border-t border-zinc-800 bg-zinc-900/80 px-3 py-2 text-[11px] text-zinc-400"
             >
-              Showing {MAX_RENDERED_ITEMS} of {items.length} items — use search
-              to filter.
+              <span>
+                Showing {visibleRows.length} of {items.length} items
+              </span>
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((n) => n + DEFAULT_PAGE_SIZE)}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+              >
+                {strings.showMore} (+{Math.min(DEFAULT_PAGE_SIZE, items.length - visibleRows.length)})
+              </button>
             </div>
           )}
         </div>

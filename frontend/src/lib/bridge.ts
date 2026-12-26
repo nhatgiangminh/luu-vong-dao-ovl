@@ -227,6 +227,7 @@ export interface LootFilterConfig {
   baseSource: LootFilterBaseSource;
   tiers: LootFilterEconomyTier[];
   overrides: Record<string, string>;
+  disabledCategories?: string[];
   customRules: LootFilterCustomRule[];
 }
 
@@ -262,6 +263,7 @@ export interface ClassifiedItem {
   name: string;
   baseType?: string;
   category: string;
+  categoryGroup?: string;
   isUnique: boolean;
   exaltedValue: number;
   autoTierId: string;
@@ -274,6 +276,7 @@ export interface LootFilterState {
   league: string;
   catalogCount: number;
   exaltedPerDivine: number;
+  categoryGroups?: string[];
   config: LootFilterConfig;
   status: LootFilterStatus;
   discovered: DiscoveredFilter[];

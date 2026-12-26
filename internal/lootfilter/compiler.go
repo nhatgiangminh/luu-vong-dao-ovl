@@ -113,7 +113,7 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 	b.WriteString("# ============================================================================\n\n")
 
 	for _, bucket := range result.Buckets {
-		if len(bucket.StandardBases) == 0 && len(bucket.UniqueBases) == 0 {
+		if len(bucket.StandardBases) == 0 && len(bucket.NormalBases) == 0 && len(bucket.UniqueBases) == 0 {
 			continue
 		}
 		tier := bucket.Tier
@@ -125,10 +125,15 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 		b.WriteString(fmt.Sprintf("# --- Economy Tier: %s (%s) ---\n", sanitizeComment(tier.Name), action))
 
 		for _, chunk := range chunkStrings(bucket.StandardBases, maxBaseTypesPerBlock) {
-			writeTierBlock(&b, tier, action, false, chunk)
+			writeTierBlock(&b, tier, action, "Rarity != Unique", chunk)
+		}
+		// Emit non-Unique Precursor Tablets strictly under "Rarity Normal" so hiding cheap white
+		// tablets never hides Magic or Rare rolled tablets (which fall through to the Base Filter).
+		for _, chunk := range chunkStrings(bucket.NormalBases, maxBaseTypesPerBlock) {
+			writeTierBlock(&b, tier, action, "Rarity Normal", chunk)
 		}
 		for _, chunk := range chunkStrings(bucket.UniqueBases, maxBaseTypesPerBlock) {
-			writeTierBlock(&b, tier, action, true, chunk)
+			writeTierBlock(&b, tier, action, "Rarity Unique", chunk)
 		}
 	}
 
@@ -243,16 +248,12 @@ func hasPoEBlockKeyword(line, keyword string) bool {
 	return next == ' ' || next == '\t' || next == '#'
 }
 
-func writeTierBlock(b *strings.Builder, tier EconomyTier, action string, isUnique bool, bases []string) {
+func writeTierBlock(b *strings.Builder, tier EconomyTier, action, rarityCond string, bases []string) {
 	b.WriteString(action)
 	b.WriteByte('\n')
-	if isUnique {
-		b.WriteString("    Rarity Unique\n")
-	} else {
-		// Prevent non-Unique economy rules from matching or hiding Uniques sharing the same BaseType
-		// (e.g., Precursor Tablets or Jewels such as Diamond/Sapphire).
-		b.WriteString("    Rarity != Unique\n")
-	}
+	b.WriteString("    ")
+	b.WriteString(rarityCond)
+	b.WriteByte('\n')
 	b.WriteString("    BaseType ==")
 	for _, base := range bases {
 		b.WriteByte(' ')

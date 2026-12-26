@@ -158,12 +158,28 @@ type CustomRule struct {
 // Config holds the user's global Dynamic Loot Filter configuration persisted in lootfilter.json.
 // Settings and Tier Overrides are shared across leagues while item prices track the active league.
 type Config struct {
-	Enabled     bool              `json:"enabled"`
-	AutoSync    bool              `json:"autoSync"`
-	BaseSource  BaseSourceConfig  `json:"baseSource"`
-	Tiers       []EconomyTier     `json:"tiers"`
-	Overrides   map[string]string `json:"overrides"`
-	CustomRules []CustomRule      `json:"customRules"`
+	Enabled            bool              `json:"enabled"`
+	AutoSync           bool              `json:"autoSync"`
+	BaseSource         BaseSourceConfig  `json:"baseSource"`
+	Tiers              []EconomyTier     `json:"tiers"`
+	Overrides          map[string]string `json:"overrides"`
+	DisabledCategories []string          `json:"disabledCategories,omitempty"`
+	CustomRules        []CustomRule      `json:"customRules"`
+}
+
+// IsCategoryGroupEnabled reports whether the given canonical category group participates
+// in Economy Tier generation (all 14 groups default to enabled when omitted from DisabledCategories).
+func (c Config) IsCategoryGroupEnabled(group string) bool {
+	target := strings.TrimSpace(group)
+	if target == "" {
+		return true
+	}
+	for _, disabled := range c.DisabledCategories {
+		if strings.EqualFold(strings.TrimSpace(disabled), target) {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultPalette returns the signature "Lưu Vong Đạo — Obsidian & Gold" 5-tier palette
@@ -249,9 +265,10 @@ func DefaultConfig() Config {
 			Mode:            BaseModeMinimal,
 			NeverSinkPreset: DefaultNeverSinkPreset,
 		},
-		Tiers:       DefaultPalette(),
-		Overrides:   make(map[string]string),
-		CustomRules: []CustomRule{},
+		Tiers:              DefaultPalette(),
+		Overrides:          make(map[string]string),
+		DisabledCategories: []string{},
+		CustomRules:        []CustomRule{},
 	}
 }
 
@@ -315,7 +332,27 @@ func (c Config) Normalize() Config {
 	}
 	c.Overrides = normOverrides
 
-	// Step 4: Normalize user Custom Rules (preserving order, stripping BOM/CR/nulls).
+	// Step 4: Normalize DisabledCategories against the canonical 14 category groups in deterministic order.
+	if len(c.DisabledCategories) == 0 {
+		c.DisabledCategories = []string{}
+	} else {
+		disabledSet := make(map[string]struct{}, len(c.DisabledCategories))
+		for _, raw := range c.DisabledCategories {
+			key := strings.ToLower(strings.TrimSpace(raw))
+			if key != "" {
+				disabledSet[key] = struct{}{}
+			}
+		}
+		normDisabled := make([]string, 0, len(disabledSet))
+		for _, canonical := range catalog.AllFilterCategoryGroups {
+			if _, off := disabledSet[strings.ToLower(canonical)]; off {
+				normDisabled = append(normDisabled, canonical)
+			}
+		}
+		c.DisabledCategories = normDisabled
+	}
+
+	// Step 5: Normalize user Custom Rules (preserving order, stripping BOM/CR/nulls).
 	if c.CustomRules == nil {
 		c.CustomRules = []CustomRule{}
 	} else {

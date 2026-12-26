@@ -496,4 +496,68 @@ describe("LootFilterWindow", () => {
     );
     expect(fake.syncLootFilter).toHaveBeenCalledTimes(1);
   });
+
+  it("toggles per-category Economy Filter groups, filters Tier Overrides by category group, and pages beyond 200 items", async () => {
+    const lf = enStrings.lootFilter;
+    const manyItems = Array.from({ length: 205 }, (_, i) => ({
+      key: `unique-${i}`,
+      name: `Unique Item ${i + 1}`,
+      baseType: `Base ${i + 1}`,
+      category: "UniqueArmours",
+      categoryGroup: "Uniques",
+      isUnique: true,
+      exaltedValue: 500 - i,
+      autoTierId: "tier_divine",
+      effectiveTierId: "tier_divine",
+      pinned: false,
+    }));
+    manyItems.push({
+      key: "bat idol",
+      name: "Bat Idol",
+      baseType: "",
+      category: "Idols",
+      categoryGroup: "Idols",
+      isUnique: false,
+      exaltedValue: 12,
+      autoTierId: "tier_high",
+      effectiveTierId: "tier_high",
+      pinned: false,
+    });
+
+    const fake = createFakeBridge({
+      ...sampleInitialState,
+      catalogCount: manyItems.length,
+      items: manyItems,
+    });
+
+    render(<LootFilterWindow bridge={fake.bridge} />);
+    await screen.findByText("Dawn of the Hunt");
+
+    // Disable Uniques category group and verify disabledCategories persists on Save.
+    const uniquesToggle = screen.getByLabelText("Category Uniques");
+    expect(uniquesToggle).toBeChecked();
+    fireEvent.click(uniquesToggle);
+    expect(uniquesToggle).not.toBeChecked();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: enStrings.actions.save }));
+    });
+    expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
+    expect(fake.saveLootFilterConfig.mock.calls[0][0].disabledCategories).toEqual([
+      "Uniques",
+    ]);
+
+    // Switch to Tier Overrides tab: initial page renders 200 items, "Show more" reveals Bat Idol.
+    fireEvent.click(screen.getByRole("tab", { name: lf.tabs.overrides }));
+    expect(screen.queryByText("Bat Idol")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Show more/i }));
+    expect(screen.getByText("Bat Idol")).toBeInTheDocument();
+
+    // Filtering by category group "Idols" isolates Bat Idol cleanly without Uniques clutter.
+    fireEvent.change(screen.getByLabelText("Filter by category group"), {
+      target: { value: "Idols" },
+    });
+    expect(screen.getByText("Bat Idol")).toBeInTheDocument();
+    expect(screen.queryByText("Unique Item 1")).not.toBeInTheDocument();
+  });
 });
