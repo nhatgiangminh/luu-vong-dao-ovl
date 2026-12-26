@@ -8,6 +8,7 @@ import type {
   LootFilterEconomyTier,
   LootFilterRGBA,
   LootFilterState,
+  LootFilterTheme,
   NeverSinkPreset,
   OverlayBridge,
 } from "../lib/bridge";
@@ -451,6 +452,31 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
     return [...DEFAULT_CATEGORY_GROUPS];
   }, [state?.categoryGroups]);
 
+  // Apply only visual & audio styling from a Filter Theme onto the current draft tiers,
+  // strictly preserving price thresholds, Show/Hide visibility, Tier Overrides, and Custom Rules.
+  const handleApplyTheme = (theme: LootFilterTheme) => {
+    const byId = new Map(theme.tiers.map((t) => [t.id, t]));
+    updateDraft((prev) => ({
+      ...prev,
+      tiers: prev.tiers.map((tier) => {
+        const styled = byId.get(tier.id);
+        if (!styled) return tier;
+        return {
+          ...tier,
+          fontSize: styled.fontSize,
+          textColor: { ...styled.textColor },
+          borderColor: { ...styled.borderColor },
+          bgColor: { ...styled.bgColor },
+          beamColor: styled.beamColor,
+          beamTemp: styled.beamTemp,
+          minimapIcon: { ...styled.minimapIcon },
+          alertSound: { ...styled.alertSound },
+        };
+      }),
+    }));
+    setNotice(`${lf.tiers.themeAppliedPrefix} ${theme.name}`);
+  };
+
   const handleToggleCategoryGroup = (group: string, enabled: boolean) => {
     updateDraft((prev) => {
       const nextSet = new Set(prev.disabledCategories ?? []);
@@ -669,11 +695,13 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
             <EconomyTiersTab
               tiers={draft.tiers}
               tierCounts={state.status.tierCounts}
+              themes={state.themes ?? []}
               categoryGroups={categoryGroups}
               disabledCategories={draft.disabledCategories ?? []}
               disabled={saving || syncing}
               strings={lf.tiers}
               onPatchTier={patchTier}
+              onApplyTheme={handleApplyTheme}
               onToggleCategoryGroup={handleToggleCategoryGroup}
               onSetAllCategoryGroups={handleSetAllCategoryGroups}
               onResetDefaults={() => void handleResetDefaults()}
@@ -890,6 +918,7 @@ function NumericInput({
 interface EconomyTiersTabProps {
   tiers: LootFilterEconomyTier[];
   tierCounts?: Record<string, number>;
+  themes: LootFilterTheme[];
   categoryGroups: string[];
   disabledCategories: string[];
   disabled: boolean;
@@ -898,6 +927,7 @@ interface EconomyTiersTabProps {
     tierId: string,
     updater: (tier: LootFilterEconomyTier) => LootFilterEconomyTier
   ) => void;
+  onApplyTheme: (theme: LootFilterTheme) => void;
   onToggleCategoryGroup: (group: string, enabled: boolean) => void;
   onSetAllCategoryGroups: (enabled: boolean) => void;
   onResetDefaults: () => void;
@@ -906,11 +936,13 @@ interface EconomyTiersTabProps {
 function EconomyTiersTab({
   tiers,
   tierCounts,
+  themes,
   categoryGroups,
   disabledCategories,
   disabled,
   strings,
   onPatchTier,
+  onApplyTheme,
   onToggleCategoryGroup,
   onSetAllCategoryGroups,
   onResetDefaults,
@@ -919,7 +951,7 @@ function EconomyTiersTab({
     () => new Set(disabledCategories),
     [disabledCategories]
   );
-  const enabledCount = categoryGroups.length - disabledSet.size;
+  const enabledCount = categoryGroups.filter((g) => !disabledSet.has(g)).length;
 
   return (
     <section className="space-y-3">
@@ -973,6 +1005,52 @@ function EconomyTiersTab({
             );
           })}
         </div>
+
+        {/* Built-In Filter Theme 1-Click Presets */}
+        {themes.length > 0 && (
+          <div className="mt-3 border-t border-zinc-800/80 pt-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-zinc-300">
+                {strings.themesLabel}
+              </span>
+              <span className="text-[10px] text-zinc-400">
+                {strings.themesHelp}
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {themes.map((theme) => (
+                <button
+                  key={theme.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onApplyTheme(theme)}
+                  className="flex flex-col gap-1 rounded border border-zinc-700/80 bg-zinc-900/80 p-2 text-left hover:border-amber-400/60 hover:bg-zinc-900 disabled:opacity-50"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-100">
+                      {theme.name}
+                    </span>
+                    <div className="flex items-center gap-1" aria-hidden="true">
+                      {theme.tiers.slice(0, 4).map((t) => (
+                        <span
+                          key={t.id}
+                          style={{
+                            backgroundColor: rgbaToCSS(t.bgColor),
+                            borderColor: rgbaToCSS(t.borderColor),
+                          }}
+                          className="h-3 w-3 rounded-sm border"
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <span className="text-[10px] leading-snug text-zinc-400">
+                    {theme.description}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Per-Category Economy Filter Toggles (14 canonical groups) */}

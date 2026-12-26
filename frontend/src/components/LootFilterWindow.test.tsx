@@ -560,4 +560,58 @@ describe("LootFilterWindow", () => {
     expect(screen.getByText("Bat Idol")).toBeInTheDocument();
     expect(screen.queryByText("Unique Item 1")).not.toBeInTheDocument();
   });
+
+  it("applies a built-in Filter Theme in 1 click without overwriting thresholds, Show/Hide, or Tier Overrides", async () => {
+    const classicDivine = {
+      ...defaultObsidianConfig.tiers[0],
+      bgColor: { r: 247, g: 241, b: 227, a: 255 },
+      textColor: { r: 185, g: 28, b: 28, a: 255 },
+      borderColor: { r: 220, g: 38, b: 38, a: 255 },
+      beamColor: "Red",
+    };
+    const fake = createFakeBridge({
+      ...sampleInitialState,
+      config: {
+        ...defaultObsidianConfig,
+        tiers: defaultObsidianConfig.tiers.map((t) =>
+          t.id === "tier_low" ? { ...t, visible: true } : t
+        ),
+        overrides: { "orb of alchemy": "tier_high" },
+      },
+      themes: [
+        {
+          id: "obsidian_gold",
+          name: "Obsidian & Gold",
+          description: "Signature gold and jade.",
+          tiers: defaultObsidianConfig.tiers,
+        },
+        {
+          id: "wraeclast_classic",
+          name: "Wraeclast Classic+",
+          description: "Classic PoE2 aesthetic with high readability.",
+          tiers: [classicDivine, ...defaultObsidianConfig.tiers.slice(1)],
+        },
+      ],
+    });
+
+    render(<LootFilterWindow bridge={fake.bridge} />);
+    await screen.findByText("Dawn of the Hunt");
+
+    // Click Wraeclast Classic+ theme button and Save.
+    fireEvent.click(screen.getByRole("button", { name: /Wraeclast Classic\+/i }));
+    expect(
+      screen.getByText(/Applied Filter Theme: Wraeclast Classic\+/i)
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: enStrings.actions.save }));
+    });
+    expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
+    const saved = fake.saveLootFilterConfig.mock.calls[0][0];
+    expect(saved.tiers[0].bgColor).toEqual({ r: 247, g: 241, b: 227, a: 255 });
+    expect(saved.tiers[0].beamColor).toBe("Red");
+    // Preserved user visibility override (Low = Show) and Tier Overrides!
+    expect(saved.tiers[2].visible).toBe(true);
+    expect(saved.overrides).toEqual({ "orb of alchemy": "tier_high" });
+  });
 });
