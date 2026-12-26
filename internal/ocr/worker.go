@@ -28,8 +28,9 @@ type workerRequest struct {
 }
 
 type workerResponse struct {
-	Lines []string `json:"lines"`
-	Err   string   `json:"err,omitempty"`
+	Lines []string         `json:"lines"`
+	Boxes []RecognizedLine `json:"boxes,omitempty"`
+	Err   string           `json:"err,omitempty"`
 }
 
 // cappedTailBuffer is a concurrency-safe writer that retains at most capBytes of the
@@ -105,6 +106,20 @@ func NewProcessRecognizer(cmdFactory func() *exec.Cmd) *ProcessRecognizer {
 // Recognize encodes img as PNG and sends it to the persistent worker, starting it lazily
 // on first use and restarting transparently if a previous worker exited unexpectedly.
 func (r *ProcessRecognizer) Recognize(ctx context.Context, img image.Image) ([]string, error) {
+	positioned, err := r.RecognizePositioned(ctx, img)
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, 0, len(positioned))
+	for _, p := range positioned {
+		lines = append(lines, p.Text)
+	}
+	return lines, nil
+}
+
+// RecognizePositioned encodes img as PNG and returns recognized text lines along with
+// per-line BoundingRect geometry when emitted by the worker.
+func (r *ProcessRecognizer) RecognizePositioned(ctx context.Context, img image.Image) ([]RecognizedLine, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -115,7 +130,7 @@ func (r *ProcessRecognizer) Recognize(ctx context.Context, img image.Image) ([]s
 		return nil, fmt.Errorf("empty image for OCR")
 	}
 
-	// Encode PNG before acquiring callMu so slow encoding never blocks Close().
+	// Step 1: Encode PNG before acquiring callMu so slow encoding never blocks Close().
 	var pngBuf bytes.Buffer
 	if err := png.Encode(&pngBuf, img); err != nil {
 		return nil, fmt.Errorf("encode OCR PNG: %w", err)
@@ -131,7 +146,7 @@ func (r *ProcessRecognizer) Recognize(ctx context.Context, img image.Image) ([]s
 	r.callMu.Lock()
 	defer r.callMu.Unlock()
 
-	// Re-check closed state and ctx deadline AFTER acquiring callMu so a caller whose
+	// Step 2: Re-check closed state and ctx deadline AFTER acquiring callMu so a caller whose
 	// deadline expired while queued never touches or kills a healthy warm worker.
 	if r.isClosed() {
 		return nil, ErrClosed
@@ -140,7 +155,7 @@ func (r *ProcessRecognizer) Recognize(ctx context.Context, img image.Image) ([]s
 		return nil, err
 	}
 
-	// Attempt once; if an already-warm worker died mid-idle (broken pipe/EOF), restart once cleanly.
+	// Step 3: Attempt once; if an already-warm worker died mid-idle (broken pipe/EOF), restart once cleanly.
 	wasWarm := r.cmd != nil
 	lines, err := r.callLocked(ctx, reqBytes)
 	if err != nil && wasWarm && !r.isClosed() && ctx.Err() == nil && isTransportCrash(err) {
@@ -250,7 +265,7 @@ func isTransportCrash(err error) bool {
 	return errors.As(err, &te)
 }
 
-func (r *ProcessRecognizer) callLocked(ctx context.Context, reqBytes []byte) ([]string, error) {
+func (r *ProcessRecognizer) callLocked(ctx context.Context, reqBytes []byte) ([]RecognizedLine, error) {
 	if err := r.ensureStartedLocked(); err != nil {
 		return nil, err
 	}
@@ -311,7 +326,14 @@ func (r *ProcessRecognizer) callLocked(ctx context.Context, reqBytes []byte) ([]
 		if resp.Err != "" {
 			return nil, fmt.Errorf("windows ocr: %s", resp.Err)
 		}
-		return resp.Lines, nil
+		if len(resp.Boxes) > 0 {
+			return resp.Boxes, nil
+		}
+		outLines := make([]RecognizedLine, 0, len(resp.Lines))
+		for _, s := range resp.Lines {
+			outLines = append(outLines, RecognizedLine{Text: s})
+		}
+		return outLines, nil
 	}
 }
 

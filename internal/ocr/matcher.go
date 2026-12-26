@@ -1,7 +1,10 @@
 package ocr
 
 import (
+	"image"
+	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -11,21 +14,23 @@ import (
 )
 
 const (
-	minFuzzyLabelLen = 5
-	maxFuzzyRatio    = 0.18
-	maxStackCount    = 999999
+	minFuzzyLabelLen       = 5
+	maxFuzzyRatio          = 0.18
+	maxStackCount          = 999999
+	minSingleTokenWindowLn = 6
 )
 
-// MatchResult describes a Ground Check OCR match against an eligible currency or
-// league consumable entry in the local Price Catalog.
+// MatchResult describes a Ground Check OCR match against an eligible currency,
+// league consumable, or Lineage Support Gem entry in the local Price Catalog.
 type MatchResult struct {
-	Found      bool
-	Entry      catalog.Entry
-	StackSize  int
-	RawText    string
-	MatchedKey string
-	Exact      bool
-	Distance   int
+	Found          bool
+	Entry          catalog.Entry
+	StackSize      int
+	RawText        string
+	MatchedKey     string
+	Exact          bool
+	Distance       int
+	DiagnosticText string
 }
 
 type indexedEntry struct {
@@ -41,36 +46,53 @@ var (
 	stackPrefixXRe = regexp.MustCompile(`^[xX×]\s*(\d[\d,]*)\s+(.+)$`)
 	stackSpaceRe   = regexp.MustCompile(`^(\d[\d,]*)\s+([A-Za-z].+)$`)
 
+	// Synthetic level-suffixed catalog names (e.g. "Uncut Skill Gem (Level 20)") never appear
+	// verbatim on ground labels.
+	gemLevelSuffixRe = regexp.MustCompile(`\s*\(level\s+\d+\)\s*$`)
+
 	labelPunctReplacer = strings.NewReplacer("’", "'", "‘", "'", "`", "'", "–", " ", "—", " ", "-", " ")
-	// Fold classic OCR look-alike groups (0/o, i/l/1/|, 5/s) for Pass 2 & Pass 3 matching.
+	// Fold classic OCR look-alike groups (0/o, i/l/1/|, 5/s) for Pass 2, Pass 3, and Pass 4 matching.
 	confusableReplacer = strings.NewReplacer("0", "o", "i", "l", "1", "l", "|", "l", "5", "s")
 )
 
 // IsGroundCheckEligible reports whether a Price Catalog entry belongs to the standardized
-// currency / league consumable subset targeted by Ground Check OCR.
-// Strictly excludes Gear, Uniques (identified by BaseType or "Unique*" category), and Gems
-// so Ground Check stays 100% independent of custom loot filter colors.
+// subset targeted by Ground Check OCR (currencies, league consumables, and fixed-name Lineage
+// Support Gems). Strictly excludes Gear, Uniques, Uncut Gems, and Precursor Tablets (whose
+// unidentified Unique ground labels share identical text with white tablets) per ADR 0004.
 func IsGroundCheckEligible(entry catalog.Entry) bool {
 	if entry.ExaltedValue <= 0 || strings.TrimSpace(entry.Name) == "" {
 		return false
 	}
-	// Uniques and gear bases carry a BaseType in our normalized catalog.
+	// Step 1: Reject entries carrying a BaseType (Uniques, Precursor Tablets, and gear bases)
+	// and synthetic level-suffixed names.
 	if strings.TrimSpace(entry.BaseType) != "" {
 		return false
 	}
+	nameLower := strings.ToLower(strings.TrimSpace(entry.Name))
+	if gemLevelSuffixRe.MatchString(nameLower) {
+		return false
+	}
 
+	// Step 2: Allow Lineage Support Gems and Forgemarks explicitly while excluding Uniques,
+	// Precursor Tablets, Uncut Gems, Waystones, and equipment categories.
 	cat := strings.ToLower(strings.TrimSpace(entry.Category))
+	if cat == "lineagesupportgems" || cat == "forgemarks" {
+		return true
+	}
 	if strings.HasPrefix(cat, "unique") {
 		return false
 	}
 	excludedSubstrings := []string{
 		"gear", "weapon", "armour", "armor", "accessory", "accessories",
-		"flask", "jewel", "charm", "gem",
+		"flask", "jewel", "charm", "tablet", "waystone", "uncut",
 	}
 	for _, bad := range excludedSubstrings {
 		if strings.Contains(cat, bad) {
 			return false
 		}
+	}
+	if cat == "gem" || cat == "gems" || strings.HasSuffix(cat, "gem") || strings.HasSuffix(cat, "gems") {
+		return false
 	}
 	return true
 }
@@ -106,15 +128,27 @@ func ParseStackAndLabel(raw string) (stack int, label string) {
 	return stack, cleanOuterNoise(label)
 }
 
-// MatchCurrency matches OCR text lines strictly against eligible currency & league consumable
-// entries in snap. Exact matches win first, followed by OCR-confusable exact matches, and
-// finally bounded Levenshtein fuzzy matching (rejecting ambiguous ties).
+// MatchCurrency matches plain OCR text lines strictly against eligible standardized entries in snap.
 func MatchCurrency(lines []string, snap catalog.Snapshot) MatchResult {
+	positioned := make([]RecognizedLine, 0, len(lines))
+	for _, l := range lines {
+		positioned = append(positioned, RecognizedLine{Text: l})
+	}
+	return MatchCurrencyPositioned(positioned, image.Rectangle{}, snap)
+}
+
+// MatchCurrencyPositioned ranks OCR lines by BoundingRect proximity to the cursor center
+// (center of imgBounds), then matches against eligible entries in snap via:
+//   - Pass 1: exact normalized match (with optional vertical border-glyph stripping)
+//   - Pass 2: unambiguous OCR-confusable match (0/o, 1/i/l/|, 5/s)
+//   - Pass 3: bounded Levenshtein fuzzy match (rejecting ambiguous ties)
+//   - Pass 4: token-window substring match inside noisy multi-label/HUD lines
+func MatchCurrencyPositioned(lines []RecognizedLine, imgBounds image.Rectangle, snap catalog.Snapshot) MatchResult {
 	if len(lines) == 0 || len(snap.Entries) == 0 {
 		return MatchResult{}
 	}
 
-	// Step 1: Index eligible currency & league consumable entries (excluding Gear/Uniques/Gems).
+	// Step 1: Index eligible entries (currencies, league drops, Lineage Support Gems).
 	byKey := make(map[string]catalog.Entry, len(snap.Entries))
 	byConfusable := make(map[string][]string, len(snap.Entries))
 	indexed := make([]indexedEntry, 0, len(snap.Entries))
@@ -144,56 +178,60 @@ func MatchCurrency(lines []string, snap catalog.Snapshot) MatchResult {
 		return MatchResult{}
 	}
 
-	// Step 2: Build candidate strings with adjacent pairs first so split-line stack counts
-	// (e.g. ["3x", "EXALTED ORB"]) and wrapped names preserve their full stack & text before
-	// falling back to individual lines.
-	rawCandidates := buildCandidateStrings(lines)
+	// Step 2: Build candidate strings ordered by cursor-center proximity while preserving
+	// vertically adjacent reading-order pairs (for wrapped names & split-line stack counts).
+	rawCandidates := buildPositionedCandidates(lines, imgBounds)
+	if len(rawCandidates) == 0 {
+		return MatchResult{}
+	}
 
-	// Step 3: Pass 1 — exact normalized match.
+	// Step 3: Pass 1 — exact normalized match (checking both raw and border-stripped variants).
 	for _, cand := range rawCandidates {
-		stack, label := ParseStackAndLabel(cand)
-		norm := normalizeOCRLabel(label)
-		if norm == "" {
-			continue
-		}
-		if entry, ok := byKey[norm]; ok {
-			return MatchResult{
-				Found:      true,
-				Entry:      entry,
-				StackSize:  stack,
-				RawText:    cand,
-				MatchedKey: norm,
-				Exact:      true,
-				Distance:   0,
+		for _, variant := range borderTrimVariants(cand) {
+			stack, label := ParseStackAndLabel(variant)
+			norm := normalizeOCRLabel(label)
+			if norm == "" {
+				continue
+			}
+			if entry, ok := byKey[norm]; ok {
+				return MatchResult{
+					Found:      true,
+					Entry:      entry,
+					StackSize:  stack,
+					RawText:    cand,
+					MatchedKey: norm,
+					Exact:      true,
+					Distance:   0,
+				}
 			}
 		}
 	}
 
-	// Step 4: Pass 2 — exact match after folding common OCR confusables (0->o, 1/|->l, 5->s),
-	// accepted only when unambiguous (exactly 1 catalog item shares the folded key).
+	// Step 4: Pass 2 — unambiguous exact match after folding OCR confusables (0->o, 1/i/|->l, 5->s).
 	for _, cand := range rawCandidates {
-		stack, label := ParseStackAndLabel(cand)
-		norm := normalizeOCRLabel(label)
-		if norm == "" {
-			continue
-		}
-		matches := byConfusable[foldOCRConfusables(norm)]
-		if len(matches) == 1 {
-			key := matches[0]
-			return MatchResult{
-				Found:      true,
-				Entry:      byKey[key],
-				StackSize:  stack,
-				RawText:    cand,
-				MatchedKey: key,
-				Exact:      false,
-				Distance:   levenshtein(norm, key),
+		for _, variant := range borderTrimVariants(cand) {
+			stack, label := ParseStackAndLabel(variant)
+			norm := normalizeOCRLabel(label)
+			if norm == "" {
+				continue
+			}
+			matches := byConfusable[foldOCRConfusables(norm)]
+			if len(matches) == 1 {
+				key := matches[0]
+				return MatchResult{
+					Found:      true,
+					Entry:      byKey[key],
+					StackSize:  stack,
+					RawText:    cand,
+					MatchedKey: key,
+					Exact:      false,
+					Distance:   levenshtein(norm, key),
+				}
 			}
 		}
 	}
 
-	// Step 5: Pass 3 — strict bounded Levenshtein fuzzy match across all candidates using
-	// Unicode rune counts consistently so non-ASCII OCR noise cannot skew length/ratio gates.
+	// Step 5: Pass 3 — strict bounded Levenshtein fuzzy match across candidates (Unicode rune lengths).
 	var (
 		bestKey   string
 		bestCand  string
@@ -204,50 +242,52 @@ func MatchCurrency(lines []string, snap catalog.Snapshot) MatchResult {
 	)
 
 	for _, cand := range rawCandidates {
-		stack, label := ParseStackAndLabel(cand)
-		norm := normalizeOCRLabel(label)
-		foldedCand := foldOCRConfusables(norm)
-		candRunes := utf8.RuneCountInString(foldedCand)
-		if candRunes < minFuzzyLabelLen {
-			continue
-		}
-
-		for _, item := range indexed {
-			maxDist := maxFuzzyDistance(item.runeLen)
-			if maxDist == 0 {
-				continue
-			}
-			lenDiff := candRunes - item.runeLen
-			if lenDiff < 0 {
-				lenDiff = -lenDiff
-			}
-			if lenDiff > maxDist {
+		for _, variant := range borderTrimVariants(cand) {
+			stack, label := ParseStackAndLabel(variant)
+			norm := normalizeOCRLabel(label)
+			foldedCand := foldOCRConfusables(norm)
+			candRunes := utf8.RuneCountInString(foldedCand)
+			if candRunes < minFuzzyLabelLen {
 				continue
 			}
 
-			dist := levenshtein(foldedCand, item.folded)
-			if dist > maxDist {
-				continue
-			}
-			maxLen := item.runeLen
-			if candRunes > maxLen {
-				maxLen = candRunes
-			}
-			ratio := float64(dist) / float64(maxLen)
-			if ratio > maxFuzzyRatio {
-				continue
-			}
+			for _, item := range indexed {
+				maxDist := maxFuzzyDistance(item.runeLen)
+				if maxDist == 0 {
+					continue
+				}
+				lenDiff := candRunes - item.runeLen
+				if lenDiff < 0 {
+					lenDiff = -lenDiff
+				}
+				if lenDiff > maxDist {
+					continue
+				}
 
-			switch {
-			case dist < bestDist || (dist == bestDist && ratio < bestRatio-1e-9):
-				bestDist = dist
-				bestRatio = ratio
-				bestKey = item.key
-				bestCand = cand
-				bestStack = stack
-				ambiguous = false
-			case dist == bestDist && item.key != bestKey && ratio <= bestRatio+1e-9:
-				ambiguous = true
+				dist := levenshtein(foldedCand, item.folded)
+				if dist > maxDist {
+					continue
+				}
+				maxLen := item.runeLen
+				if candRunes > maxLen {
+					maxLen = candRunes
+				}
+				ratio := float64(dist) / float64(maxLen)
+				if ratio > maxFuzzyRatio {
+					continue
+				}
+
+				switch {
+				case dist < bestDist || (dist == bestDist && ratio < bestRatio-1e-9):
+					bestDist = dist
+					bestRatio = ratio
+					bestKey = item.key
+					bestCand = cand
+					bestStack = stack
+					ambiguous = false
+				case dist == bestDist && item.key != bestKey && ratio <= bestRatio+1e-9:
+					ambiguous = true
+				}
 			}
 		}
 	}
@@ -264,28 +304,246 @@ func MatchCurrency(lines []string, snap catalog.Snapshot) MatchResult {
 		}
 	}
 
+	// Step 6: Pass 4 — contiguous token-window substring match for noisy lines where an adjacent
+	// HUD element or neighboring loot label merged onto the same OCR line (longest window wins).
+	for _, cand := range rawCandidates {
+		if res := matchTokenWindow(cand, byKey, byConfusable); res.Found {
+			return res
+		}
+	}
+
 	return MatchResult{}
 }
 
-func buildCandidateStrings(lines []string) []string {
-	cleaned := make([]string, 0, len(lines))
+// orderLinesByCenter returns non-empty RecognizedLines ordered by proximity to the capture center
+// (weighting vertical distance 2x because PoE2 ground labels stack vertically). When BoundingRect
+// data is unavailable, original top-to-bottom order is preserved.
+func orderLinesByCenter(lines []RecognizedLine, imgBounds image.Rectangle) []RecognizedLine {
+	type rankedLine struct {
+		line    RecognizedLine
+		origIdx int
+		distSq  float64
+	}
+
+	ranked := make([]rankedLine, 0, len(lines))
+	hasAnyBox := !imgBounds.Empty()
+	cx := float64(imgBounds.Min.X) + float64(imgBounds.Dx())/2.0
+	cy := float64(imgBounds.Min.Y) + float64(imgBounds.Dy())/2.0
+
+	anyBoxFound := false
+	for i, l := range lines {
+		txt := strings.TrimSpace(l.Text)
+		if txt == "" {
+			continue
+		}
+		l.Text = txt
+		d := float64(i)
+		if hasAnyBox && l.HasBox {
+			anyBoxFound = true
+			d = centerDistanceSq(l, cx, cy)
+		}
+		ranked = append(ranked, rankedLine{line: l, origIdx: i, distSq: d})
+	}
+	if anyBoxFound {
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].line.HasBox != ranked[j].line.HasBox {
+				return ranked[i].line.HasBox
+			}
+			return ranked[i].distSq < ranked[j].distSq
+		})
+	}
+
+	out := make([]RecognizedLine, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.line
+	}
+	return out
+}
+
+func buildPositionedCandidates(lines []RecognizedLine, imgBounds image.Rectangle) []string {
+	cleaned := make([]RecognizedLine, 0, len(lines))
+	anyBox := false
 	for _, l := range lines {
-		if t := strings.TrimSpace(l); t != "" {
-			cleaned = append(cleaned, t)
+		if t := strings.TrimSpace(l.Text); t != "" {
+			l.Text = t
+			if l.HasBox {
+				anyBox = true
+			}
+			cleaned = append(cleaned, l)
 		}
 	}
 	if len(cleaned) == 0 {
 		return nil
 	}
 
-	// Emit adjacent joined pairs before standalone lines so split stack prefixes
-	// (e.g. ["3x", "EXALTED ORB"]) match with StackSize=3 instead of falling back to 1.
-	out := make([]string, 0, len(cleaned)*2)
-	for i := 0; i+1 < len(cleaned); i++ {
-		out = append(out, cleaned[i]+" "+cleaned[i+1])
+	// Fallback when no bounding boxes exist: preserve original reading-order pairs before singles.
+	if !anyBox || imgBounds.Empty() {
+		out := make([]string, 0, len(cleaned)*2)
+		for i := 0; i+1 < len(cleaned); i++ {
+			out = append(out, cleaned[i].Text+" "+cleaned[i+1].Text)
+		}
+		for _, l := range cleaned {
+			out = append(out, l.Text)
+		}
+		return out
 	}
-	out = append(out, cleaned...)
+
+	// Rank indices by proximity to capture center while allowing vertically close reading-order
+	// neighbors (wrapped multi-line names / split stack prefixes) to pair before standalone lines.
+	cx := float64(imgBounds.Min.X) + float64(imgBounds.Dx())/2.0
+	cy := float64(imgBounds.Min.Y) + float64(imgBounds.Dy())/2.0
+	order := make([]int, len(cleaned))
+	dists := make([]float64, len(cleaned))
+	for i, l := range cleaned {
+		order[i] = i
+		if l.HasBox {
+			dists[i] = centerDistanceSq(l, cx, cy)
+		} else {
+			dists[i] = math.MaxFloat64
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return dists[order[a]] < dists[order[b]]
+	})
+
+	seen := make(map[string]struct{}, len(cleaned)*3)
+	out := make([]string, 0, len(cleaned)*3)
+	add := func(s string) {
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+
+	for _, idx := range order {
+		cur := cleaned[idx]
+		// Pair with an immediately preceding or following reading-order line only if vertically adjacent
+		// (same wrapped label / split stack prefix), never merging distant stacked drop labels.
+		if idx > 0 && areVerticallyAdjacent(cleaned[idx-1], cur) {
+			add(cleaned[idx-1].Text + " " + cur.Text)
+		}
+		if idx+1 < len(cleaned) && areVerticallyAdjacent(cur, cleaned[idx+1]) {
+			add(cur.Text + " " + cleaned[idx+1].Text)
+		}
+		add(cur.Text)
+	}
 	return out
+}
+
+func centerDistanceSq(l RecognizedLine, cx, cy float64) float64 {
+	dx := (l.X + l.Width/2.0) - cx
+	dy := ((l.Y + l.Height/2.0) - cy) * 2.0
+	return dx*dx + dy*dy
+}
+
+func areVerticallyAdjacent(upper, lower RecognizedLine) bool {
+	if !upper.HasBox || !lower.HasBox {
+		return true
+	}
+	maxH := upper.Height
+	if lower.Height > maxH {
+		maxH = lower.Height
+	}
+	if maxH <= 0 {
+		return true
+	}
+	gap := lower.Y - (upper.Y + upper.Height)
+	return gap >= -maxH*0.5 && gap <= maxH*1.2
+}
+
+// borderTrimVariants returns cand plus an optional variant with stray single-character vertical
+// loot-filter border glyphs (I, l, 1, |) stripped from the outer edges.
+func borderTrimVariants(cand string) []string {
+	trimmed := trimVerticalBorderTokens(cand)
+	if trimmed == "" || trimmed == cand {
+		return []string{cand}
+	}
+	return []string{cand, trimmed}
+}
+
+func trimVerticalBorderTokens(raw string) string {
+	fields := strings.Fields(cleanOuterNoise(raw))
+	if len(fields) < 2 {
+		return raw
+	}
+	// Strip leading non-digit vertical border tokens ("I", "l", "|") and trailing ("I", "l", "1", "|").
+	// Leading "1" is preserved because "1 Exalted Orb" is a valid stack count handled by ParseStackAndLabel.
+	start := 0
+	for start < len(fields)-1 && isLeadingBorderToken(fields[start]) {
+		start++
+	}
+	end := len(fields)
+	for end > start+1 && isTrailingBorderToken(fields[end-1]) {
+		end--
+	}
+	return strings.Join(fields[start:end], " ")
+}
+
+func isLeadingBorderToken(tok string) bool {
+	return tok == "I" || tok == "l" || tok == "|" || tok == "[" || tok == "]"
+}
+
+func isTrailingBorderToken(tok string) bool {
+	return tok == "I" || tok == "l" || tok == "1" || tok == "|" || tok == "[" || tok == "]"
+}
+
+func matchTokenWindow(raw string, byKey map[string]catalog.Entry, byConfusable map[string][]string) MatchResult {
+	fields := strings.Fields(cleanOuterNoise(raw))
+	if len(fields) < 2 {
+		return MatchResult{}
+	}
+
+	// Scan contiguous token windows from longest to shortest so multi-word item names
+	// (e.g. "Greater Essence of Haste") always beat shorter substrings.
+	for winLen := len(fields); winLen >= 1; winLen-- {
+		for start := 0; start+winLen <= len(fields); start++ {
+			if winLen == len(fields) {
+				// Full-line candidates were already checked in Passes 1-3.
+				continue
+			}
+			windowRaw := strings.Join(fields[start:start+winLen], " ")
+			norm := normalizeOCRLabel(windowRaw)
+			if norm == "" {
+				continue
+			}
+			if winLen == 1 && utf8.RuneCountInString(norm) < minSingleTokenWindowLn {
+				continue
+			}
+
+			var (
+				matchedKey string
+				exact      bool
+			)
+			if _, ok := byKey[norm]; ok {
+				matchedKey = norm
+				exact = true
+			} else if matches := byConfusable[foldOCRConfusables(norm)]; len(matches) == 1 {
+				matchedKey = matches[0]
+			}
+			if matchedKey == "" {
+				continue
+			}
+
+			// Recover an immediately preceding stack token (e.g. "GOLD 3x EXALTED ORB" -> stack 3).
+			stack := 1
+			if start > 0 {
+				if parsedStack, _ := ParseStackAndLabel(fields[start-1] + " " + windowRaw); parsedStack > 1 {
+					stack = parsedStack
+				}
+			}
+
+			return MatchResult{
+				Found:      true,
+				Entry:      byKey[matchedKey],
+				StackSize:  stack,
+				RawText:    raw,
+				MatchedKey: matchedKey,
+				Exact:      exact,
+				Distance:   levenshtein(norm, matchedKey),
+			}
+		}
+	}
+	return MatchResult{}
 }
 
 func cleanOuterNoise(s string) string {
@@ -313,7 +571,7 @@ func normalizeOCRLabel(s string) string {
 		return ""
 	}
 	// Normalize curly apostrophes/dashes and keep letters, digits, apostrophes, interior '|',
-	// and single spaces so foldOCRConfusables can fold '|' -> 'l' in Pass 2 & Pass 3.
+	// and single spaces so foldOCRConfusables can fold '|' -> 'l' in Pass 2-4.
 	s = labelPunctReplacer.Replace(s)
 
 	var b strings.Builder

@@ -2,11 +2,11 @@ package win32
 
 import "image"
 
-// DefaultGroundCaptureWidth and DefaultGroundCaptureHeight define the cursor-centered
-// screen region (~420x90px) grabbed during on-demand Ground Check OCR.
+// DefaultGroundCaptureWidth and DefaultGroundCaptureHeight define the logical 100%-DPI
+// cursor-centered screen region (560x140px) grabbed during on-demand Ground Check OCR.
 const (
-	DefaultGroundCaptureWidth  = 420
-	DefaultGroundCaptureHeight = 90
+	DefaultGroundCaptureWidth  = 560
+	DefaultGroundCaptureHeight = 140
 )
 
 // ClampCaptureRect computes a width x height capture rectangle centered on (centerX, centerY)
