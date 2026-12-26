@@ -126,6 +126,11 @@ export const enStrings = {
       beamNone: "None",
       minimap: "Minimap",
       sound: "Sound",
+      categoriesHeading: "Economy Filter Categories",
+      categoriesHelp:
+        "Choose which Price Catalog item groups receive dynamic Economy Tier rules (unchecked groups fall through to your Base Filter).",
+      categoriesAll: "All",
+      categoriesNone: "None",
     },
     sources: {
       heading: "Read-Only Base Filter (Appended Below Economy Tiers)",
@@ -150,7 +155,9 @@ export const enStrings = {
     },
     overrides: {
       searchPlaceholder: "Search item name or Unique BaseType...",
+      allCategories: "All categories",
       pinnedOnly: "Pinned only",
+      showMore: "Show more",
       emptyCatalog: "No Price Catalog items loaded yet — refresh Price Catalog first.",
       noMatches: "No items match the current search filter.",
       colItem: "Item",

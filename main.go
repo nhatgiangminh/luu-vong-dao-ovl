@@ -64,6 +64,7 @@ type lootFilterStatePayload struct {
 	League           string                        `json:"league"`
 	CatalogCount     int                           `json:"catalogCount"`
 	ExaltedPerDivine float64                       `json:"exaltedPerDivine"`
+	CategoryGroups   []string                      `json:"categoryGroups"`
 	Config           lootfilter.Config             `json:"config"`
 	Status           lootfilter.Status             `json:"status"`
 	Discovered       []lootfilter.DiscoveredFilter `json:"discovered"`
@@ -236,10 +237,14 @@ func (b *OverlayBindings) GetLootFilterState() (lootFilterStatePayload, error) {
 		items = []lootfilter.ClassifiedItem{}
 	}
 
+	categoryGroups := make([]string, len(catalog.AllFilterCategoryGroups))
+	copy(categoryGroups, catalog.AllFilterCategoryGroups)
+
 	return lootFilterStatePayload{
 		League:           league,
 		CatalogCount:     len(snap.Entries),
 		ExaltedPerDivine: snap.Rates.ExaltedPerDivine,
+		CategoryGroups:   categoryGroups,
 		Config:           cfg,
 		Status:           mgr.Status(),
 		Discovered:       discovered,

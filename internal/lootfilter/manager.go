@@ -313,6 +313,10 @@ func cloneConfig(cfg Config) Config {
 			cp.Overrides[k] = v
 		}
 	}
+	if cfg.DisabledCategories != nil {
+		cp.DisabledCategories = make([]string, len(cfg.DisabledCategories))
+		copy(cp.DisabledCategories, cfg.DisabledCategories)
+	}
 	if cfg.CustomRules != nil {
 		cp.CustomRules = make([]CustomRule, len(cfg.CustomRules))
 		copy(cp.CustomRules, cfg.CustomRules)

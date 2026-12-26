@@ -16,6 +16,7 @@ type ClassifiedItem struct {
 	Name            string  `json:"name"`
 	BaseType        string  `json:"baseType,omitempty"`
 	Category        string  `json:"category"`
+	CategoryGroup   string  `json:"categoryGroup,omitempty"`
 	IsUnique        bool    `json:"isUnique"`
 	ExaltedValue    float64 `json:"exaltedValue"`
 	AutoTierID      string  `json:"autoTierId"`
@@ -25,9 +26,12 @@ type ClassifiedItem struct {
 }
 
 // TierBucket collects the deterministic BaseType lists emitted for a single Economy Tier.
+// StandardBases compile under "Rarity != Unique", NormalBases (non-Unique Precursor Tablets)
+// compile strictly under "Rarity Normal", and UniqueBases compile under "Rarity Unique".
 type TierBucket struct {
 	Tier          EconomyTier
 	StandardBases []string
+	NormalBases   []string
 	UniqueBases   []string
 }
 
@@ -63,12 +67,15 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 		tierCounts[t.ID] = 0
 	}
 
-	// Step 1: Partition entries into standardized non-Unique drops and Unique items,
+	// Step 1: Partition entries into standardized non-Unique drops (splitting Normal-only Tablets
+	// so Magic/Rare rolled Tablets fall through to the Base Filter) and Unique items,
 	// deduplicating multi-variant catalog rows by taking the highest ExaltedValue per item.
 	type stdAgg struct {
-		name     string
-		category string
-		maxEx    float64
+		name          string
+		category      string
+		categoryGroup string
+		normalOnly    bool
+		maxEx         float64
 	}
 	type uniqueAgg struct {
 		key      string
@@ -92,10 +99,16 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 			continue
 		}
 
-		// Skip level-suffixed Uncut Gem catalog entries because PoE2 ground filters cannot match
-		// "(Level 20)" inside BaseType (gem level requires ItemLevel rules in the base filter).
+		// Skip level-suffixed catalog entries (Uncut Gems, Thaumaturgic Flux (Level N)) because
+		// PoE2 ground filters cannot match "(Level N)" inside literal BaseType directives.
 		catLower := strings.ToLower(strings.TrimSpace(entry.Category))
 		if strings.Contains(catLower, "uncutgem") || gemLevelSuffixRe.MatchString(name) {
+			continue
+		}
+
+		group := catalog.CategoryGroup(entry.Category)
+		// Respect user-disabled category groups so disabled groups delegate cleanly to Base Filter.
+		if !cfg.IsCategoryGroupEnabled(group) {
 			continue
 		}
 
@@ -126,18 +139,25 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 			continue
 		}
 
-		// Standardized non-Unique drop (Currency, Fragment, Rune, Soul Core, Essence, Catalyst, Omen, etc.).
+		// Standardized non-Unique drop (Currency, Fragments, Breach, Essences, Runes, Soul Cores,
+		// Ritual, Delirium, Expedition, Idols, Abyss, Lineage Gems, Verisium, Forgemarks, Normal Tablets).
 		itemKey := NormalizeItemKey(name)
+		normalOnly := group == catalog.GroupNormalTablets
 		if existing, ok := stdByKey[itemKey]; ok {
 			if entry.ExaltedValue > existing.maxEx {
 				existing.maxEx = entry.ExaltedValue
 			}
+			if normalOnly {
+				existing.normalOnly = true
+			}
 			continue
 		}
 		stdByKey[itemKey] = &stdAgg{
-			name:     name,
-			category: strings.TrimSpace(entry.Category),
-			maxEx:    entry.ExaltedValue,
+			name:          name,
+			category:      strings.TrimSpace(entry.Category),
+			categoryGroup: group,
+			normalOnly:    normalOnly,
+			maxEx:         entry.ExaltedValue,
 		}
 	}
 
@@ -159,13 +179,18 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 		}
 
 		rank := tierRank[effTierID]
-		buckets[rank].StandardBases = append(buckets[rank].StandardBases, agg.name)
+		if agg.normalOnly {
+			buckets[rank].NormalBases = append(buckets[rank].NormalBases, agg.name)
+		} else {
+			buckets[rank].StandardBases = append(buckets[rank].StandardBases, agg.name)
+		}
 		tierCounts[effTierID]++
 
 		items = append(items, ClassifiedItem{
 			Key:             key,
 			Name:            agg.name,
 			Category:        agg.category,
+			CategoryGroup:   agg.categoryGroup,
 			IsUnique:        false,
 			ExaltedValue:    agg.maxEx,
 			AutoTierID:      autoTierID,
@@ -237,6 +262,7 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 				Name:            u.name,
 				BaseType:        grp.baseType,
 				Category:        u.category,
+				CategoryGroup:   catalog.GroupUniques,
 				IsUnique:        true,
 				ExaltedValue:    u.maxEx,
 				AutoTierID:      autoTierID,
@@ -260,6 +286,7 @@ func Classify(cfg Config, snap catalog.Snapshot) ClassificationResult {
 	// Step 4: Sort bucket base lists and UI items deterministically for stable .filter diffs.
 	for i := range buckets {
 		sort.Strings(buckets[i].StandardBases)
+		sort.Strings(buckets[i].NormalBases)
 		sort.Strings(buckets[i].UniqueBases)
 	}
 	sort.Slice(items, func(i, j int) bool {
