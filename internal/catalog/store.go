@@ -123,12 +123,33 @@ func (s *Service) Lookup(parsed item.Snapshot) LookupResult {
 	}
 
 	// Standard exact-name lookup covering currencies, fragments, runes, soul cores, essences,
-	// catalysts, omens, identified uniques (including multi-variant uniques), and uncut gems.
-	if entries := s.byName[normalizeKey(parsed.Name)]; len(entries) > 0 {
+	// catalysts, omens, lineage support gems, idols, tablets, identified uniques, and uncut gems.
+	nameKey := normalizeKey(parsed.Name)
+	if entries := s.byName[nameKey]; len(entries) > 0 {
 		return summarizeExactEntries(entries, stack)
 	}
 
+	// Cross-patch Tablet alias fallback ("Breach Precursor Tablet" <-> "Breach Tablet") so
+	// both PoE2 0.1-0.3 and 0.4+ clipboard names match cleanly across poe.ninja and poe2scout.
+	if parsed.Category == item.CategoryTablet {
+		if altKey := alternateTabletKey(nameKey); altKey != "" {
+			if entries := s.byName[altKey]; len(entries) > 0 {
+				return summarizeExactEntries(entries, stack)
+			}
+		}
+	}
+
 	return LookupResult{Found: false, Name: parsed.Name, StackSize: stack}
+}
+
+func alternateTabletKey(nameKey string) string {
+	if strings.Contains(nameKey, " precursor tablet") {
+		return strings.Replace(nameKey, " precursor tablet", " tablet", 1)
+	}
+	if strings.HasSuffix(nameKey, " tablet") {
+		return strings.TrimSuffix(nameKey, " tablet") + " precursor tablet"
+	}
+	return ""
 }
 
 // summarizeExactEntries aggregates one or more catalog rows sharing the exact same item name

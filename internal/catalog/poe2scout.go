@@ -84,16 +84,16 @@ func (c *Poe2ScoutClient) Fetch(ctx context.Context, league string) (Snapshot, e
 
 		exVal := it.CurrentPrice / exaltedBase
 		baseType := strings.TrimSpace(it.Type)
-		category := strings.TrimSpace(it.CategoryApiId)
 
 		// Uniques on poe2scout populate both Name and Type (e.g., Name="Astramentis", Type="Stellar Amulet").
-		// Prefix their category with "Unique" so catalog.Service indexes them in uniquesByBase.
-		if strings.TrimSpace(it.Name) != "" && baseType != "" {
-			if !strings.HasPrefix(strings.ToLower(category), "unique") {
-				category = "Unique" + category
-			}
-		} else if category == "" {
-			category = "Currency"
+		// Normalize every provider category onto our canonical taxonomy so Quick Check, Ground Check,
+		// and Dynamic Loot Filter behave identically under poe.ninja and poe2scout failover.
+		isUnique := strings.TrimSpace(it.Name) != "" && baseType != ""
+		category := NormalizeCategory(it.CategoryApiId, isUnique, name, baseType)
+		// Exclude non-tablet Waystones (out of scope for flat Price Catalog pricing) so they never
+		// leak into Currency or Dynamic Loot Filter buckets during poe2scout failover.
+		if strings.EqualFold(category, "waystones") {
+			continue
 		}
 
 		switch strings.ToLower(name) {

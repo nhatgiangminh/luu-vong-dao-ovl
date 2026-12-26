@@ -4081,3 +4081,94 @@ Item Level: 80
 		t.Fatalf("expected global armour stat ID on Ring, got %+v", ringPayload.NativeMods)
 	}
 }
+
+func TestQuickCheckNormalTabletAndNewPoE2StandardizedCategories(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	cfg, _ := store.Load()
+	cfg.League = "Conquerors of Wraeclast"
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("store.Save failed: %v", err)
+	}
+
+	snap := catalog.Snapshot{
+		League: "Conquerors of Wraeclast",
+		Source: "poe.ninja",
+		Rates:  catalog.Rates{ExaltedPerDivine: 100, ExaltedPerChaos: 2},
+		Entries: []catalog.Entry{
+			{Name: "Breach Tablet", BaseType: "Breach Tablet", Category: "PrecursorTablets", ExaltedValue: 8},
+			{Name: "Uruk's Smelting", Category: "LineageSupportGems", ExaltedValue: 25},
+			{Name: "Bat Idol", Category: "Idols", ExaltedValue: 12},
+			{Name: "Ancient Concentrated Liquid Isolation", Category: "Delirium", ExaltedValue: 50},
+			{Name: "Blazing Flux", Category: "Expedition", ExaltedValue: 10},
+			{Name: "Ancient Collarbone", Category: "Abyss", ExaltedValue: 40},
+			{Name: "Adaptive Alloy", Category: "Verisium", ExaltedValue: 15},
+			{Name: "Bloodvial of Eldra", Category: "Forgemarks", ExaltedValue: 30},
+		},
+	}
+
+	cat := catalog.NewService(dir, staticGroundCatalogProvider{snap: snap}, nil)
+	if _, err := cat.Refresh(context.Background(), "Conquerors of Wraeclast"); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+
+	cb := &fakeClipboard{captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Right: 1920, Bottom: 1080})
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), cat, nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	// Step 1: Normal Precursor Tablet (both new and legacy names) + all 7 new standardized categories route to Quick Check.
+	quickCases := []struct {
+		name      string
+		clipboard string
+		wantPrice string
+	}{
+		{"normal breach tablet", "Item Class: Tablet\nRarity: Normal\nBreach Tablet\n", "8 ex"},
+		{"normal legacy precursor tablet", "Item Class: Precursor Tablets\nRarity: Normal\nBreach Precursor Tablet\n", "8 ex"},
+		{"lineage support gem", "Item Class: Support Gems\nRarity: Gem\nUruk's Smelting\n--------\nLineage, Physical\n", "25 ex"},
+		{"normal idol", "Item Class: Augment\nRarity: Normal\nBat Idol\n", "12 ex"},
+		{"delirium liquid", "Item Class: Stackable Currency\nRarity: Currency\nAncient Concentrated Liquid Isolation\n", "50 ex"},
+		{"expedition flux", "Item Class: Stackable Currency\nRarity: Currency\nBlazing Flux\n", "10 ex"},
+		{"abyss bone", "Item Class: Stackable Currency\nRarity: Currency\nAncient Collarbone\n", "40 ex"},
+		{"verisium alloy", "Item Class: Stackable Currency\nRarity: Currency\nAdaptive Alloy\n", "15 ex"},
+		{"forgemark bloodvial", "Item Class: Stackable Currency\nRarity: Currency\nBloodvial of Eldra\n", "30 ex"},
+	}
+
+	for _, tc := range quickCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cb.captureText = tc.clipboard
+			prevGearShows := desktop.gearShowCount()
+			if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+				t.Fatalf("HandleUnifiedHotkey failed: %v", err)
+			}
+			if desktop.gearShowCount() != prevGearShows {
+				t.Fatalf("expected Quick Check Tooltip, but Gear Check Panel opened")
+			}
+			got := desktop.lastShow().payload
+			if got.PricePrimary != tc.wantPrice {
+				t.Fatalf("PricePrimary = %q (note=%q), want %q", got.PricePrimary, got.Note, tc.wantPrice)
+			}
+		})
+	}
+
+	// Step 2: Magic and Rare Precursor Tablets must still route to Gear Check Panel.
+	for _, rarity := range []string{"Magic", "Rare"} {
+		cb.captureText = "Item Class: Tablet\nRarity: " + rarity + "\nBountiful Breach Tablet\nBreach Tablet\n--------\nItem Level: 80\n--------\n10% increased Quantity of Items found in your Maps\n"
+		prevGear := desktop.gearShowCount()
+		if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+			t.Fatalf("HandleUnifiedHotkey %s tablet failed: %v", rarity, err)
+		}
+		if desktop.gearShowCount() != prevGear+1 {
+			t.Fatalf("expected %s tablet to open Gear Check Panel", rarity)
+		}
+		if desktop.lastGearShow().payload.GearGroup != string(item.GearGroupPrecursorTablet) {
+			t.Fatalf("expected GearGroup Precursor Tablet, got %q", desktop.lastGearShow().payload.GearGroup)
+		}
+	}
+}

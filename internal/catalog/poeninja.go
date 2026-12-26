@@ -13,7 +13,7 @@ import (
 
 const (
 	defaultPoeNinjaBaseURL = "https://poe.ninja"
-	maxConcurrentFetches   = 4
+	maxConcurrentFetches   = 6
 	poeNinjaFetchTimeout   = 20 * time.Second // leaves budget on a 30s caller ctx for poe2scout failover
 )
 
@@ -32,8 +32,16 @@ var (
 		"Ritual",
 		"Breach",
 		"UncutGems",
+		"Delirium",
+		"Expedition",
+		"Idols",
+		"Abyss",
+		"LineageSupportGems",
+		"Verisium",
+		"Forgemarks",
 	}
 	poeNinjaStashTypes = []string{
+		"PrecursorTablets",
 		"UniqueWeapons",
 		"UniqueArmours",
 		"UniqueAccessories",
@@ -93,6 +101,7 @@ type stashOverviewResp struct {
 type stashLine struct {
 	Name         string  `json:"name"`
 	BaseType     string  `json:"baseType"`
+	DetailsID    string  `json:"detailsId"`
 	ExaltedValue float64 `json:"exaltedValue"`
 	DivineValue  float64 `json:"divineValue"`
 	ChaosValue   float64 `json:"chaosValue"`
@@ -194,6 +203,11 @@ func (c *PoeNinjaClient) Fetch(ctx context.Context, league string) (Snapshot, er
 			for _, line := range payload.Lines {
 				name := strings.TrimSpace(line.Name)
 				if name == "" {
+					continue
+				}
+				// PrecursorTablets emits separate Normal, Magic, and Rare rows per tablet base;
+				// keep only Normal rows so white tablets price cleanly without Magic/Rare noise.
+				if cat == "PrecursorTablets" && !isNormalTabletStashLine(line.DetailsID) {
 					continue
 				}
 				exVal := resolveStashExaltedValue(line, rates, primaryUnit)
@@ -390,6 +404,14 @@ func lookupRate(m map[string]float64, key string) float64 {
 		}
 	}
 	return 0
+}
+
+func isNormalTabletStashLine(detailsID string) bool {
+	id := strings.ToLower(strings.TrimSpace(detailsID))
+	if id == "" {
+		return true
+	}
+	return !strings.HasSuffix(id, "-magic") && !strings.HasSuffix(id, "-rare")
 }
 
 func resolveStashExaltedValue(line stashLine, rates Rates, primaryUnit string) float64 {
