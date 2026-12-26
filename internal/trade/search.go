@@ -175,6 +175,10 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 	}
 
 	// Step 1: Validate and convert checked modifiers into Trade2 stat filter entries.
+	gearGroup := item.GearGroup(strings.TrimSpace(input.GearGroup))
+	if gearGroup == item.GearGroupNone {
+		gearGroup = item.ClassifyGearGroup(input.ItemClass, input.BaseType)
+	}
 	statFilters := make([]StatQueryEntry, 0, len(input.Stats))
 	var skippedMods []string
 	for _, st := range input.Stats {
@@ -189,7 +193,7 @@ func BuildSearchPayload(input GearSearchInput, meta *MetadataService, statusOpti
 				statTemplate = existing.Text
 			}
 		} else if statID == "" && meta != nil && strings.TrimSpace(st.Text) != "" {
-			if resolved, ok := meta.ResolveStatID(st.Kind, st.Text); ok {
+			if resolved, ok := meta.ResolveStatIDForSlot(st.Kind, st.Text, gearGroup, input.ItemClass); ok {
 				statID = resolved.ID
 				statTemplate = resolved.Text
 			}

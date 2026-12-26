@@ -3962,3 +3962,122 @@ func TestCatalogSyncHook_TriggersOnRefreshLeagueSwitchStartupCoalescesAndCancels
 		t.Fatalf("expected offline stale-cache startup fallback to trigger catalog sync hook")
 	}
 }
+
+func TestGearCheckSlotAwareLocalAugmentAndDesecratedStats(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	tr := &fakeTradeTransport{
+		handler: func(req trade.Request) (trade.Response, error) {
+			headers := map[string]string{"content-type": "application/json"}
+			switch req.Path {
+			case trade.PathLeagues:
+				return trade.Response{StatusCode: http.StatusOK, Headers: headers, Body: []byte(`{"result":[{"id":"Standard","text":"Standard","realm":"poe2"}]}`)}, nil
+			case trade.PathItems:
+				return trade.Response{StatusCode: http.StatusOK, Headers: headers, Body: []byte(`{"result":[{"label":"Armour","entries":[{"type":"Assassin Garb","text":"Assassin Garb"}]}]}`)}, nil
+			case trade.PathStats:
+				return trade.Response{
+					StatusCode: http.StatusOK,
+					Headers:    headers,
+					Body: []byte(`{
+						"result": [
+							{
+								"label": "Explicit",
+								"entries": [
+									{"id": "explicit.stat_ev_pct_global", "text": "#% increased Evasion Rating", "type": "explicit"},
+									{"id": "explicit.stat_ev_pct_local", "text": "#% increased Evasion Rating (Local)", "type": "explicit"},
+									{"id": "explicit.stat_ar_global", "text": "# to Armour", "type": "explicit"},
+									{"id": "explicit.stat_ar_local", "text": "# to Armour (Local)", "type": "explicit"}
+								]
+							},
+							{
+								"label": "Desecrated",
+								"entries": [
+									{"id": "desecrated.stat_ar_local", "text": "# to Armour (Local)", "type": "desecrated"},
+									{"id": "desecrated.stat_ar_global", "text": "# to Armour", "type": "desecrated"}
+								]
+							},
+							{
+								"label": "Augment",
+								"entries": [
+									{"id": "rune.stat_ev_local", "text": "# to Evasion Rating (Local)", "type": "augment"}
+								]
+							}
+						]
+					}`),
+				}, nil
+			default:
+				return trade.Response{StatusCode: http.StatusNotFound}, nil
+			}
+		},
+	}
+
+	tradeMeta := trade.NewMetadataService(dir, tr, nil)
+	if _, err := tradeMeta.Sync(context.Background()); err != nil {
+		t.Fatalf("tradeMeta.Sync failed: %v", err)
+	}
+
+	armourSnapshot := `Item Class: Body Armours
+Rarity: Rare
+Dusk Shroud
+Assassin Garb
+--------
+Evasion Rating: 850 (augmented)
+--------
+Item Level: 82
+--------
+{ Rune Modifier }
++40 to Evasion Rating (rune)
+--------
+{ Prefix Modifier "Phantom" (Tier: 1) }
+92(80-100)% increased Evasion Rating
+{ Desecrated Prefix Modifier "Blighted" (Tier: 2) }
++110(90-120) to Armour (desecrated)`
+
+	cb := &fakeClipboard{captureText: armourSnapshot, captureChg: true}
+	desktop := newFakeDesktop(overlay.Point{X: 300, Y: 300}, overlay.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080})
+	svc, err := overlay.NewService(store, cb, desktop, newFakeClock(), nil, tradeMeta)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey armour failed: %v", err)
+	}
+
+	gp := desktop.lastGearShow().payload
+	if len(gp.NativeMods) != 2 {
+		t.Fatalf("expected 2 native mods, got %+v", gp.NativeMods)
+	}
+	if gp.NativeMods[0].StatID != "explicit.stat_ev_pct_local" {
+		t.Fatalf("expected local evasion stat ID on Body Armour, got %q", gp.NativeMods[0].StatID)
+	}
+	if gp.NativeMods[1].Kind != item.ModDesecrated || gp.NativeMods[1].StatID != "desecrated.stat_ar_local" || !gp.NativeMods[1].Checked {
+		t.Fatalf("expected desecrated local armour mod pre-selected, got %+v", gp.NativeMods[1])
+	}
+	if len(gp.SocketedMods) != 1 || gp.SocketedMods[0].StatID != "rune.stat_ev_local" || gp.SocketedMods[0].Checked {
+		t.Fatalf("expected augment local rune stat ID unchecked, got %+v", gp.SocketedMods)
+	}
+
+	// Same flat Armour modifier on a Ring must resolve to the global stat ID (not Local).
+	cb.captureText = `Item Class: Rings
+Rarity: Rare
+Storm Coil
+Sapphire Ring
+--------
+Item Level: 80
+--------
+{ Prefix Modifier "Armoured" (Tier: 2) }
++110(90-120) to Armour`
+	if err := svc.HandleUnifiedHotkey(context.Background()); err != nil {
+		t.Fatalf("HandleUnifiedHotkey ring failed: %v", err)
+	}
+	ringPayload := desktop.lastGearShow().payload
+	if len(ringPayload.NativeMods) != 1 || ringPayload.NativeMods[0].StatID != "explicit.stat_ar_global" {
+		t.Fatalf("expected global armour stat ID on Ring, got %+v", ringPayload.NativeMods)
+	}
+}
