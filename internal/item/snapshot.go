@@ -22,17 +22,20 @@ const (
 type Category string
 
 const (
-	CategoryUnknown  Category = "Unknown"
-	CategoryCurrency Category = "Currency"
-	CategoryFragment Category = "Fragment"
-	CategoryRune     Category = "Rune"
-	CategorySoulCore Category = "Soul Core"
-	CategoryEssence  Category = "Essence"
-	CategoryCatalyst Category = "Catalyst"
-	CategoryOmen     Category = "Omen"
+	CategoryUnknown    Category = "Unknown"
+	CategoryCurrency   Category = "Currency"
+	CategoryFragment   Category = "Fragment"
+	CategoryRune       Category = "Rune"
+	CategorySoulCore   Category = "Soul Core"
+	CategoryEssence    Category = "Essence"
+	CategoryCatalyst   Category = "Catalyst"
+	CategoryOmen       Category = "Omen"
+	CategoryIdol       Category = "Idol"
+	CategoryTablet   Category = "Precursor Tablet"
 	CategoryUncutGem Category = "Uncut Gem"
+	CategoryGem      Category = "Gem"
 	CategoryUnique   Category = "Unique"
-	CategoryGear     Category = "Gear"
+	CategoryGear       Category = "Gear"
 )
 
 // GearGroup identifies the PoE2 gear family for Gear Check Panel display and stat normalization.
@@ -89,7 +92,8 @@ func (s Snapshot) IsStandardized() bool {
 	}
 	switch s.Category {
 	case CategoryCurrency, CategoryFragment, CategoryRune, CategorySoulCore,
-		CategoryEssence, CategoryCatalyst, CategoryOmen, CategoryUncutGem, CategoryUnique:
+		CategoryEssence, CategoryCatalyst, CategoryOmen, CategoryIdol,
+		CategoryTablet, CategoryUncutGem, CategoryGem, CategoryUnique:
 		return true
 	default:
 		return false
@@ -284,16 +288,19 @@ func classifyCategory(snap Snapshot) Category {
 	cls := strings.ToLower(snap.ItemClass)
 	name := strings.ToLower(snap.Name)
 
-	// Step 1: Uncut Gems and Uniques take precedence over equipment item classes.
+	// Step 1: Uncut Gems, Support/Lineage Gems, and Uniques take precedence over equipment item classes.
 	if strings.Contains(cls, "uncut") || strings.HasPrefix(name, "uncut ") {
 		return CategoryUncutGem
+	}
+	if snap.Rarity == RarityGem || strings.Contains(cls, "support gem") {
+		return CategoryGem
 	}
 	if snap.Rarity == RarityUnique {
 		return CategoryUnique
 	}
 
-	// Step 2: Explicit non-equipment Item Classes (fragments, omens, socketables) win even on Rare/Magic items
-	// such as Expedition Logbooks or Inscribed Ultimatums.
+	// Step 2: Explicit non-equipment Item Classes (fragments, omens, socketables, idols) win even on
+	// Rare/Magic items such as Expedition Logbooks or Inscribed Ultimatums.
 	if strings.Contains(cls, "fragment") || strings.Contains(cls, "pinnacle key") ||
 		strings.Contains(cls, "breachstone") || strings.Contains(cls, "logbook") ||
 		strings.Contains(cls, "inscribed ultimatum") {
@@ -301,6 +308,9 @@ func classifyCategory(snap Snapshot) Category {
 	}
 	if strings.Contains(cls, "omen") {
 		return CategoryOmen
+	}
+	if strings.Contains(cls, "idol") {
+		return CategoryIdol
 	}
 	// Match exact class names so equipment classes like "Rune Daggers" fall through to Gear.
 	if cls == "soul core" || cls == "soul cores" {
@@ -310,12 +320,19 @@ func classifyCategory(snap Snapshot) Category {
 		return CategoryRune
 	}
 
-	// Step 3: Rare/Magic/Normal gear must be classified BEFORE currency/socketable name substring
-	// checks so random item names like "Rune Band" or bases like "Rune Dagger" never misroute.
+	// Step 3: Rare/Magic gear (including Magic/Rare Precursor Tablets with rolled modifiers) must route
+	// to Gear Check before currency/socketable name checks. Normal (white) Precursor Tablets and Normal
+	// standardized drops (fragments, idols) route to Quick Check instead of Gear.
 	if snap.Rarity == RarityRare || snap.Rarity == RarityMagic {
 		return CategoryGear
 	}
-	if snap.Rarity == RarityNormal && !strings.Contains(cls, "currency") && !strings.Contains(cls, "socketable") {
+	if snap.Rarity == RarityNormal && !strings.Contains(cls, "currency") && !strings.Contains(cls, "socketable") && !strings.Contains(cls, "augment") {
+		if strings.Contains(cls, "tablet") || strings.HasSuffix(name, " tablet") {
+			return CategoryTablet
+		}
+		if strings.HasSuffix(name, " idol") {
+			return CategoryIdol
+		}
 		// Normal-rarity fragments without a fragment Item Class still match known fragment names.
 		if strings.Contains(name, "splinter") || strings.Contains(name, "simulacrum") || strings.Contains(name, "crisis fragment") {
 			return CategoryFragment
@@ -323,7 +340,8 @@ func classifyCategory(snap Snapshot) Category {
 		return CategoryGear
 	}
 
-	// Step 4: Sub-classify currency and socketable drops by item name.
+	// Step 4: Sub-classify currency, socketable, and augment drops by item name (covering Delirium,
+	// Expedition, Abyss, Verisium, Forgemarks, Idols, Essences, Catalysts, Runes, Soul Cores, Omens).
 	if strings.Contains(name, "soul core") {
 		return CategorySoulCore
 	}
@@ -340,11 +358,14 @@ func classifyCategory(snap Snapshot) Category {
 	if strings.Contains(name, "catalyst") {
 		return CategoryCatalyst
 	}
+	if strings.HasSuffix(name, " idol") {
+		return CategoryIdol
+	}
 	if strings.Contains(name, "splinter") || strings.Contains(name, "simulacrum") || strings.Contains(name, "crisis fragment") {
 		return CategoryFragment
 	}
 
-	if snap.Rarity == RarityCurrency || strings.Contains(cls, "currency") || strings.Contains(cls, "socketable") {
+	if snap.Rarity == RarityCurrency || strings.Contains(cls, "currency") || strings.Contains(cls, "socketable") || strings.Contains(cls, "augment") {
 		return CategoryCurrency
 	}
 	return CategoryUnknown
