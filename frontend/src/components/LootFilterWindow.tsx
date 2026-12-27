@@ -76,6 +76,21 @@ const PREVIEW_SAMPLES: Record<string, string> = {
   tier_low: "ORB OF TRANSMUTATION",
 };
 
+// Maps canonical PoE2 PlayEffect color tokens to crisp preview indicator colors.
+const BEAM_PREVIEW_HEX: Record<string, string> = {
+  Red: "#ef4444",
+  Green: "#4ade80",
+  Blue: "#60a5fa",
+  Brown: "#b45309",
+  White: "#f8fafc",
+  Yellow: "#facc15",
+  Cyan: "#22d3ee",
+  Grey: "#94a3b8",
+  Orange: "#fb923c",
+  Pink: "#f472b6",
+  Purple: "#c084fc",
+};
+
 function clampNumber(val: number, lo: number, hi: number, integer: boolean): number {
   if (!Number.isFinite(val)) return lo;
   const clamped = Math.max(lo, Math.min(hi, val));
@@ -291,10 +306,11 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
       const updated = await bridge.resetLootFilterDefaults();
       setState(updated);
       if (editSeqRef.current === startSeq) {
-        const resetTiers = cloneConfig(updated.config).tiers;
+        // Sync both reset tiers and canonical themeId while preserving any other unsaved draft fields (including applyThemeToBase).
+        const resetCfg = cloneConfig(updated.config);
         const nextDraft = draft
-          ? { ...draft, tiers: resetTiers }
-          : cloneConfig(updated.config);
+          ? { ...draft, themeId: resetCfg.themeId, tiers: resetCfg.tiers }
+          : resetCfg;
         setDraft(nextDraft);
         setDirty(JSON.stringify(nextDraft) !== JSON.stringify(updated.config));
       }
@@ -452,12 +468,13 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
     return [...DEFAULT_CATEGORY_GROUPS];
   }, [state?.categoryGroups]);
 
-  // Apply only visual & audio styling from a Filter Theme onto the current draft tiers,
-  // strictly preserving price thresholds, Show/Hide visibility, Tier Overrides, and Custom Rules.
+  // Apply only visual & audio styling (and active themeId) from a Filter Theme onto the current draft,
+  // strictly preserving price thresholds, Show/Hide visibility, applyThemeToBase, Tier Overrides, and Custom Rules.
   const handleApplyTheme = (theme: LootFilterTheme) => {
     const byId = new Map(theme.tiers.map((t) => [t.id, t]));
     updateDraft((prev) => ({
       ...prev,
+      themeId: theme.id,
       tiers: prev.tiers.map((tier) => {
         const styled = byId.get(tier.id);
         if (!styled) return tier;
@@ -696,12 +713,20 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
               tiers={draft.tiers}
               tierCounts={state.status.tierCounts}
               themes={state.themes ?? []}
+              activeThemeId={draft.themeId || "obsidian_gold"}
+              applyThemeToBase={Boolean(draft.applyThemeToBase)}
               categoryGroups={categoryGroups}
               disabledCategories={draft.disabledCategories ?? []}
               disabled={saving || syncing}
               strings={lf.tiers}
               onPatchTier={patchTier}
               onApplyTheme={handleApplyTheme}
+              onToggleApplyThemeToBase={(checked) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  applyThemeToBase: checked,
+                }))
+              }
               onToggleCategoryGroup={handleToggleCategoryGroup}
               onSetAllCategoryGroups={handleSetAllCategoryGroups}
               onResetDefaults={() => void handleResetDefaults()}
@@ -919,6 +944,8 @@ interface EconomyTiersTabProps {
   tiers: LootFilterEconomyTier[];
   tierCounts?: Record<string, number>;
   themes: LootFilterTheme[];
+  activeThemeId: string;
+  applyThemeToBase: boolean;
   categoryGroups: string[];
   disabledCategories: string[];
   disabled: boolean;
@@ -928,6 +955,7 @@ interface EconomyTiersTabProps {
     updater: (tier: LootFilterEconomyTier) => LootFilterEconomyTier
   ) => void;
   onApplyTheme: (theme: LootFilterTheme) => void;
+  onToggleApplyThemeToBase: (checked: boolean) => void;
   onToggleCategoryGroup: (group: string, enabled: boolean) => void;
   onSetAllCategoryGroups: (enabled: boolean) => void;
   onResetDefaults: () => void;
@@ -937,12 +965,15 @@ function EconomyTiersTab({
   tiers,
   tierCounts,
   themes,
+  activeThemeId,
+  applyThemeToBase,
   categoryGroups,
   disabledCategories,
   disabled,
   strings,
   onPatchTier,
   onApplyTheme,
+  onToggleApplyThemeToBase,
   onToggleCategoryGroup,
   onSetAllCategoryGroups,
   onResetDefaults,
@@ -952,6 +983,11 @@ function EconomyTiersTab({
     [disabledCategories]
   );
   const enabledCount = categoryGroups.filter((g) => !disabledSet.has(g)).length;
+  // Resolve active Filter Theme metadata for the optional Base Filter preview strip.
+  const activeTheme = useMemo(
+    () => themes.find((t) => t.id === activeThemeId) ?? themes[0],
+    [activeThemeId, themes]
+  );
 
   return (
     <section className="space-y-3">
@@ -1006,7 +1042,7 @@ function EconomyTiersTab({
           })}
         </div>
 
-        {/* Built-In Filter Theme 1-Click Presets */}
+        {/* Built-In Filter Theme 1-Click Presets & Optional Base Filter Restyler Toggle */}
         {themes.length > 0 && (
           <div className="mt-3 border-t border-zinc-800/80 pt-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1018,36 +1054,124 @@ function EconomyTiersTab({
               </span>
             </div>
             <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {themes.map((theme) => (
-                <button
-                  key={theme.id}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => onApplyTheme(theme)}
-                  className="flex flex-col gap-1 rounded border border-zinc-700/80 bg-zinc-900/80 p-2 text-left hover:border-amber-400/60 hover:bg-zinc-900 disabled:opacity-50"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-zinc-100">
-                      {theme.name}
+              {themes.map((theme) => {
+                const isActive = theme.id === activeThemeId;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    disabled={disabled}
+                    onClick={() => onApplyTheme(theme)}
+                    className={
+                      isActive
+                        ? "flex flex-col gap-1 rounded border border-amber-400/80 bg-amber-500/10 p-2 text-left ring-1 ring-amber-400/30 disabled:opacity-50"
+                        : "flex flex-col gap-1 rounded border border-zinc-700/80 bg-zinc-900/80 p-2 text-left hover:border-amber-400/60 hover:bg-zinc-900 disabled:opacity-50"
+                    }
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-zinc-100">
+                          {theme.name}
+                        </span>
+                        {isActive && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-300">
+                            {strings.activeThemeBadge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1" aria-hidden="true">
+                        {theme.tiers.slice(0, 4).map((t) => (
+                          <span
+                            key={t.id}
+                            style={{
+                              backgroundColor: rgbaToCSS(t.bgColor),
+                              borderColor: rgbaToCSS(t.borderColor),
+                            }}
+                            className="h-3 w-3 rounded-sm border"
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <span className="text-[10px] leading-snug text-zinc-400">
+                      {theme.description}
                     </span>
-                    <div className="flex items-center gap-1" aria-hidden="true">
-                      {theme.tiers.slice(0, 4).map((t) => (
-                        <span
-                          key={t.id}
-                          style={{
-                            backgroundColor: rgbaToCSS(t.bgColor),
-                            borderColor: rgbaToCSS(t.borderColor),
-                          }}
-                          className="h-3 w-3 rounded-sm border"
-                        />
-                      ))}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Non-destructive Base Filter Theme Restyler opt-in toggle */}
+            <div className="mt-2.5 flex flex-col gap-1 rounded border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-zinc-200">
+                <input
+                  type="checkbox"
+                  aria-label={strings.applyThemeToBaseLabel}
+                  disabled={disabled}
+                  checked={applyThemeToBase}
+                  onChange={(e) => onToggleApplyThemeToBase(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>{strings.applyThemeToBaseLabel}</span>
+              </label>
+              <span className="pl-5 text-[10px] text-zinc-400">
+                {strings.applyThemeToBaseHelp}
+              </span>
+
+              {/* Live Base Filter label preview strip (shown when Apply Theme to Base Filter is enabled) */}
+              {applyThemeToBase &&
+                activeTheme?.basePreview &&
+                activeTheme.basePreview.length > 0 && (
+                  <div
+                    aria-label={strings.basePreviewTitle}
+                    className="mt-2 border-t border-zinc-800/70 pt-2"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                        {strings.basePreviewTitle} ({activeTheme.name})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5 py-1">
+                      {activeTheme.basePreview.map((swatch) => {
+                        const beamHex = swatch.beamColor
+                          ? BEAM_PREVIEW_HEX[swatch.beamColor]
+                          : undefined;
+                        return (
+                          <div
+                            key={`${activeTheme.id}-${swatch.label}`}
+                            className="flex flex-col items-center gap-1"
+                          >
+                            {beamHex ? (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  backgroundColor: beamHex,
+                                  boxShadow: `0 0 6px ${beamHex}`,
+                                }}
+                                className="h-2.5 w-0.5 rounded-full"
+                              />
+                            ) : (
+                              <span aria-hidden="true" className="h-2.5 w-0.5" />
+                            )}
+                            <div
+                              style={{
+                                backgroundColor: rgbaToCSS(swatch.bgColor),
+                                color: rgbaToCSS(swatch.textColor),
+                                border: `1.5px solid ${rgbaToCSS(swatch.borderColor)}`,
+                              }}
+                              className="px-2.5 py-0.5 text-[11px] font-bold tracking-wide uppercase shadow-md"
+                            >
+                              {swatch.label}
+                            </div>
+                            <span className="text-[9px] text-zinc-400">
+                              {swatch.category}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                  <span className="text-[10px] leading-snug text-zinc-400">
-                    {theme.description}
-                  </span>
-                </button>
-              ))}
+                )}
             </div>
           </div>
         )}
