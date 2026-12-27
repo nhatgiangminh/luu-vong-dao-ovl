@@ -224,6 +224,8 @@ export interface LootFilterCustomRule {
 export interface LootFilterConfig {
   enabled: boolean;
   autoSync: boolean;
+  themeId?: string;
+  applyThemeToBase?: boolean;
   baseSource: LootFilterBaseSource;
   tiers: LootFilterEconomyTier[];
   overrides: Record<string, string>;
@@ -272,11 +274,21 @@ export interface ClassifiedItem {
   pinnedTierId?: string;
 }
 
+export interface LootFilterBasePreviewSwatch {
+  label: string;
+  category: string;
+  bgColor: LootFilterRGBA;
+  textColor: LootFilterRGBA;
+  borderColor: LootFilterRGBA;
+  beamColor?: string;
+}
+
 export interface LootFilterTheme {
   id: string;
   name: string;
   description: string;
   tiers: LootFilterEconomyTier[];
+  basePreview?: LootFilterBasePreviewSwatch[];
 }
 
 export interface LootFilterState {

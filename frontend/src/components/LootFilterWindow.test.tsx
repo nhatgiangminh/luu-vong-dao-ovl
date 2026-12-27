@@ -165,7 +165,11 @@ function createFakeBridge(initial: LootFilterState = sampleInitialState) {
   const resetLootFilterDefaults = vi.fn(async () => {
     currentState = {
       ...currentState,
-      config: { ...currentState.config, tiers: defaultObsidianConfig.tiers },
+      config: {
+        ...currentState.config,
+        themeId: "obsidian_gold",
+        tiers: defaultObsidianConfig.tiers,
+      },
     };
     return currentState;
   });
@@ -561,16 +565,103 @@ describe("LootFilterWindow", () => {
     expect(screen.queryByText("Unique Item 1")).not.toBeInTheDocument();
   });
 
-  it("applies a built-in Filter Theme in 1 click without overwriting thresholds, Show/Hide, or Tier Overrides", async () => {
+  it("applies a built-in Filter Theme in 1 click, toggles Apply Theme to Base Filter with live Base Filter preview, and resets themeId while keeping applyThemeToBase", async () => {
+    const lf = enStrings.lootFilter;
     const classicDivine = {
       ...defaultObsidianConfig.tiers[0],
-      bgColor: { r: 247, g: 241, b: 227, a: 255 },
-      textColor: { r: 185, g: 28, b: 28, a: 255 },
-      borderColor: { r: 220, g: 38, b: 38, a: 255 },
-      beamColor: "Red",
+      bgColor: { r: 255, g: 255, b: 255, a: 255 },
+      textColor: { r: 204, g: 34, b: 110, a: 255 },
+      borderColor: { r: 255, g: 255, b: 255, a: 255 },
+      beamColor: "Pink",
     };
+    const obsidianBasePreview = [
+      {
+        label: "WAYSTONE T15",
+        category: "Waystones",
+        bgColor: { r: 8, g: 36, b: 32, a: 245 },
+        textColor: { r: 110, g: 231, b: 183, a: 255 },
+        borderColor: { r: 45, g: 212, b: 191, a: 255 },
+        beamColor: "Cyan",
+      },
+      {
+        label: "RARE GEAR",
+        category: "Rare Gear",
+        bgColor: { r: 33, g: 27, b: 17, a: 240 },
+        textColor: { r: 244, g: 208, b: 120, a: 255 },
+        borderColor: { r: 200, g: 155, b: 60, a: 235 },
+        beamColor: "Yellow",
+      },
+      {
+        label: "CRAFTING BASE",
+        category: "Crafting Bases",
+        bgColor: { r: 16, g: 36, b: 58, a: 240 },
+        textColor: { r: 94, g: 242, b: 200, a: 255 },
+        borderColor: { r: 45, g: 212, b: 191, a: 240 },
+        beamColor: "Cyan",
+      },
+      {
+        label: "UNCUT GEM",
+        category: "Gems",
+        bgColor: { r: 8, g: 33, b: 26, a: 240 },
+        textColor: { r: 94, g: 234, b: 212, a: 255 },
+        borderColor: { r: 20, g: 184, b: 166, a: 235 },
+        beamColor: "Cyan",
+      },
+      {
+        label: "5000 GOLD",
+        category: "Gold",
+        bgColor: { r: 24, g: 20, b: 12, a: 225 },
+        textColor: { r: 245, g: 208, b: 118, a: 255 },
+        borderColor: { r: 180, g: 140, b: 60, a: 200 },
+        beamColor: "Yellow",
+      },
+    ];
+    const classicBasePreview = [
+      {
+        label: "WAYSTONE T15",
+        category: "Waystones",
+        bgColor: { r: 6, g: 6, b: 6, a: 238 },
+        textColor: { r: 255, g: 255, b: 255, a: 255 },
+        borderColor: { r: 235, g: 235, b: 235, a: 235 },
+        beamColor: "White",
+      },
+      {
+        label: "RARE GEAR",
+        category: "Rare Gear",
+        bgColor: { r: 6, g: 6, b: 6, a: 232 },
+        textColor: { r: 255, g: 255, b: 119, a: 255 },
+        borderColor: { r: 215, g: 175, b: 65, a: 205 },
+        beamColor: "Yellow",
+      },
+      {
+        label: "CRAFTING BASE",
+        category: "Crafting Bases",
+        bgColor: { r: 6, g: 8, b: 12, a: 232 },
+        textColor: { r: 92, g: 196, b: 235, a: 255 },
+        borderColor: { r: 68, g: 156, b: 210, a: 215 },
+        beamColor: "Cyan",
+      },
+      {
+        label: "UNCUT GEM",
+        category: "Gems",
+        bgColor: { r: 4, g: 10, b: 10, a: 230 },
+        textColor: { r: 45, g: 212, b: 191, a: 255 },
+        borderColor: { r: 27, g: 162, b: 155, a: 210 },
+        beamColor: "Cyan",
+      },
+      {
+        label: "5000 GOLD",
+        category: "Gold",
+        bgColor: { r: 0, g: 0, b: 0, a: 215 },
+        textColor: { r: 235, g: 212, b: 152, a: 255 },
+        borderColor: { r: 0, g: 0, b: 0, a: 0 },
+        beamColor: "Yellow",
+      },
+    ];
+
     const fake = createFakeBridge({
       ...sampleInitialState,
+      // Omit themeId & applyThemeToBase to verify legacy config defaults (obsidian_gold + false).
       config: {
         ...defaultObsidianConfig,
         tiers: defaultObsidianConfig.tiers.map((t) =>
@@ -584,12 +675,14 @@ describe("LootFilterWindow", () => {
           name: "Obsidian & Gold",
           description: "Signature gold and jade.",
           tiers: defaultObsidianConfig.tiers,
+          basePreview: obsidianBasePreview,
         },
         {
           id: "wraeclast_classic",
           name: "Wraeclast Classic+",
-          description: "Classic PoE2 aesthetic with high readability.",
+          description: "Stock-authentic dark plates with pure-white Divine+.",
           tiers: [classicDivine, ...defaultObsidianConfig.tiers.slice(1)],
+          basePreview: classicBasePreview,
         },
       ],
     });
@@ -597,21 +690,58 @@ describe("LootFilterWindow", () => {
     render(<LootFilterWindow bridge={fake.bridge} />);
     await screen.findByText("Dawn of the Hunt");
 
-    // Click Wraeclast Classic+ theme button and Save.
-    fireEvent.click(screen.getByRole("button", { name: /Wraeclast Classic\+/i }));
+    // Step 1: Legacy config defaults to Obsidian & Gold highlighted and Apply Theme to Base Filter unchecked.
+    const obsidianBtn = screen.getByRole("button", { name: /Obsidian & Gold/i });
+    const classicBtn = screen.getByRole("button", { name: /Wraeclast Classic\+/i });
+    const applyBaseCheckbox = screen.getByLabelText(lf.tiers.applyThemeToBaseLabel);
+    expect(obsidianBtn).toHaveAttribute("aria-pressed", "true");
+    expect(classicBtn).toHaveAttribute("aria-pressed", "false");
+    expect(applyBaseCheckbox).not.toBeChecked();
+    expect(screen.queryByText("WAYSTONE T15")).not.toBeInTheDocument();
+
+    // Step 2: Enable Apply Theme to Base Filter -> Base Filter preview strip renders for Obsidian & Gold.
+    fireEvent.click(applyBaseCheckbox);
+    expect(applyBaseCheckbox).toBeChecked();
+    expect(screen.getByText("WAYSTONE T15")).toBeInTheDocument();
+    expect(screen.getByText("RARE GEAR")).toBeInTheDocument();
+    expect(screen.getByText("CRAFTING BASE")).toBeInTheDocument();
+    expect(screen.getByText("UNCUT GEM")).toBeInTheDocument();
+    expect(screen.getByText("5000 GOLD")).toBeInTheDocument();
+    expect(screen.getByText("WAYSTONE T15")).toHaveStyle({
+      color: "rgb(110, 231, 183)",
+    });
+
+    // Step 3: Switch to Wraeclast Classic+ -> active card highlights, Base Filter preview updates live.
+    fireEvent.click(classicBtn);
     expect(
       screen.getByText(/Applied Filter Theme: Wraeclast Classic\+/i)
     ).toBeInTheDocument();
+    expect(classicBtn).toHaveAttribute("aria-pressed", "true");
+    expect(obsidianBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("WAYSTONE T15")).toHaveStyle({
+      color: "rgb(255, 255, 255)",
+    });
 
+    // Step 4: Save persists themeId, applyThemeToBase=true, and Wraeclast Classic+ styles without clobbering user settings.
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: enStrings.actions.save }));
     });
     expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
     const saved = fake.saveLootFilterConfig.mock.calls[0][0];
-    expect(saved.tiers[0].bgColor).toEqual({ r: 247, g: 241, b: 227, a: 255 });
-    expect(saved.tiers[0].beamColor).toBe("Red");
-    // Preserved user visibility override (Low = Show) and Tier Overrides!
+    expect(saved.themeId).toBe("wraeclast_classic");
+    expect(saved.applyThemeToBase).toBe(true);
+    expect(saved.tiers[0].bgColor).toEqual({ r: 255, g: 255, b: 255, a: 255 });
+    expect(saved.tiers[0].beamColor).toBe("Pink");
     expect(saved.tiers[2].visible).toBe(true);
     expect(saved.overrides).toEqual({ "orb of alchemy": "tier_high" });
+
+    // Step 5: Reset to Lưu Vong Đạo Default restores Obsidian & Gold highlight while keeping Apply Theme to Base Filter checked.
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: lf.tiers.resetDefaults })
+      );
+    });
+    expect(obsidianBtn).toHaveAttribute("aria-pressed", "true");
+    expect(applyBaseCheckbox).toBeChecked();
   });
 });

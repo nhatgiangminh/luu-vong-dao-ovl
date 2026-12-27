@@ -115,6 +115,11 @@ export const enStrings = {
       themesLabel: "Filter Theme",
       themesHelp:
         "Switching themes updates colors, font sizes, beams, icons, and sounds while keeping your thresholds, Show/Hide, and Tier Overrides.",
+      activeThemeBadge: "Active",
+      applyThemeToBaseLabel: "Apply Theme to Base Filter (NeverSink / FilterBlade)",
+      applyThemeToBaseHelp:
+        "Restyles tagged Base Filter colors in-memory during export without altering source files, rules, font sizes, or sounds.",
+      basePreviewTitle: "Base Filter Label Preview",
       themeAppliedPrefix: "Applied Filter Theme:",
       resetDefaults: "Reset to Lưu Vong Đạo Default",
       resetNotice: "Restored Lưu Vong Đạo Obsidian & Gold palette.",
