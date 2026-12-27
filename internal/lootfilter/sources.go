@@ -179,7 +179,7 @@ func isNamedFilterFile(base string) bool {
 func MinimalPoE2BaseFilter() string {
 	return `# Built-in Minimal PoE2 Base Filter (Lưu Vong Đạo Overlay)
 
-Show
+Show # $type->gold $tier->stack3
     BaseType == "Gold"
     StackSize >= 500
     SetFontSize 34
@@ -187,13 +187,13 @@ Show
     SetBorderColor 180 140 60 220
     SetBackgroundColor 18 16 12 220
 
-Show
+Show # $type->gold $tier->stack1
     BaseType == "Gold"
     SetFontSize 28
     SetTextColor 220 190 120 235
     SetBackgroundColor 14 14 16 190
 
-Show
+Show # $type->waystones $tier->high
     Class == "Waystones"
     WaystoneTier >= 11
     SetFontSize 40
@@ -203,7 +203,7 @@ Show
     PlayEffect Cyan
     MinimapIcon 1 Cyan Square
 
-Show
+Show # $type->waystones $tier->regular
     Class == "Waystones"
     SetFontSize 35
     SetTextColor 226 232 240 255
@@ -211,7 +211,7 @@ Show
     SetBackgroundColor 18 20 26 225
     MinimapIcon 2 White Square
 
-Show
+Show # $type->fragments->generic
     Class == "Tablet"
     SetFontSize 38
     SetTextColor 125 211 252 255
@@ -220,7 +220,7 @@ Show
     PlayEffect Blue
     MinimapIcon 1 Blue Hexagon
 
-Show
+Show # $type->gems->uncut
     BaseType "Uncut Skill Gem" "Uncut Spirit Gem" "Uncut Support Gem"
     SetFontSize 36
     SetTextColor 103 232 249 255
@@ -228,7 +228,7 @@ Show
     SetBackgroundColor 10 24 30 235
     MinimapIcon 2 Cyan Triangle
 
-Show
+Show # $type->gems
     Class == "Skill Gems" "Support Gems"
     SetFontSize 36
     SetTextColor 103 232 249 255
@@ -236,7 +236,7 @@ Show
     SetBackgroundColor 10 24 30 235
     MinimapIcon 2 Cyan Triangle
 
-Show
+Show # $type->uniques $tier->t2
     Rarity Unique
     SetFontSize 38
     SetTextColor 251 146 60 255
@@ -245,21 +245,21 @@ Show
     PlayEffect Orange
     MinimapIcon 1 Orange Star
 
-Show
+Show # $type->currency
     Class "Stackable Currency" "Augment" "Map Fragments" "Pinnacle Keys" "Omen"
     SetFontSize 33
     SetTextColor 226 232 240 255
     SetBorderColor 180 154 114 215
     SetBackgroundColor 18 20 26 225
 
-Show
+Show # $type->ut->rare
     Rarity Rare
     SetFontSize 32
     SetTextColor 253 224 71 255
     SetBorderColor 161 98 7 200
     SetBackgroundColor 18 18 22 215
 
-Show
+Show # $type->ut->magic
     Rarity Magic
     SetFontSize 28
     SetTextColor 147 197 253 235

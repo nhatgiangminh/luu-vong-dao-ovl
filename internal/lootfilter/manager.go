@@ -120,17 +120,20 @@ func (m *Manager) SaveConfig(cfg Config) (Config, error) {
 }
 
 // ResetDefaultPalette resets only the 5 Economy Tiers back to "Lưu Vong Đạo — Obsidian & Gold"
-// while preserving the user's Enabled/AutoSync flags, BaseSource, Tier Overrides, and Custom Rules.
+// (and ThemeID back to obsidian_gold) while preserving Enabled/AutoSync, ApplyThemeToBase,
+// BaseSource, DisabledCategories, Tier Overrides, and Custom Rules.
 func (m *Manager) ResetDefaultPalette() (Config, error) {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 	cfg := m.Config()
+	cfg.ThemeID = ThemeObsidianGold
 	cfg.Tiers = DefaultPalette()
 	return m.saveConfigLocked(cfg)
 }
 
 // ApplyTheme applies visual and audio styling from a built-in Filter Theme onto existing Economy Tiers
-// while preserving thresholds, Show/Hide visibility, DisabledCategories, Tier Overrides, BaseSource, and Custom Rules.
+// and records ThemeID while preserving thresholds, Show/Hide visibility, ApplyThemeToBase,
+// DisabledCategories, Tier Overrides, BaseSource, and Custom Rules.
 func (m *Manager) ApplyTheme(themeID string) (Config, error) {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
@@ -139,6 +142,7 @@ func (m *Manager) ApplyTheme(themeID string) (Config, error) {
 	if !ok {
 		return Config{}, fmt.Errorf("unknown filter theme %q", themeID)
 	}
+	cfg.ThemeID = NormalizeThemeID(themeID)
 	cfg.Tiers = styled
 	return m.saveConfigLocked(cfg)
 }

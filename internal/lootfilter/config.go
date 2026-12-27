@@ -165,6 +165,8 @@ type CustomRule struct {
 type Config struct {
 	Enabled            bool              `json:"enabled"`
 	AutoSync           bool              `json:"autoSync"`
+	ThemeID            string            `json:"themeId,omitempty"`
+	ApplyThemeToBase   bool              `json:"applyThemeToBase"`
 	BaseSource         BaseSourceConfig  `json:"baseSource"`
 	Tiers              []EconomyTier     `json:"tiers"`
 	Overrides          map[string]string `json:"overrides"`
@@ -187,13 +189,24 @@ func (c Config) IsCategoryGroupEnabled(group string) bool {
 	return true
 }
 
-// FilterTheme bundles a named visual and audio preset for Economy Tiers without
-// altering price thresholds, Show/Hide visibility, or Tier Overrides when applied.
+// BasePreviewSwatch describes one representative Base Filter ground label preview for the UI.
+type BasePreviewSwatch struct {
+	Label       string `json:"label"`
+	Category    string `json:"category"`
+	BgColor     RGBA   `json:"bgColor"`
+	TextColor   RGBA   `json:"textColor"`
+	BorderColor RGBA   `json:"borderColor"`
+	BeamColor   string `json:"beamColor,omitempty"`
+}
+
+// FilterTheme bundles a named visual and audio preset for Economy Tiers (and optional
+// non-destructive Base Filter restyling) without altering thresholds, visibility, or Tier Overrides.
 type FilterTheme struct {
-	ID          string        `json:"id"`
-	Name        string        `json:"name"`
-	Description string        `json:"description"`
-	Tiers       []EconomyTier `json:"tiers"`
+	ID          string              `json:"id"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	Tiers       []EconomyTier       `json:"tiers"`
+	BasePreview []BasePreviewSwatch `json:"basePreview,omitempty"`
 }
 
 // DefaultPalette returns the signature "Lưu Vong Đạo — Obsidian & Gold" 5-tier palette
@@ -270,8 +283,10 @@ func DefaultPalette() []EconomyTier {
 	}
 }
 
-// WraeclastClassicPalette returns the classic Path of Exile 2-inspired theme engineered with
-// elevated contrast, crisp borders, and clear beams/icons/sounds so drops pop on every map biome.
+// WraeclastClassicPalette returns the stock-authentic Path of Exile 2 classic theme:
+// pure white + vivid crimson-magenta plate strictly for Divine+ / Apex drops, and near-black
+// translucent plates with bright category-colored text & matching PlayEffect beams for T2-T5
+// (letting PoE2's native hover highlight shine cleanly without heavy colored borders on everyday loot).
 func WraeclastClassicPalette() []EconomyTier {
 	return []EconomyTier{
 		{
@@ -282,11 +297,11 @@ func WraeclastClassicPalette() []EconomyTier {
 			MinDivines:         1,
 			Visible:            true,
 			FontSize:           45,
-			BgColor:            RGBA{R: 247, G: 241, B: 227, A: 255},
-			TextColor:          RGBA{R: 185, G: 28, B: 28, A: 255},
-			BorderColor:        RGBA{R: 220, G: 38, B: 38, A: 255},
-			BeamColor:          "Red",
-			MinimapIcon:        MinimapIcon{Enabled: true, Size: 0, Color: "Red", Shape: "Star"},
+			BgColor:            RGBA{R: 255, G: 255, B: 255, A: 255},
+			TextColor:          RGBA{R: 204, G: 34, B: 110, A: 255},
+			BorderColor:        RGBA{R: 255, G: 255, B: 255, A: 255},
+			BeamColor:          "Pink",
+			MinimapIcon:        MinimapIcon{Enabled: true, Size: 0, Color: "Pink", Shape: "Star"},
 			AlertSound:         AlertSound{Enabled: true, ID: 6, Volume: 300},
 		},
 		{
@@ -295,11 +310,11 @@ func WraeclastClassicPalette() []EconomyTier {
 			MinExalted:  20,
 			Visible:     true,
 			FontSize:    41,
-			BgColor:     RGBA{R: 38, G: 26, B: 14, A: 245},
-			TextColor:   RGBA{R: 246, G: 210, B: 122, A: 255},
-			BorderColor: RGBA{R: 212, G: 175, B: 55, A: 255},
-			BeamColor:   "Yellow",
-			MinimapIcon: MinimapIcon{Enabled: true, Size: 0, Color: "Yellow", Shape: "Diamond"},
+			BgColor:     RGBA{R: 12, G: 6, B: 8, A: 238},
+			TextColor:   RGBA{R: 224, G: 72, B: 72, A: 255},
+			BorderColor: RGBA{R: 176, G: 36, B: 48, A: 230},
+			BeamColor:   "Red",
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 0, Color: "Red", Shape: "Diamond"},
 			AlertSound:  AlertSound{Enabled: true, ID: 1, Volume: 260},
 		},
 		{
@@ -308,11 +323,11 @@ func WraeclastClassicPalette() []EconomyTier {
 			MinExalted:  5,
 			Visible:     true,
 			FontSize:    37,
-			BgColor:     RGBA{R: 26, G: 20, B: 16, A: 240},
-			TextColor:   RGBA{R: 230, G: 194, B: 139, A: 255},
-			BorderColor: RGBA{R: 194, G: 142, B: 78, A: 255},
-			BeamColor:   "Orange",
-			MinimapIcon: MinimapIcon{Enabled: true, Size: 1, Color: "Orange", Shape: "Circle"},
+			BgColor:     RGBA{R: 8, G: 8, B: 8, A: 230},
+			TextColor:   RGBA{R: 240, G: 196, B: 68, A: 255},
+			BorderColor: RGBA{R: 168, G: 132, B: 42, A: 190},
+			BeamColor:   "Yellow",
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 1, Color: "Yellow", Shape: "Circle"},
 			AlertSound:  AlertSound{Enabled: true, ID: 2, Volume: 200},
 		},
 		{
@@ -321,11 +336,11 @@ func WraeclastClassicPalette() []EconomyTier {
 			MinExalted:  1,
 			Visible:     true,
 			FontSize:    33,
-			BgColor:     RGBA{R: 18, G: 16, B: 14, A: 225},
-			TextColor:   RGBA{R: 203, G: 176, B: 132, A: 255},
-			BorderColor: RGBA{R: 122, G: 99, B: 69, A: 220},
+			BgColor:     RGBA{R: 6, G: 8, B: 10, A: 220},
+			TextColor:   RGBA{R: 142, G: 214, B: 222, A: 255},
+			BorderColor: RGBA{R: 0, G: 0, B: 0, A: 0},
 			BeamColor:   "",
-			MinimapIcon: MinimapIcon{Enabled: true, Size: 2, Color: "Brown", Shape: "Circle"},
+			MinimapIcon: MinimapIcon{Enabled: true, Size: 2, Color: "Cyan", Shape: "Circle"},
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 150},
 		},
 		{
@@ -334,9 +349,9 @@ func WraeclastClassicPalette() []EconomyTier {
 			MinExalted:  0,
 			Visible:     false,
 			FontSize:    28,
-			BgColor:     RGBA{R: 14, G: 12, B: 10, A: 175},
-			TextColor:   RGBA{R: 140, G: 122, B: 98, A: 230},
-			BorderColor: RGBA{R: 74, G: 63, B: 50, A: 165},
+			BgColor:     RGBA{R: 0, G: 0, B: 0, A: 190},
+			TextColor:   RGBA{R: 170, G: 158, B: 130, A: 235},
+			BorderColor: RGBA{R: 0, G: 0, B: 0, A: 0},
 			BeamColor:   "",
 			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
@@ -426,19 +441,35 @@ func BuiltInThemes() []FilterTheme {
 			Name:        "Obsidian & Gold",
 			Description: "Signature high-contrast gold, jade, and cobalt on obsidian.",
 			Tiers:       DefaultPalette(),
+			BasePreview: basePreviewForTheme(ThemeObsidianGold),
 		},
 		{
 			ID:          ThemeWraeclastClassic,
 			Name:        "Wraeclast Classic+",
-			Description: "Elevated classic PoE2 ivory/crimson, antique gold, and amber parchment.",
+			Description: "Stock-authentic dark translucent plates with vivid colored text, matching beams, and pure-white Divine+.",
 			Tiers:       WraeclastClassicPalette(),
+			BasePreview: basePreviewForTheme(ThemeWraeclastClassic),
 		},
 		{
 			ID:          ThemeVaalArcana,
 			Name:        "Vaal Arcana",
 			Description: "High-visibility crimson, magenta, and deep violet endgame palette.",
 			Tiers:       VaalArcanaPalette(),
+			BasePreview: basePreviewForTheme(ThemeVaalArcana),
 		},
+	}
+}
+
+// NormalizeThemeID maps a raw theme identifier onto a valid built-in Filter Theme ID,
+// defaulting to ThemeObsidianGold when empty or unrecognized.
+func NormalizeThemeID(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ThemeWraeclastClassic:
+		return ThemeWraeclastClassic
+	case ThemeVaalArcana:
+		return ThemeVaalArcana
+	default:
+		return ThemeObsidianGold
 	}
 }
 
@@ -488,8 +519,10 @@ func ApplyThemeStyles(tiers []EconomyTier, themeID string) ([]EconomyTier, bool)
 // DefaultConfig returns a safe initial configuration using the Obsidian & Gold palette.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:  false,
-		AutoSync: true,
+		Enabled:          false,
+		AutoSync:         true,
+		ThemeID:          ThemeObsidianGold,
+		ApplyThemeToBase: false,
 		BaseSource: BaseSourceConfig{
 			Mode:            BaseModeMinimal,
 			NeverSinkPreset: DefaultNeverSinkPreset,
@@ -504,6 +537,9 @@ func DefaultConfig() Config {
 // Normalize clamps all numeric fields, validates PoE2 color/shape tokens to prevent
 // invalid directive injection, and drops dangling Tier Overrides.
 func (c Config) Normalize() Config {
+	// Step 0: Canonicalize active Filter Theme ID (preserving ApplyThemeToBase as-is).
+	c.ThemeID = NormalizeThemeID(c.ThemeID)
+
 	// Step 1: Validate base filter source configuration.
 	switch strings.ToLower(strings.TrimSpace(c.BaseSource.Mode)) {
 	case BaseModeDetected, BaseModeNeverSink, BaseModeCustom, BaseModeMinimal:

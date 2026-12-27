@@ -137,9 +137,13 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 		}
 	}
 
-	// Section 3: Read-only Base Filter fallback (UTF-8 BOM stripped so PoE2 parses cleanly).
+	// Section 3: Read-only Base Filter fallback (UTF-8 BOM stripped so PoE2 parses cleanly;
+	// optionally restyled in-memory by active Filter Theme without altering conditions or source files).
 	baseClean := cleanFilterText(baseFilterContent)
 	if strings.TrimSpace(baseClean) != "" {
+		if cfg.ApplyThemeToBase {
+			baseClean = RestyleBaseFilter(baseClean, cfg.ThemeID)
+		}
 		b.WriteString("# ============================================================================\n")
 		b.WriteString("# Section 3: Base Filter (Read-Only Fallback)\n")
 		b.WriteString("# ============================================================================\n\n")
