@@ -512,14 +512,23 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		t.Fatalf("expected 3 built-in Filter Themes, got %d", len(themes))
 	}
 
-	// Step 1: Every built-in theme must have legal PoE2 styling bounds and compile cleanly.
+	// Step 1: Every built-in theme must have legal PoE2 styling bounds, 5 BasePreview swatches, and compile cleanly.
 	snap := sampleLootCatalog()
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
 	for _, th := range themes {
 		if len(th.Tiers) != 5 {
 			t.Fatalf("theme %q expected 5 tiers, got %d", th.ID, len(th.Tiers))
 		}
+		if len(th.BasePreview) != 5 {
+			t.Fatalf("theme %q expected 5 BasePreview swatches, got %d", th.ID, len(th.BasePreview))
+		}
+		for _, sw := range th.BasePreview {
+			if sw.Label == "" || sw.Category == "" {
+				t.Errorf("theme %q has incomplete BasePreview swatch: %+v", th.ID, sw)
+			}
+		}
 		cfg := DefaultConfig()
+		cfg.ThemeID = th.ID
 		cfg.Tiers = th.Tiers
 		norm := cfg.Normalize()
 		for i, tier := range norm.Tiers {
@@ -537,8 +546,8 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		}
 	}
 
-	// Step 2: Manager.ApplyTheme updates only visual/audio style while preserving thresholds,
-	// Show/Hide visibility, DisabledCategories, Tier Overrides, BaseSource, and CustomRules.
+	// Step 2: Manager.ApplyTheme updates ThemeID and visual/audio style while preserving thresholds,
+	// Show/Hide visibility, ApplyThemeToBase, DisabledCategories, Tier Overrides, BaseSource, and CustomRules.
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
@@ -551,6 +560,7 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 
 	custom := DefaultConfig()
 	custom.Enabled = true
+	custom.ApplyThemeToBase = true
 	custom.BaseSource = BaseSourceConfig{Mode: BaseModeNeverSink, NeverSinkPreset: "4-VERY-STRICT"}
 	custom.Tiers[0].MinDivines = 2.5
 	custom.Tiers[1].MinExalted = 35
@@ -566,9 +576,18 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyTheme Wraeclast Classic+ failed: %v", err)
 	}
-	// Visual style switched to Wraeclast Classic+ (Warm Ivory / Crimson Divine+ with Red beam).
-	if applied.Tiers[0].BgColor != (RGBA{R: 247, G: 241, B: 227, A: 255}) || applied.Tiers[0].BeamColor != "Red" {
-		t.Fatalf("expected Wraeclast Classic+ Divine+ style, got %+v", applied.Tiers[0])
+	// Visual style switched to stock-authentic Wraeclast Classic+ (pure white Divine+ plate + magenta text + Pink beam,
+	// near-black translucent High/Valuable/Standard/Low plates, borderless Standard/Low).
+	if applied.ThemeID != ThemeWraeclastClassic || !applied.ApplyThemeToBase {
+		t.Fatalf("expected ThemeID=%q and ApplyThemeToBase=true, got %q / %v", ThemeWraeclastClassic, applied.ThemeID, applied.ApplyThemeToBase)
+	}
+	if applied.Tiers[0].BgColor != (RGBA{R: 255, G: 255, B: 255, A: 255}) ||
+		applied.Tiers[0].TextColor != (RGBA{R: 204, G: 34, B: 110, A: 255}) ||
+		applied.Tiers[0].BeamColor != "Pink" {
+		t.Fatalf("expected stock-authentic Wraeclast Classic+ Divine+ style, got %+v", applied.Tiers[0])
+	}
+	if applied.Tiers[3].BorderColor.A != 0 || applied.Tiers[4].BorderColor.A != 0 {
+		t.Fatalf("expected Wraeclast Classic+ Standard/Low tiers to use borderless A=0, got T3=%+v T4=%+v", applied.Tiers[3].BorderColor, applied.Tiers[4].BorderColor)
 	}
 	// Thresholds, visibility, overrides, disabled categories, base source, and custom rules MUST stay intact!
 	if applied.Tiers[0].MinDivines != 2.5 || applied.Tiers[1].MinExalted != 35 || !applied.Tiers[4].Visible {
@@ -586,10 +605,250 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyTheme Vaal Arcana failed: %v", err)
 	}
-	if vaal.Tiers[0].BgColor != (RGBA{R: 220, G: 38, B: 38, A: 252}) || vaal.Tiers[1].BeamColor != "Pink" || vaal.Tiers[2].BeamColor != "Purple" {
-		t.Fatalf("unexpected Vaal Arcana palette: T0=%+v T1=%+v T2=%+v", vaal.Tiers[0], vaal.Tiers[1], vaal.Tiers[2])
+	if vaal.ThemeID != ThemeVaalArcana || vaal.Tiers[0].BgColor != (RGBA{R: 220, G: 38, B: 38, A: 252}) || vaal.Tiers[1].BeamColor != "Pink" || vaal.Tiers[2].BeamColor != "Purple" {
+		t.Fatalf("unexpected Vaal Arcana palette: ThemeID=%q T0=%+v T1=%+v T2=%+v", vaal.ThemeID, vaal.Tiers[0], vaal.Tiers[1], vaal.Tiers[2])
 	}
 	if _, err := mgr.ApplyTheme("nonexistent_theme"); err == nil {
 		t.Fatalf("expected error for unknown theme ID")
+	}
+
+	// Step 3: ResetDefaultPalette restores ThemeID to obsidian_gold while preserving ApplyThemeToBase.
+	resetCfg, err := mgr.ResetDefaultPalette()
+	if err != nil {
+		t.Fatalf("ResetDefaultPalette: %v", err)
+	}
+	if resetCfg.ThemeID != ThemeObsidianGold || !resetCfg.ApplyThemeToBase {
+		t.Fatalf("expected ResetDefaultPalette to restore ThemeID=%q and keep ApplyThemeToBase=true, got %q / %v", ThemeObsidianGold, resetCfg.ThemeID, resetCfg.ApplyThemeToBase)
+	}
+}
+
+func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
+	// Representative NeverSink PoE2 excerpt covering tagged rules, Continue decorators,
+	// Hide layers, PlayEffect Temp, PlayEffect None, MinimapIcon -1, transparent BG, and untagged blocks.
+	sampleBase := strings.Join([]string{
+		"# Header comment stays untouched",
+		"Show # $type->waystones $tier->high !maps_high",
+		"    Class == \"Waystones\"",
+		"    WaystoneTier >= 15",
+		"    SetFontSize 44",
+		"    SetTextColor 0 0 0 255 # inline comment",
+		"    SetBorderColor 0 0 0 255",
+		"    SetBackgroundColor 235 235 235 255",
+		"    PlayAlertSound 5 300",
+		"    PlayEffect White Temp",
+		"    MinimapIcon 0 Red Square",
+		"",
+		"Show # $type->gold $tier->stack3 !gold_large",
+		"    BaseType == \"Gold\"",
+		"    StackSize >= 5000",
+		"    SetFontSize 35",
+		"    SetTextColor 235 200 110 255",
+		"    SetBorderColor 235 200 110 200",
+		"    SetBackgroundColor 20 20 0 220",
+		"    PlayEffect Yellow Temp",
+		"",
+		"Show # $type->decorators->corrupted !exotics_corrupt",
+		"    Corrupted True",
+		"    SetBorderColor 210 0 0 255",
+		"    Continue",
+		"",
+		"Show # $type->utility->reset !utility_decoremovernormal",
+		"    Rarity Normal",
+		"    SetBorderColor 0 0 0 0",
+		"    PlayEffect None",
+		"    MinimapIcon -1",
+		"    Continue",
+		"",
+		"Hide # $type->hidelayer $tier->normal !utility_minimize",
+		"    Rarity Normal",
+		"    SetFontSize 18",
+		"    SetTextColor 100 100 100 200",
+		"    SetBackgroundColor 0 0 0 0",
+		"",
+		"Show # $type->waystones $tier->decomap1 !maps_deco1",
+		"    WaystoneTier >= 15",
+		"    Class == \"Waystones\"",
+		"    SetFontSize 42",
+		"    SetBorderColor 0 0 0 255",
+		"    Continue",
+		"",
+		"Show # $type->special->alwaysshow $tier->any !exotics_dtier",
+		"    AlwaysShow True",
+		"    SetFontSize 40",
+		"    SetTextColor 0 240 190 255",
+		"    PlayEffect Blue Temp",
+		"",
+		"Show # Custom hand-written untagged rule",
+		"    BaseType == \"Mirror of Kalandra\"",
+		"    SetTextColor 12 34 56 255",
+		"    SetBackgroundColor 78 90 12 255",
+		"    PlayEffect Green",
+		"",
+	}, "\n")
+
+	snap := sampleLootCatalog()
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+
+	// Step 1: ApplyThemeToBase=false (default) leaves Section 3 byte-for-byte identical to source.
+	cfgOff := DefaultConfig()
+	if cfgOff.ApplyThemeToBase {
+		t.Fatalf("expected DefaultConfig().ApplyThemeToBase to be false")
+	}
+	if cfgOff.ThemeID != ThemeObsidianGold {
+		t.Fatalf("expected DefaultConfig().ThemeID to be %q, got %q", ThemeObsidianGold, cfgOff.ThemeID)
+	}
+	cfgOff.ThemeID = ThemeWraeclastClassic
+	outOff, _, err := Compile(cfgOff, snap, sampleBase, now)
+	if err != nil {
+		t.Fatalf("Compile ApplyThemeToBase=false: %v", err)
+	}
+	if !strings.Contains(outOff, sampleBase) {
+		t.Fatalf("expected Section 3 untouched when ApplyThemeToBase=false")
+	}
+
+	// Step 2: ApplyThemeToBase=true with Wraeclast Classic+ restyles tagged blocks in-place
+	// while preserving conditions, SetFontSize, PlayAlertSound, Continue, Hide, and untagged blocks.
+	cfgOn := DefaultConfig()
+	cfgOn.ThemeID = ThemeWraeclastClassic
+	cfgOn.ApplyThemeToBase = true
+	cfgOn.CustomRules = []CustomRule{{
+		ID:       "user-custom",
+		Name:     "Custom Stay Untouched",
+		Enabled:  true,
+		RawBlock: "Show # $type->waystones !maps_high\n    BaseType == \"Special Relic\"\n    SetTextColor 11 22 33 255",
+	}}
+	outOn, _, err := Compile(cfgOn, snap, sampleBase, now)
+	if err != nil {
+		t.Fatalf("Compile ApplyThemeToBase=true: %v", err)
+	}
+
+	// Section 1 Custom Rules MUST NEVER be restyled even if they contain NeverSink-like comment tags.
+	if !strings.Contains(outOn, "    SetTextColor 11 22 33 255") {
+		t.Fatalf("Section 1 Custom Rule was unexpectedly restyled")
+	}
+
+	// Tagged Waystone High block gets Wraeclast Classic+ colors, preserves inline comment, PlayEffect Temp,
+	// MinimapIcon size (0) & shape (Square), SetFontSize 44, PlayAlertSound 5 300, and conditions.
+	for _, want := range []string{
+		"    Class == \"Waystones\"",
+		"    WaystoneTier >= 15",
+		"    SetFontSize 44",
+		"    SetTextColor 255 255 255 255 # inline comment",
+		"    SetBorderColor 235 235 235 235",
+		"    SetBackgroundColor 6 6 6 238",
+		"    PlayAlertSound 5 300",
+		"    PlayEffect White Temp",
+		"    MinimapIcon 0 White Square",
+	} {
+		if !strings.Contains(outOn, want) {
+			t.Errorf("Wraeclast Classic+ Waystone block missing %q", want)
+		}
+	}
+
+	// Gold large block in Wraeclast Classic+ turns off border (0 0 0 0) and uses dark translucent plate.
+	for _, want := range []string{
+		"    SetTextColor 235 212 152 255",
+		"    SetBorderColor 0 0 0 0",
+		"    SetBackgroundColor 0 0 0 215",
+		"    PlayEffect Yellow Temp",
+	} {
+		if !strings.Contains(outOn, want) {
+			t.Errorf("Wraeclast Classic+ Gold block missing %q", want)
+		}
+	}
+
+	// Continue decorator (!exotics_corrupt) MUST keep ONLY SetBorderColor + Continue (zero injected directives).
+	corruptStart := strings.Index(outOn, "Show # $type->decorators->corrupted !exotics_corrupt")
+	corruptEnd := strings.Index(outOn, "Show # $type->utility->reset !utility_decoremovernormal")
+	if corruptStart < 0 || corruptEnd <= corruptStart {
+		t.Fatalf("could not locate corrupted decorator block")
+	}
+	corruptBlock := outOn[corruptStart:corruptEnd]
+	if !strings.Contains(corruptBlock, "    SetBorderColor 220 48 48 235") || !strings.Contains(corruptBlock, "    Continue") {
+		t.Errorf("unexpected corrupted decorator block:\n%s", corruptBlock)
+	}
+	for _, forbidden := range []string{"SetBackgroundColor", "SetTextColor", "PlayEffect", "MinimapIcon"} {
+		if strings.Contains(corruptBlock, forbidden) {
+			t.Errorf("Continue decorator unexpectedly gained injected %s:\n%s", forbidden, corruptBlock)
+		}
+	}
+
+	// Decorator remover MUST preserve SetBorderColor 0 0 0 0, PlayEffect None, and MinimapIcon -1.
+	resetStart := corruptEnd
+	resetEnd := strings.Index(outOn, "Hide # $type->hidelayer")
+	resetBlock := outOn[resetStart:resetEnd]
+	for _, want := range []string{"    SetBorderColor 0 0 0 0", "    PlayEffect None", "    MinimapIcon -1", "    Continue"} {
+		if !strings.Contains(resetBlock, want) {
+			t.Errorf("decorator remover lost %q:\n%s", want, resetBlock)
+		}
+	}
+
+	// Hide block MUST preserve transparent background (alpha 0) and NEVER gain beams/icons/sounds.
+	hideStart := resetEnd
+	hideEnd := strings.Index(outOn, "Show # $type->waystones $tier->decomap1 !maps_deco1")
+	hideBlock := outOn[hideStart:hideEnd]
+	if !strings.Contains(hideBlock, "    SetBackgroundColor 0 0 0 0") || !strings.Contains(hideBlock, "    SetTextColor 170 158 130 220") {
+		t.Errorf("Hide block was not restyled cleanly:\n%s", hideBlock)
+	}
+	for _, forbidden := range []string{"PlayEffect", "MinimapIcon", "PlayAlertSound"} {
+		if strings.Contains(hideBlock, forbidden) {
+			t.Errorf("Hide block unexpectedly gained %s:\n%s", forbidden, hideBlock)
+		}
+	}
+
+	// Waystone border decorator (!maps_deco1) matches Waystone High border (crisp white in Wraeclast Classic+),
+	// and special->alwaysshow (which omits SetBackgroundColor) keeps bright text under Obsidian & Gold.
+	if !strings.Contains(outOn[hideEnd:], "    SetBorderColor 235 235 235 235\n    Continue") {
+		t.Errorf("expected !maps_deco1 to use Wraeclast Classic+ white Waystone border")
+	}
+	obsRestyled := RestyleBaseFilter(sampleBase, ThemeObsidianGold)
+	if !strings.Contains(obsRestyled, "    AlwaysShow True\n    SetFontSize 40\n    SetTextColor 94 242 200 255\n    PlayEffect Cyan Temp") {
+		t.Errorf("expected special->alwaysshow to keep bright cyan text under Obsidian & Gold:\n%s", obsRestyled)
+	}
+
+	// Untagged hand-written block in Section 3 MUST remain byte-for-byte untouched.
+	for _, want := range []string{
+		"    SetTextColor 12 34 56 255",
+		"    SetBackgroundColor 78 90 12 255",
+		"    PlayEffect Green",
+	} {
+		if !strings.Contains(outOn, want) {
+			t.Errorf("untagged hand-written block was unexpectedly modified, missing %q", want)
+		}
+	}
+
+	// Step 3: Built-in Minimal PoE2 template restyles cleanly under all 3 built-in themes.
+	minBase := MinimalPoE2BaseFilter()
+	for _, th := range []struct {
+		id         string
+		wantWayBg  string
+		wantBeam   string
+	}{
+		{ThemeObsidianGold, "SetBackgroundColor 8 36 32 245", "PlayEffect Cyan"},
+		{ThemeWraeclastClassic, "SetBackgroundColor 6 6 6 238", "PlayEffect White"},
+		{ThemeVaalArcana, "SetBackgroundColor 43 13 30 245", "PlayEffect Pink"},
+	} {
+		restyled := RestyleBaseFilter(minBase, th.id)
+		if !strings.Contains(restyled, th.wantWayBg) || !strings.Contains(restyled, th.wantBeam) {
+			t.Errorf("MinimalPoE2BaseFilter restyled for %q missing %q or %q", th.id, th.wantWayBg, th.wantBeam)
+		}
+	}
+
+	// Step 4: Legacy lootfilter.json without themeId / applyThemeToBase loads safely with defaults.
+	legacyDir := t.TempDir()
+	legacyJSON := `{"enabled":true,"autoSync":true,"baseSource":{"mode":"minimal"}}`
+	if err := os.WriteFile(filepath.Join(legacyDir, ConfigFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	legacyStore, err := NewStore(legacyDir)
+	if err != nil {
+		t.Fatalf("NewStore legacy: %v", err)
+	}
+	loaded, err := legacyStore.Load()
+	if err != nil {
+		t.Fatalf("Load legacy config: %v", err)
+	}
+	if loaded.ThemeID != ThemeObsidianGold || loaded.ApplyThemeToBase {
+		t.Fatalf("legacy config expected ThemeID=%q ApplyThemeToBase=false, got %q / %v", ThemeObsidianGold, loaded.ThemeID, loaded.ApplyThemeToBase)
 	}
 }
