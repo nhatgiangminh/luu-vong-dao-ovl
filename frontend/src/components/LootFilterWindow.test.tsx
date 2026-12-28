@@ -168,6 +168,7 @@ function createFakeBridge(initial: LootFilterState = sampleInitialState) {
       config: {
         ...currentState.config,
         themeId: "obsidian_gold",
+        labelStartTier: "tier_divine",
         tiers: defaultObsidianConfig.tiers,
       },
     };
@@ -576,8 +577,18 @@ describe("LootFilterWindow", () => {
     };
     const obsidianBasePreview = [
       {
+        label: "APEX DROP",
+        category: "Apex / T0",
+        tierId: "tier_divine",
+        bgColor: { r: 245, g: 198, b: 66, a: 250 },
+        textColor: { r: 15, g: 12, b: 10, a: 255 },
+        borderColor: { r: 255, g: 250, b: 230, a: 255 },
+        beamColor: "Yellow",
+      },
+      {
         label: "WAYSTONE T15",
         category: "Waystones",
+        tierId: "tier_high",
         bgColor: { r: 8, g: 36, b: 32, a: 245 },
         textColor: { r: 110, g: 231, b: 183, a: 255 },
         borderColor: { r: 45, g: 212, b: 191, a: 255 },
@@ -586,6 +597,7 @@ describe("LootFilterWindow", () => {
       {
         label: "RARE GEAR",
         category: "Rare Gear",
+        tierId: "tier_high",
         bgColor: { r: 33, g: 27, b: 17, a: 240 },
         textColor: { r: 244, g: 208, b: 120, a: 255 },
         borderColor: { r: 200, g: 155, b: 60, a: 235 },
@@ -594,6 +606,7 @@ describe("LootFilterWindow", () => {
       {
         label: "CRAFTING BASE",
         category: "Crafting Bases",
+        tierId: "tier_high",
         bgColor: { r: 16, g: 36, b: 58, a: 240 },
         textColor: { r: 94, g: 242, b: 200, a: 255 },
         borderColor: { r: 45, g: 212, b: 191, a: 240 },
@@ -602,6 +615,7 @@ describe("LootFilterWindow", () => {
       {
         label: "UNCUT GEM",
         category: "Gems",
+        tierId: "tier_valuable",
         bgColor: { r: 8, g: 33, b: 26, a: 240 },
         textColor: { r: 94, g: 234, b: 212, a: 255 },
         borderColor: { r: 20, g: 184, b: 166, a: 235 },
@@ -610,6 +624,7 @@ describe("LootFilterWindow", () => {
       {
         label: "5000 GOLD",
         category: "Gold",
+        tierId: "tier_standard",
         bgColor: { r: 24, g: 20, b: 12, a: 225 },
         textColor: { r: 245, g: 208, b: 118, a: 255 },
         borderColor: { r: 180, g: 140, b: 60, a: 200 },
@@ -618,8 +633,18 @@ describe("LootFilterWindow", () => {
     ];
     const classicBasePreview = [
       {
+        label: "APEX DROP",
+        category: "Apex / T0",
+        tierId: "tier_divine",
+        bgColor: { r: 255, g: 255, b: 255, a: 255 },
+        textColor: { r: 204, g: 34, b: 110, a: 255 },
+        borderColor: { r: 255, g: 255, b: 255, a: 255 },
+        beamColor: "Pink",
+      },
+      {
         label: "WAYSTONE T15",
         category: "Waystones",
+        tierId: "tier_high",
         bgColor: { r: 6, g: 6, b: 6, a: 238 },
         textColor: { r: 255, g: 255, b: 255, a: 255 },
         borderColor: { r: 235, g: 235, b: 235, a: 235 },
@@ -628,6 +653,7 @@ describe("LootFilterWindow", () => {
       {
         label: "RARE GEAR",
         category: "Rare Gear",
+        tierId: "tier_high",
         bgColor: { r: 6, g: 6, b: 6, a: 232 },
         textColor: { r: 255, g: 255, b: 119, a: 255 },
         borderColor: { r: 215, g: 175, b: 65, a: 205 },
@@ -636,6 +662,7 @@ describe("LootFilterWindow", () => {
       {
         label: "CRAFTING BASE",
         category: "Crafting Bases",
+        tierId: "tier_high",
         bgColor: { r: 6, g: 8, b: 12, a: 232 },
         textColor: { r: 92, g: 196, b: 235, a: 255 },
         borderColor: { r: 68, g: 156, b: 210, a: 215 },
@@ -644,6 +671,7 @@ describe("LootFilterWindow", () => {
       {
         label: "UNCUT GEM",
         category: "Gems",
+        tierId: "tier_valuable",
         bgColor: { r: 4, g: 10, b: 10, a: 230 },
         textColor: { r: 45, g: 212, b: 191, a: 255 },
         borderColor: { r: 27, g: 162, b: 155, a: 210 },
@@ -652,6 +680,7 @@ describe("LootFilterWindow", () => {
       {
         label: "5000 GOLD",
         category: "Gold",
+        tierId: "tier_standard",
         bgColor: { r: 0, g: 0, b: 0, a: 215 },
         textColor: { r: 235, g: 212, b: 152, a: 255 },
         borderColor: { r: 0, g: 0, b: 0, a: 0 },
@@ -661,7 +690,7 @@ describe("LootFilterWindow", () => {
 
     const fake = createFakeBridge({
       ...sampleInitialState,
-      // Omit themeId & applyThemeToBase to verify legacy config defaults (obsidian_gold + false).
+      // Omit themeId, labelStartTier & applyThemeToBase to verify legacy config defaults (obsidian_gold + tier_divine + false).
       config: {
         ...defaultObsidianConfig,
         tiers: defaultObsidianConfig.tiers.map((t) =>
@@ -690,58 +719,99 @@ describe("LootFilterWindow", () => {
     render(<LootFilterWindow bridge={fake.bridge} />);
     await screen.findByText("Dawn of the Hunt");
 
-    // Step 1: Legacy config defaults to Obsidian & Gold highlighted and Apply Theme to Base Filter unchecked.
+    // Step 1: Legacy config defaults to Obsidian & Gold, Starting Tier=Divine+ (index 4), Apply Theme unchecked.
     const obsidianBtn = screen.getByRole("button", { name: /Obsidian & Gold/i });
     const classicBtn = screen.getByRole("button", { name: /Wraeclast Classic\+/i });
+    const slider = screen.getByLabelText(lf.tiers.startingTierLabel);
     const applyBaseCheckbox = screen.getByLabelText(lf.tiers.applyThemeToBaseLabel);
     expect(obsidianBtn).toHaveAttribute("aria-pressed", "true");
     expect(classicBtn).toHaveAttribute("aria-pressed", "false");
+    expect(slider).toHaveValue("4");
     expect(applyBaseCheckbox).not.toBeChecked();
     expect(screen.queryByText("WAYSTONE T15")).not.toBeInTheDocument();
 
-    // Step 2: Enable Apply Theme to Base Filter -> Base Filter preview strip renders for Obsidian & Gold.
+    // Clicking the already-selected Starting Tier stop (Divine+) must be a no-op (keep Save disabled).
+    fireEvent.click(screen.getByRole("button", { name: "Divine+" }));
+    expect(screen.getByRole("button", { name: enStrings.actions.save })).toBeDisabled();
+
+    // At Starting Tier=Divine+, Divine+ color pickers stay enabled while High color & alpha pickers are dimmed/disabled;
+    // High preview renders Cyan beam-matched text, beamless Low renders stock PoE2 parchment text, and both badges appear.
+    expect(screen.getByLabelText("Divine+ Background color")).toBeEnabled();
+    expect(screen.getByLabelText("High Background color")).toBeDisabled();
+    expect(screen.getByLabelText("High Background alpha")).toBeDisabled();
+    expect(screen.getByLabelText("High Border color")).toBeDisabled();
+    expect(screen.getByLabelText("High Text color")).toBeDisabled();
+    expect(screen.getByText(lf.tiers.beamTextBadge)).toBeInTheDocument();
+    expect(screen.getByText(lf.tiers.stockPlateBadge)).toBeInTheDocument();
+    expect(screen.getByText("GREATER JEWELLER'S ORB")).toHaveStyle({
+      color: "rgb(84, 224, 216)",
+    });
+    expect(screen.getByText("ORB OF TRANSMUTATION")).toHaveStyle({
+      color: "rgb(216, 200, 162)",
+    });
+
+    // Step 2: Enable Apply Theme to Base Filter -> Base Filter preview strip renders APEX DROP boxed
+    // while WAYSTONE T15 (tier_high < tier_divine) renders stock plate + Cyan beam-matched text.
     fireEvent.click(applyBaseCheckbox);
     expect(applyBaseCheckbox).toBeChecked();
+    expect(screen.getByText("APEX DROP")).toBeInTheDocument();
     expect(screen.getByText("WAYSTONE T15")).toBeInTheDocument();
     expect(screen.getByText("RARE GEAR")).toBeInTheDocument();
     expect(screen.getByText("CRAFTING BASE")).toBeInTheDocument();
     expect(screen.getByText("UNCUT GEM")).toBeInTheDocument();
     expect(screen.getByText("5000 GOLD")).toBeInTheDocument();
     expect(screen.getByText("WAYSTONE T15")).toHaveStyle({
+      color: "rgb(84, 224, 216)",
+    });
+
+    // Step 3: Slide Starting Tier down to High (index 3) -> High color & alpha pickers re-enable with preserved RGBA,
+    // and WAYSTONE T15 switches live to Obsidian & Gold's boxed style (rgb(110, 231, 183)).
+    fireEvent.change(slider, { target: { value: "3" } });
+    expect(slider).toHaveValue("3");
+    expect(screen.getByLabelText("High Background color")).toBeEnabled();
+    expect(screen.getByLabelText("High Background alpha")).toBeEnabled();
+    expect(screen.getByLabelText("High Background color")).toHaveValue("#071c1a");
+    expect(screen.getByText("WAYSTONE T15")).toHaveStyle({
       color: "rgb(110, 231, 183)",
     });
 
-    // Step 3: Switch to Wraeclast Classic+ -> active card highlights, Base Filter preview updates live.
+    // Step 4: Switch to Wraeclast Classic+ -> preserves Starting Tier=High, active card highlights,
+    // and WAYSTONE T15 updates live to Wraeclast Classic+ white text.
     fireEvent.click(classicBtn);
     expect(
       screen.getByText(/Applied Filter Theme: Wraeclast Classic\+/i)
     ).toBeInTheDocument();
+    expect(slider).toHaveValue("3");
     expect(classicBtn).toHaveAttribute("aria-pressed", "true");
     expect(obsidianBtn).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("WAYSTONE T15")).toHaveStyle({
       color: "rgb(255, 255, 255)",
     });
 
-    // Step 4: Save persists themeId, applyThemeToBase=true, and Wraeclast Classic+ styles without clobbering user settings.
+    // Step 5: Save persists themeId, labelStartTier=tier_high, applyThemeToBase=true, and user settings intact.
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: enStrings.actions.save }));
     });
     expect(fake.saveLootFilterConfig).toHaveBeenCalledTimes(1);
     const saved = fake.saveLootFilterConfig.mock.calls[0][0];
     expect(saved.themeId).toBe("wraeclast_classic");
+    expect(saved.labelStartTier).toBe("tier_high");
     expect(saved.applyThemeToBase).toBe(true);
     expect(saved.tiers[0].bgColor).toEqual({ r: 255, g: 255, b: 255, a: 255 });
     expect(saved.tiers[0].beamColor).toBe("Pink");
     expect(saved.tiers[2].visible).toBe(true);
     expect(saved.overrides).toEqual({ "orb of alchemy": "tier_high" });
 
-    // Step 5: Reset to Lưu Vong Đạo Default restores Obsidian & Gold highlight while keeping Apply Theme to Base Filter checked.
+    // Step 6: Reset to Lưu Vong Đạo Default restores Obsidian & Gold and Starting Tier=Divine+ (index 4)
+    // while keeping Apply Theme to Base Filter checked.
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: lf.tiers.resetDefaults })
       );
     });
     expect(obsidianBtn).toHaveAttribute("aria-pressed", "true");
+    expect(slider).toHaveValue("4");
+    expect(screen.getByLabelText("High Background color")).toBeDisabled();
     expect(applyBaseCheckbox).toBeChecked();
   });
 });

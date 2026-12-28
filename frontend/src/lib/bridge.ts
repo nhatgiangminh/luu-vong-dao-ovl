@@ -225,6 +225,7 @@ export interface LootFilterConfig {
   enabled: boolean;
   autoSync: boolean;
   themeId?: string;
+  labelStartTier?: string;
   applyThemeToBase?: boolean;
   baseSource: LootFilterBaseSource;
   tiers: LootFilterEconomyTier[];
@@ -277,6 +278,7 @@ export interface ClassifiedItem {
 export interface LootFilterBasePreviewSwatch {
   label: string;
   category: string;
+  tierId?: string;
   bgColor: LootFilterRGBA;
   textColor: LootFilterRGBA;
   borderColor: LootFilterRGBA;

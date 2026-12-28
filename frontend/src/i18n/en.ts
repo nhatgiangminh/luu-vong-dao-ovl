@@ -120,6 +120,13 @@ export const enStrings = {
       applyThemeToBaseHelp:
         "Restyles tagged Base Filter colors in-memory during export without altering source files, rules, font sizes, or sounds.",
       basePreviewTitle: "Base Filter Label Preview",
+      startingTierLabel: "Starting Tier",
+      startingTierHelp:
+        "Tiers at or above this stop get full border & background boxes; lower tiers use PoE2's stock dark plate with beam-matched text (or stock item text if no beam).",
+      stockPlateBadge: "Stock plate",
+      beamTextBadge: "Beam-matched text",
+      belowStartingTierHint:
+        "Below Starting Tier — stored colors are preserved; slide Starting Tier left to edit box colors.",
       themeAppliedPrefix: "Applied Filter Theme:",
       resetDefaults: "Reset to Lưu Vong Đạo Default",
       resetNotice: "Restored Lưu Vong Đạo Obsidian & Gold palette.",

@@ -76,7 +76,7 @@ const PREVIEW_SAMPLES: Record<string, string> = {
   tier_low: "ORB OF TRANSMUTATION",
 };
 
-// Maps canonical PoE2 PlayEffect color tokens to crisp preview indicator colors.
+// Maps canonical PoE2 PlayEffect color tokens to crisp preview beam indicator colors.
 const BEAM_PREVIEW_HEX: Record<string, string> = {
   Red: "#ef4444",
   Green: "#4ade80",
@@ -90,6 +90,70 @@ const BEAM_PREVIEW_HEX: Record<string, string> = {
   Pink: "#f472b6",
   Purple: "#c084fc",
 };
+
+// Mirrors Go's lootfilter.beamTextColors so below-threshold preview text matches exported .filter RGBs.
+const BEAM_TEXT_RGB: Record<string, LootFilterRGBA> = {
+  Red: { r: 232, g: 76, b: 76, a: 255 },
+  Green: { r: 82, g: 218, b: 118, a: 255 },
+  Blue: { r: 104, g: 178, b: 255, a: 255 },
+  Brown: { r: 214, g: 158, b: 98, a: 255 },
+  White: { r: 242, g: 242, b: 242, a: 255 },
+  Yellow: { r: 242, g: 198, b: 72, a: 255 },
+  Cyan: { r: 84, g: 224, b: 216, a: 255 },
+  Grey: { r: 176, g: 184, b: 196, a: 255 },
+  Orange: { r: 245, g: 152, b: 66, a: 255 },
+  Pink: { r: 244, g: 114, b: 182, a: 255 },
+  Purple: { r: 196, g: 132, b: 252, a: 255 },
+};
+
+const STARTING_TIER_STOPS = [
+  { id: "tier_low", label: "Low" },
+  { id: "tier_standard", label: "Standard" },
+  { id: "tier_valuable", label: "Valuable" },
+  { id: "tier_high", label: "High" },
+  { id: "tier_divine", label: "Divine+" },
+] as const;
+
+const STOCK_PLATE_BG = "rgba(8, 8, 10, 0.86)";
+const STOCK_PLATE_BORDER = "1.5px solid rgba(255, 255, 255, 0.08)";
+const STOCK_ITEM_TEXT = "rgb(216, 200, 162)";
+
+function normalizeLabelStartTier(raw?: string): string {
+  const key = (raw ?? "").trim().toLowerCase();
+  const match = STARTING_TIER_STOPS.find((s) => s.id === key);
+  return match ? match.id : "tier_divine";
+}
+
+function tierRank(tierId?: string): number {
+  const key = (tierId ?? "").trim().toLowerCase();
+  const idx = STARTING_TIER_STOPS.findIndex((s) => s.id === key);
+  // Unknown custom tier IDs stay fully styled (rank 4), mirroring Go's TierRank.
+  return idx >= 0 ? idx : 4;
+}
+
+function resolvePreviewPlateStyle(
+  boxStyled: boolean,
+  colors: {
+    bgColor: LootFilterRGBA;
+    textColor: LootFilterRGBA;
+    borderColor: LootFilterRGBA;
+  },
+  activeBeamColor?: string
+) {
+  if (boxStyled) {
+    return {
+      backgroundColor: rgbaToCSS(colors.bgColor),
+      color: rgbaToCSS(colors.textColor),
+      border: `1.5px solid ${rgbaToCSS(colors.borderColor)}`,
+    };
+  }
+  const beamText = activeBeamColor ? BEAM_TEXT_RGB[activeBeamColor] : undefined;
+  return {
+    backgroundColor: STOCK_PLATE_BG,
+    color: beamText ? rgbaToCSS(beamText) : STOCK_ITEM_TEXT,
+    border: STOCK_PLATE_BORDER,
+  };
+}
 
 function clampNumber(val: number, lo: number, hi: number, integer: boolean): number {
   if (!Number.isFinite(val)) return lo;
@@ -306,10 +370,15 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
       const updated = await bridge.resetLootFilterDefaults();
       setState(updated);
       if (editSeqRef.current === startSeq) {
-        // Sync both reset tiers and canonical themeId while preserving any other unsaved draft fields (including applyThemeToBase).
+        // Sync reset tiers, canonical themeId, and default labelStartTier while preserving other unsaved fields (e.g. applyThemeToBase).
         const resetCfg = cloneConfig(updated.config);
         const nextDraft = draft
-          ? { ...draft, themeId: resetCfg.themeId, tiers: resetCfg.tiers }
+          ? {
+              ...draft,
+              themeId: resetCfg.themeId,
+              labelStartTier: resetCfg.labelStartTier,
+              tiers: resetCfg.tiers,
+            }
           : resetCfg;
         setDraft(nextDraft);
         setDirty(JSON.stringify(nextDraft) !== JSON.stringify(updated.config));
@@ -714,6 +783,7 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
               tierCounts={state.status.tierCounts}
               themes={state.themes ?? []}
               activeThemeId={draft.themeId || "obsidian_gold"}
+              labelStartTier={normalizeLabelStartTier(draft.labelStartTier)}
               applyThemeToBase={Boolean(draft.applyThemeToBase)}
               categoryGroups={categoryGroups}
               disabledCategories={draft.disabledCategories ?? []}
@@ -721,6 +791,15 @@ export function LootFilterWindow({ bridge, strings = enStrings }: Props) {
               strings={lf.tiers}
               onPatchTier={patchTier}
               onApplyTheme={handleApplyTheme}
+              onChangeLabelStartTier={(nextTierId) => {
+                if (nextTierId === normalizeLabelStartTier(draft.labelStartTier)) {
+                  return;
+                }
+                updateDraft((prev) => ({
+                  ...prev,
+                  labelStartTier: nextTierId,
+                }));
+              }}
               onToggleApplyThemeToBase={(checked) =>
                 updateDraft((prev) => ({
                   ...prev,
@@ -874,6 +953,7 @@ interface NumericInputProps {
   min: number;
   max: number;
   integer?: boolean;
+  disabled?: boolean;
   className?: string;
   onCommit: (next: number) => void;
 }
@@ -884,6 +964,7 @@ function NumericInput({
   min,
   max,
   integer = true,
+  disabled = false,
   className,
   onCommit,
 }: NumericInputProps) {
@@ -931,6 +1012,7 @@ function NumericInput({
       type="text"
       inputMode={integer ? "numeric" : "decimal"}
       aria-label={ariaLabel}
+      disabled={disabled}
       value={text}
       onFocus={() => setFocused(true)}
       onChange={(e) => handleChange(e.target.value)}
@@ -945,6 +1027,7 @@ interface EconomyTiersTabProps {
   tierCounts?: Record<string, number>;
   themes: LootFilterTheme[];
   activeThemeId: string;
+  labelStartTier: string;
   applyThemeToBase: boolean;
   categoryGroups: string[];
   disabledCategories: string[];
@@ -955,6 +1038,7 @@ interface EconomyTiersTabProps {
     updater: (tier: LootFilterEconomyTier) => LootFilterEconomyTier
   ) => void;
   onApplyTheme: (theme: LootFilterTheme) => void;
+  onChangeLabelStartTier: (tierId: string) => void;
   onToggleApplyThemeToBase: (checked: boolean) => void;
   onToggleCategoryGroup: (group: string, enabled: boolean) => void;
   onSetAllCategoryGroups: (enabled: boolean) => void;
@@ -966,6 +1050,7 @@ function EconomyTiersTab({
   tierCounts,
   themes,
   activeThemeId,
+  labelStartTier,
   applyThemeToBase,
   categoryGroups,
   disabledCategories,
@@ -973,6 +1058,7 @@ function EconomyTiersTab({
   strings,
   onPatchTier,
   onApplyTheme,
+  onChangeLabelStartTier,
   onToggleApplyThemeToBase,
   onToggleCategoryGroup,
   onSetAllCategoryGroups,
@@ -988,11 +1074,14 @@ function EconomyTiersTab({
     () => themes.find((t) => t.id === activeThemeId) ?? themes[0],
     [activeThemeId, themes]
   );
+  const startRank = tierRank(labelStartTier);
+  const activeStopLabel =
+    STARTING_TIER_STOPS[startRank]?.label ?? "Divine+";
 
   return (
     <section className="space-y-3">
-      {/* Live Label Preview Strip */}
-      <div className="rounded-lg border border-zinc-800 bg-gradient-to-br from-[#0e1116] via-[#151922] to-[#0b0d12] p-3.5">
+      {/* Live Label Preview Strip + Starting Tier Slider */}
+      <div className="rounded-lg border border-zinc-800 bg-gradient-to-br from-[#0c0d11] via-[#13151c] to-[#090a0e] p-3.5">
         <div className="mb-2.5 flex items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
             {strings.previewTitle}
@@ -1007,22 +1096,92 @@ function EconomyTiersTab({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-3 py-1">
+        {/* Starting Tier 5-Stop Slider (Low -> Standard -> Valuable -> High -> Divine+) */}
+        <div className="mb-3 rounded border border-zinc-800/90 bg-zinc-950/75 px-3 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="starting-tier-slider"
+              className="text-[11px] font-semibold uppercase tracking-wide text-amber-200/90"
+            >
+              {strings.startingTierLabel}
+            </label>
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+              {activeStopLabel}
+            </span>
+          </div>
+          <input
+            id="starting-tier-slider"
+            type="range"
+            aria-label={strings.startingTierLabel}
+            aria-valuetext={activeStopLabel}
+            min={0}
+            max={STARTING_TIER_STOPS.length - 1}
+            step={1}
+            disabled={disabled}
+            value={startRank}
+            onChange={(e) => {
+              const idx = Number(e.target.value);
+              const stop = STARTING_TIER_STOPS[idx];
+              if (stop) onChangeLabelStartTier(stop.id);
+            }}
+            className="mt-1.5 w-full cursor-pointer accent-amber-500 disabled:cursor-not-allowed disabled:opacity-50"
+          />
+          <div className="mt-1 flex items-center justify-between text-[10px]">
+            {STARTING_TIER_STOPS.map((stop, idx) => (
+              <button
+                key={stop.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => onChangeLabelStartTier(stop.id)}
+                className={
+                  idx >= startRank
+                    ? "font-semibold text-amber-200 hover:text-amber-100 disabled:opacity-50"
+                    : "text-zinc-500 hover:text-zinc-300 disabled:opacity-50"
+                }
+              >
+                {stop.label}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-[10px] leading-snug text-zinc-400">
+            {strings.startingTierHelp}
+          </p>
+        </div>
+
+        {/* Economy Tiers Beam-Lit Preview Row */}
+        <div className="flex flex-wrap items-end justify-center gap-3 rounded border border-zinc-800/60 bg-zinc-950/80 px-2.5 pb-2.5 pt-1">
           {tiers.map((tier) => {
             const scaledPx = Math.max(
               11,
               Math.min(20, Math.round(tier.fontSize * 0.44))
             );
+            const boxStyled = tierRank(tier.id) >= startRank;
+            const activeBeamColor = tier.visible ? tier.beamColor : "";
+            const activeBeamHex = activeBeamColor
+              ? BEAM_PREVIEW_HEX[activeBeamColor]
+              : undefined;
+            const labelStyle = {
+              ...resolvePreviewPlateStyle(boxStyled, tier, activeBeamColor),
+              fontSize: `${scaledPx}px`,
+              opacity: tier.visible ? 1 : 0.55,
+            };
+
             return (
               <div key={tier.id} className="flex flex-col items-center gap-1">
+                {activeBeamHex ? (
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      backgroundColor: activeBeamHex,
+                      boxShadow: `0 0 8px 1px ${activeBeamHex}`,
+                    }}
+                    className="h-5 w-0.5 rounded-full"
+                  />
+                ) : (
+                  <span aria-hidden="true" className="h-5 w-0.5" />
+                )}
                 <div
-                  style={{
-                    backgroundColor: rgbaToCSS(tier.bgColor),
-                    color: rgbaToCSS(tier.textColor),
-                    border: `1.5px solid ${rgbaToCSS(tier.borderColor)}`,
-                    fontSize: `${scaledPx}px`,
-                    opacity: tier.visible ? 1 : 0.55,
-                  }}
+                  style={labelStyle}
                   className="px-3 py-1 font-bold tracking-wide uppercase shadow-md"
                 >
                   {PREVIEW_SAMPLES[tier.id] ?? tier.name}
@@ -1131,11 +1290,18 @@ function EconomyTiersTab({
                         {strings.basePreviewTitle} ({activeTheme.name})
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center justify-center gap-2.5 py-1">
+                    <div className="flex flex-wrap items-end justify-center gap-2.5 rounded border border-zinc-800/60 bg-zinc-950/80 px-2 pb-2 pt-1">
                       {activeTheme.basePreview.map((swatch) => {
                         const beamHex = swatch.beamColor
                           ? BEAM_PREVIEW_HEX[swatch.beamColor]
                           : undefined;
+                        const swatchRank = tierRank(swatch.tierId ?? "tier_high");
+                        const swatchStyle = resolvePreviewPlateStyle(
+                          swatchRank >= startRank,
+                          swatch,
+                          swatch.beamColor
+                        );
+
                         return (
                           <div
                             key={`${activeTheme.id}-${swatch.label}`}
@@ -1146,19 +1312,15 @@ function EconomyTiersTab({
                                 aria-hidden="true"
                                 style={{
                                   backgroundColor: beamHex,
-                                  boxShadow: `0 0 6px ${beamHex}`,
+                                  boxShadow: `0 0 8px 1px ${beamHex}`,
                                 }}
-                                className="h-2.5 w-0.5 rounded-full"
+                                className="h-4 w-0.5 rounded-full"
                               />
                             ) : (
-                              <span aria-hidden="true" className="h-2.5 w-0.5" />
+                              <span aria-hidden="true" className="h-4 w-0.5" />
                             )}
                             <div
-                              style={{
-                                backgroundColor: rgbaToCSS(swatch.bgColor),
-                                color: rgbaToCSS(swatch.textColor),
-                                border: `1.5px solid ${rgbaToCSS(swatch.borderColor)}`,
-                              }}
+                              style={swatchStyle}
                               className="px-2.5 py-0.5 text-[11px] font-bold tracking-wide uppercase shadow-md"
                             >
                               {swatch.label}
@@ -1241,19 +1403,33 @@ function EconomyTiersTab({
       <div className="space-y-2.5">
         {tiers.map((tier) => {
           const count = tierCounts?.[tier.id];
+          const boxStyled = tierRank(tier.id) >= startRank;
+          const colorControlsDisabled = disabled || !boxStyled;
+          const minimalStatusBadge =
+            tier.visible && tier.beamColor
+              ? strings.beamTextBadge
+              : strings.stockPlateBadge;
           return (
             <div
               key={tier.id}
               className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-zinc-100">
                     {tier.name}
                   </span>
                   {count !== undefined && (
                     <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
                       {count} items
+                    </span>
+                  )}
+                  {!boxStyled && (
+                    <span
+                      title={strings.belowStartingTierHint}
+                      className="rounded border border-zinc-700/80 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400"
+                    >
+                      {minimalStatusBadge}
                     </span>
                   )}
                 </div>
@@ -1340,6 +1516,8 @@ function EconomyTiersTab({
                   label={strings.textColor}
                   tierName={tier.name}
                   value={tier.textColor}
+                  disabled={colorControlsDisabled}
+                  title={!boxStyled ? strings.belowStartingTierHint : undefined}
                   onChange={(next) =>
                     onPatchTier(tier.id, (t) => ({ ...t, textColor: next }))
                   }
@@ -1348,6 +1526,8 @@ function EconomyTiersTab({
                   label={strings.bgColor}
                   tierName={tier.name}
                   value={tier.bgColor}
+                  disabled={colorControlsDisabled}
+                  title={!boxStyled ? strings.belowStartingTierHint : undefined}
                   onChange={(next) =>
                     onPatchTier(tier.id, (t) => ({ ...t, bgColor: next }))
                   }
@@ -1356,6 +1536,8 @@ function EconomyTiersTab({
                   label={strings.borderColor}
                   tierName={tier.name}
                   value={tier.borderColor}
+                  disabled={colorControlsDisabled}
+                  title={!boxStyled ? strings.belowStartingTierHint : undefined}
                   onChange={(next) =>
                     onPatchTier(tier.id, (t) => ({ ...t, borderColor: next }))
                   }
@@ -2018,6 +2200,8 @@ interface ColorPickerControlProps {
   label: string;
   tierName: string;
   value: LootFilterRGBA;
+  disabled?: boolean;
+  title?: string;
   onChange: (next: LootFilterRGBA) => void;
 }
 
@@ -2025,18 +2209,28 @@ function ColorPickerControl({
   label,
   tierName,
   value,
+  disabled = false,
+  title,
   onChange,
 }: ColorPickerControlProps) {
   return (
-    <div className="flex items-center justify-between gap-1.5 text-zinc-300">
+    <div
+      title={title}
+      className={
+        disabled
+          ? "flex items-center justify-between gap-1.5 text-zinc-500 opacity-45"
+          : "flex items-center justify-between gap-1.5 text-zinc-300"
+      }
+    >
       <span className="text-zinc-400">{label}</span>
       <div className="flex items-center gap-1">
         <input
           type="color"
           aria-label={`${tierName} ${label} color`}
+          disabled={disabled}
           value={rgbToHex(value)}
           onChange={(e) => onChange(hexToRGBA(e.target.value, value.a))}
-          className="h-6 w-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 p-0.5"
+          className="h-6 w-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 p-0.5 disabled:cursor-not-allowed"
         />
         <NumericInput
           ariaLabel={`${tierName} ${label} alpha`}
@@ -2044,8 +2238,9 @@ function ColorPickerControl({
           min={0}
           max={255}
           integer
+          disabled={disabled}
           onCommit={(a) => onChange({ ...value, a })}
-          className="w-12 rounded border border-zinc-700 bg-zinc-950 px-1 py-0.5 text-right font-mono text-[11px] text-zinc-100"
+          className="w-12 rounded border border-zinc-700 bg-zinc-950 px-1 py-0.5 text-right font-mono text-[11px] text-zinc-100 disabled:cursor-not-allowed"
         />
       </div>
     </div>
