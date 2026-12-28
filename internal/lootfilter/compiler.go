@@ -112,6 +112,7 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 	b.WriteString("# Section 2: Economy Tiers (Dynamic Price Catalog + Fixed-Pin Overrides)\n")
 	b.WriteString("# ============================================================================\n\n")
 
+	startRank := TierRank(cfg.LabelStartTier)
 	for _, bucket := range result.Buckets {
 		if len(bucket.StandardBases) == 0 && len(bucket.NormalBases) == 0 && len(bucket.UniqueBases) == 0 {
 			continue
@@ -121,19 +122,20 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 		if tier.Visible {
 			action = "Show"
 		}
+		boxStyled := TierRank(tier.ID) >= startRank
 
 		b.WriteString(fmt.Sprintf("# --- Economy Tier: %s (%s) ---\n", sanitizeComment(tier.Name), action))
 
 		for _, chunk := range chunkStrings(bucket.StandardBases, maxBaseTypesPerBlock) {
-			writeTierBlock(&b, tier, action, "Rarity != Unique", chunk)
+			writeTierBlock(&b, tier, action, "Rarity != Unique", chunk, boxStyled)
 		}
 		// Emit non-Unique Precursor Tablets strictly under "Rarity Normal" so hiding cheap white
 		// tablets never hides Magic or Rare rolled tablets (which fall through to the Base Filter).
 		for _, chunk := range chunkStrings(bucket.NormalBases, maxBaseTypesPerBlock) {
-			writeTierBlock(&b, tier, action, "Rarity Normal", chunk)
+			writeTierBlock(&b, tier, action, "Rarity Normal", chunk, boxStyled)
 		}
 		for _, chunk := range chunkStrings(bucket.UniqueBases, maxBaseTypesPerBlock) {
-			writeTierBlock(&b, tier, action, "Rarity Unique", chunk)
+			writeTierBlock(&b, tier, action, "Rarity Unique", chunk, boxStyled)
 		}
 	}
 
@@ -142,7 +144,7 @@ func Compile(cfg Config, snap catalog.Snapshot, baseFilterContent string, now ti
 	baseClean := cleanFilterText(baseFilterContent)
 	if strings.TrimSpace(baseClean) != "" {
 		if cfg.ApplyThemeToBase {
-			baseClean = RestyleBaseFilter(baseClean, cfg.ThemeID)
+			baseClean = RestyleBaseFilter(baseClean, cfg.ThemeID, cfg.LabelStartTier)
 		}
 		b.WriteString("# ============================================================================\n")
 		b.WriteString("# Section 3: Base Filter (Read-Only Fallback)\n")
@@ -252,7 +254,7 @@ func hasPoEBlockKeyword(line, keyword string) bool {
 	return next == ' ' || next == '\t' || next == '#'
 }
 
-func writeTierBlock(b *strings.Builder, tier EconomyTier, action, rarityCond string, bases []string) {
+func writeTierBlock(b *strings.Builder, tier EconomyTier, action, rarityCond string, bases []string, boxStyled bool) {
 	b.WriteString(action)
 	b.WriteByte('\n')
 	b.WriteString("    ")
@@ -265,11 +267,19 @@ func writeTierBlock(b *strings.Builder, tier EconomyTier, action, rarityCond str
 	}
 	b.WriteByte('\n')
 
-	// Always emit font size and colors so hidden tiers remain legible when the player holds Alt.
+	// Always emit font size so hidden tiers remain cleanly scaled when the player holds Alt.
 	b.WriteString(fmt.Sprintf("    SetFontSize %d\n", tier.FontSize))
-	b.WriteString(fmt.Sprintf("    SetTextColor %d %d %d %d\n", tier.TextColor.R, tier.TextColor.G, tier.TextColor.B, tier.TextColor.A))
-	b.WriteString(fmt.Sprintf("    SetBorderColor %d %d %d %d\n", tier.BorderColor.R, tier.BorderColor.G, tier.BorderColor.B, tier.BorderColor.A))
-	b.WriteString(fmt.Sprintf("    SetBackgroundColor %d %d %d %d\n", tier.BgColor.R, tier.BgColor.G, tier.BgColor.B, tier.BgColor.A))
+	if boxStyled {
+		b.WriteString(fmt.Sprintf("    SetTextColor %d %d %d %d\n", tier.TextColor.R, tier.TextColor.G, tier.TextColor.B, tier.TextColor.A))
+		b.WriteString(fmt.Sprintf("    SetBorderColor %d %d %d %d\n", tier.BorderColor.R, tier.BorderColor.G, tier.BorderColor.B, tier.BorderColor.A))
+		b.WriteString(fmt.Sprintf("    SetBackgroundColor %d %d %d %d\n", tier.BgColor.R, tier.BgColor.G, tier.BgColor.B, tier.BgColor.A))
+	} else if tier.Visible {
+		// Below Starting Tier: omit border & background for PoE2's native dark plate;
+		// match text color to PlayEffect beam if present, otherwise let PoE2 render stock item-class text.
+		if tc, ok := BeamTextColor(tier.BeamColor); ok {
+			b.WriteString(fmt.Sprintf("    SetTextColor %d %d %d %d\n", tc.R, tc.G, tc.B, tc.A))
+		}
+	}
 
 	// Only emit beams, minimap icons, and sounds on visible (Show) tiers — in PoE2, Hide still
 	// plays alert sounds, beams, and minimap dots if those directives are present.

@@ -55,61 +55,144 @@ var (
 	nsBangTagRe = regexp.MustCompile(`(?:^|\s)(![A-Za-z0-9_]+)`)
 )
 
-// RestyleBaseFilter rewrites existing visual color directives (SetBackgroundColor, SetTextColor,
-// SetBorderColor, PlayEffect color, and MinimapIcon color) in-place on tagged NeverSink/FilterBlade
-// and Built-in Minimal PoE2 blocks inside baseContent to match themeID (ADR 0006).
+// RestyleBaseFilter rewrites visual color directives on tagged NeverSink/FilterBlade
+// and Built-in Minimal PoE2 blocks inside baseContent to match themeID and labelStartTier (ADR 0006).
+//
+// For blocks at or above labelStartTier, existing SetBackgroundColor, SetTextColor,
+// SetBorderColor, PlayEffect color, and MinimapIcon color directives are rewritten in-place.
+//
+// For blocks below labelStartTier, opaque SetBackgroundColor and SetBorderColor directives are
+// stripped so PoE2 renders its native stock dark plate without border leakage (including Continue
+// decorators), while explicit alpha-0 reset directives (such as !utility_decoremover* and Hide
+// transparent backgrounds) are preserved verbatim. Existing SetTextColor is rewritten to match
+// the block's final active PlayEffect beam color, or stripped when beamless/hidden.
 //
 // Invariants:
 //   - Untagged hand-written blocks pass through byte-for-byte untouched.
 //   - Conditions, Show/Hide/Minimal, Continue, SetFontSize, MinimapIcon size/shape,
 //     PlayAlertSound, CustomAlertSound, and comments are preserved verbatim.
-//   - Missing directives are NEVER injected (protecting Continue decorators and Hide blocks).
-func RestyleBaseFilter(baseContent string, themeID string) string {
+//   - Missing directives are NEVER injected.
+func RestyleBaseFilter(baseContent string, themeID string, labelStartTier string) string {
 	if strings.TrimSpace(baseContent) == "" {
 		return baseContent
 	}
 
 	palette := basePaletteForTheme(NormalizeThemeID(themeID))
+	startRank := TierRank(NormalizeLabelStartTier(labelStartTier))
 	lines := strings.Split(baseContent, "\n")
-	out := make([]string, len(lines))
-	copy(out, lines)
+	out := make([]string, 0, len(lines))
 
-	// Step 1: Walk line-by-line tracking active PoE2 block headers and their classified semantic role.
-	var (
-		inTaggedBlock bool
-		activeStyle   baseRoleStyle
-	)
-	for i, line := range lines {
+	// Process block-by-block so below-threshold blocks can inspect whether an active PlayEffect
+	// exists anywhere in the block before deciding how to handle SetTextColor.
+	for i := 0; i < len(lines); {
+		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 
-		// Detect start of a new top-level filter block (Show / Hide / Minimal).
-		if isBlockHeaderLine(line, trimmed) {
-			if role, ok := classifyBaseBlockHeader(trimmed); ok {
-				if style, exists := palette[role]; exists {
-					inTaggedBlock = true
-					activeStyle = style
-					continue
-				}
+		if !isBlockHeaderLine(line, trimmed) {
+			out = append(out, line)
+			i++
+			continue
+		}
+
+		// Collect the contiguous body lines belonging to this filter block.
+		blockEnd := i + 1
+		for blockEnd < len(lines) {
+			nextLine := lines[blockEnd]
+			nextTrim := strings.TrimSpace(nextLine)
+			if isBlockHeaderLine(nextLine, nextTrim) || nextTrim == "" ||
+				(!strings.HasPrefix(nextLine, " ") && !strings.HasPrefix(nextLine, "\t") && strings.HasPrefix(nextTrim, "#")) {
+				break
 			}
-			inTaggedBlock = false
+			blockEnd++
+		}
+
+		role, ok := classifyBaseBlockHeader(trimmed)
+		style, exists := palette[role]
+		if !ok || !exists {
+			// Untagged hand-written block: copy verbatim.
+			out = append(out, lines[i:blockEnd]...)
+			i = blockEnd
 			continue
 		}
 
-		// Reset block state on top-level section comments or blank separators.
-		if trimmed == "" || (!strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && strings.HasPrefix(trimmed, "#")) {
-			inTaggedBlock = false
-			continue
+		// Keep block header line verbatim.
+		out = append(out, line)
+
+		boxStyled := TierRank(roleTierID(role)) >= startRank
+		var (
+			beamText    RGBA
+			hasBeamText bool
+		)
+		if !boxStyled && !hasPoEBlockKeyword(trimmed, "Hide") {
+			beamText, hasBeamText = resolveBlockBeamTextColor(lines[i+1:blockEnd], style)
 		}
 
-		if !inTaggedBlock || strings.HasPrefix(trimmed, "#") {
-			continue
+		for _, bodyLine := range lines[i+1 : blockEnd] {
+			if strings.HasPrefix(strings.TrimSpace(bodyLine), "#") {
+				out = append(out, bodyLine)
+				continue
+			}
+			if rewritten, keep := restyleDirectiveLine(bodyLine, style, boxStyled, beamText, hasBeamText); keep {
+				out = append(out, rewritten)
+			}
 		}
-
-		// Step 2: Rewrite ONLY existing color/beam/icon directives in-place, preserving indent & comments.
-		out[i] = restyleDirectiveLine(line, activeStyle)
+		i = blockEnd
 	}
 
 	return strings.Join(out, "\n")
+}
+
+// roleTierID maps every Base Filter semantic role (including Continue decorators) onto
+// the same 5-tier priority scale as Economy Tiers so the Starting Tier slider governs both.
+func roleTierID(role baseStyleRole) string {
+	switch role {
+	case roleApex:
+		return TierDivine
+	case roleWaystoneHigh, roleUniqueHigh, roleRareHigh, roleCraftingHigh,
+		roleMechanicBreach, roleMechanicRitual, roleMechanicAbyss, roleEconomyHigh,
+		roleDecoCorrupt, roleDecoILvl82, roleDecoWaystoneUp:
+		return TierHigh
+	case roleWaystoneRegular, roleGem, roleJewel, roleUniqueRegular, roleEconomyMid,
+		roleDecoHighlight, roleDecoSalvage:
+		return TierValuable
+	case roleRareRegular, roleCraftingRegular, roleGoldLarge, roleFlaskCharm, roleEconomyLow:
+		return TierStandard
+	default:
+		return TierLow
+	}
+}
+
+func resolveBlockBeamTextColor(bodyLines []string, style baseRoleStyle) (RGBA, bool) {
+	var (
+		beamText    RGBA
+		hasBeamText bool
+	)
+	for _, line := range bodyLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		codePart := trimmed
+		if hashIdx := strings.IndexByte(codePart, '#'); hashIdx >= 0 {
+			codePart = strings.TrimRight(codePart[:hashIdx], " \t")
+		}
+		fields := strings.Fields(codePart)
+		if len(fields) < 2 || fields[0] != "PlayEffect" {
+			continue
+		}
+		// Last PlayEffect directive in a PoE2 block wins (e.g., PlayEffect Blue then PlayEffect None).
+		if strings.EqualFold(fields[1], "None") {
+			beamText = RGBA{}
+			hasBeamText = false
+			continue
+		}
+		beamTok := canonicalColor(style.BeamColor)
+		if beamTok == "" {
+			beamTok = canonicalColor(fields[1])
+		}
+		beamText, hasBeamText = BeamTextColor(beamTok)
+	}
+	return beamText, hasBeamText
 }
 
 func isBlockHeaderLine(rawLine, trimmed string) bool {
@@ -266,9 +349,10 @@ func classifyBaseBlockHeader(headerLine string) (baseStyleRole, bool) {
 	return "", false
 }
 
-// restyleDirectiveLine replaces ONLY existing visual color/beam/icon directives in-place while
-// preserving original indentation, trailing inline comments, PlayEffect Temp suffix, and MinimapIcon size/shape.
-func restyleDirectiveLine(line string, style baseRoleStyle) string {
+// restyleDirectiveLine handles visual directives in-place for both boxed (boxStyled=true)
+// and minimal stock-plate (boxStyled=false) blocks while preserving indentation, inline
+// comments, PlayEffect Temp, MinimapIcon size/shape, and explicit alpha-0 reset lines.
+func restyleDirectiveLine(line string, style baseRoleStyle, boxStyled bool, beamText RGBA, hasBeamText bool) (string, bool) {
 	indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
 	indent := line[:indentLen]
 	rest := line[indentLen:]
@@ -283,62 +367,76 @@ func restyleDirectiveLine(line string, style baseRoleStyle) string {
 
 	fields := strings.Fields(codePart)
 	if len(fields) < 2 {
-		return line
+		return line, true
 	}
 
 	switch fields[0] {
 	case "SetBackgroundColor":
-		// Preserve explicit fully transparent backgrounds (alpha == 0) used by NeverSink for borderless/clear plates.
+		// Always preserve explicit transparent backgrounds (alpha == 0) used by NeverSink reset/hide rules.
 		if len(fields) >= 5 && fields[4] == "0" {
-			return line
+			return line, true
+		}
+		if !boxStyled {
+			return "", false
 		}
 		c := style.BgColor.Clamp()
-		return fmt.Sprintf("%sSetBackgroundColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart)
+		return fmt.Sprintf("%sSetBackgroundColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart), true
 
 	case "SetTextColor":
+		if !boxStyled {
+			if !hasBeamText {
+				return "", false
+			}
+			c := beamText.Clamp()
+			return fmt.Sprintf("%sSetTextColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart), true
+		}
 		c := style.TextColor.Clamp()
-		return fmt.Sprintf("%sSetTextColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart)
+		return fmt.Sprintf("%sSetTextColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart), true
 
 	case "SetBorderColor":
-		// Preserve explicit transparent border (alpha == 0) when the original rule explicitly hid it.
-		if len(fields) >= 5 && fields[4] == "0" && style.BorderColor.A > 0 {
-			return line
+		// Preserve explicit alpha-0 borders in minimal mode (so !utility_decoremover* resets survive)
+		// and in boxed mode when the original rule explicitly hid its border.
+		if len(fields) >= 5 && fields[4] == "0" && (!boxStyled || style.BorderColor.A > 0) {
+			return line, true
+		}
+		if !boxStyled {
+			return "", false
 		}
 		c := style.BorderColor.Clamp()
-		return fmt.Sprintf("%sSetBorderColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart)
+		return fmt.Sprintf("%sSetBorderColor %d %d %d %d%s", indent, c.R, c.G, c.B, c.A, commentPart), true
 
 	case "PlayEffect":
 		// Preserve explicit PlayEffect None directives verbatim (used by decorator-remover/hide blocks).
 		if strings.EqualFold(fields[1], "None") {
-			return line
+			return line, true
 		}
 		colorTok := canonicalColor(style.BeamColor)
 		if colorTok == "" {
-			return line
+			return line, true
 		}
 		// Preserve optional "Temp" modifier on PlayEffect.
 		if len(fields) >= 3 && strings.EqualFold(fields[2], "Temp") {
-			return fmt.Sprintf("%sPlayEffect %s Temp%s", indent, colorTok, commentPart)
+			return fmt.Sprintf("%sPlayEffect %s Temp%s", indent, colorTok, commentPart), true
 		}
-		return fmt.Sprintf("%sPlayEffect %s%s", indent, colorTok, commentPart)
+		return fmt.Sprintf("%sPlayEffect %s%s", indent, colorTok, commentPart), true
 
 	case "MinimapIcon":
 		// Format: MinimapIcon <Size> <Color> <Shape> — replace ONLY <Color>, keeping <Size> and <Shape> verbatim.
 		// Preserve explicit MinimapIcon -1 (icon suppression) untouched.
 		if len(fields) < 4 || fields[1] == "-1" {
-			return line
+			return line, true
 		}
 		colorTok := canonicalColor(style.IconColor)
 		if colorTok == "" {
 			colorTok = canonicalColor(style.BeamColor)
 		}
 		if colorTok == "" {
-			return line
+			return line, true
 		}
-		return fmt.Sprintf("%sMinimapIcon %s %s %s%s", indent, fields[1], colorTok, fields[3], commentPart)
+		return fmt.Sprintf("%sMinimapIcon %s %s %s%s", indent, fields[1], colorTok, fields[3], commentPart), true
 
 	default:
-		return line
+		return line, true
 	}
 }
 
@@ -349,6 +447,7 @@ func basePreviewForTheme(themeID string) []BasePreviewSwatch {
 		return BasePreviewSwatch{
 			Label:       label,
 			Category:    category,
+			TierID:      roleTierID(role),
 			BgColor:     s.BgColor,
 			TextColor:   s.TextColor,
 			BorderColor: s.BorderColor,
@@ -356,6 +455,7 @@ func basePreviewForTheme(themeID string) []BasePreviewSwatch {
 		}
 	}
 	return []BasePreviewSwatch{
+		mk("APEX DROP", "Apex / T0", roleApex),
 		mk("WAYSTONE T15", "Waystones", roleWaystoneHigh),
 		mk("RARE GEAR", "Rare Gear", roleRareHigh),
 		mk("CRAFTING BASE", "Crafting Bases", roleCraftingHigh),
