@@ -512,18 +512,19 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		t.Fatalf("expected 3 built-in Filter Themes, got %d", len(themes))
 	}
 
-	// Step 1: Every built-in theme must have legal PoE2 styling bounds, 5 BasePreview swatches, and compile cleanly.
+	// Step 1: Every built-in theme must have legal PoE2 styling bounds, 6 BasePreview swatches
+	// (each carrying a canonical TierID), and compile cleanly.
 	snap := sampleLootCatalog()
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
 	for _, th := range themes {
 		if len(th.Tiers) != 5 {
 			t.Fatalf("theme %q expected 5 tiers, got %d", th.ID, len(th.Tiers))
 		}
-		if len(th.BasePreview) != 5 {
-			t.Fatalf("theme %q expected 5 BasePreview swatches, got %d", th.ID, len(th.BasePreview))
+		if len(th.BasePreview) != 6 {
+			t.Fatalf("theme %q expected 6 BasePreview swatches, got %d", th.ID, len(th.BasePreview))
 		}
 		for _, sw := range th.BasePreview {
-			if sw.Label == "" || sw.Category == "" {
+			if sw.Label == "" || sw.Category == "" || NormalizeLabelStartTier(sw.TierID) != sw.TierID {
 				t.Errorf("theme %q has incomplete BasePreview swatch: %+v", th.ID, sw)
 			}
 		}
@@ -560,6 +561,7 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 
 	custom := DefaultConfig()
 	custom.Enabled = true
+	custom.LabelStartTier = TierHigh
 	custom.ApplyThemeToBase = true
 	custom.BaseSource = BaseSourceConfig{Mode: BaseModeNeverSink, NeverSinkPreset: "4-VERY-STRICT"}
 	custom.Tiers[0].MinDivines = 2.5
@@ -576,10 +578,9 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyTheme Wraeclast Classic+ failed: %v", err)
 	}
-	// Visual style switched to stock-authentic Wraeclast Classic+ (pure white Divine+ plate + magenta text + Pink beam,
-	// near-black translucent High/Valuable/Standard/Low plates, borderless Standard/Low).
-	if applied.ThemeID != ThemeWraeclastClassic || !applied.ApplyThemeToBase {
-		t.Fatalf("expected ThemeID=%q and ApplyThemeToBase=true, got %q / %v", ThemeWraeclastClassic, applied.ThemeID, applied.ApplyThemeToBase)
+	// Visual style switched to stock-authentic Wraeclast Classic+ while preserving LabelStartTier and ApplyThemeToBase.
+	if applied.ThemeID != ThemeWraeclastClassic || applied.LabelStartTier != TierHigh || !applied.ApplyThemeToBase {
+		t.Fatalf("expected ThemeID=%q LabelStartTier=%q ApplyThemeToBase=true, got %q / %q / %v", ThemeWraeclastClassic, TierHigh, applied.ThemeID, applied.LabelStartTier, applied.ApplyThemeToBase)
 	}
 	if applied.Tiers[0].BgColor != (RGBA{R: 255, G: 255, B: 255, A: 255}) ||
 		applied.Tiers[0].TextColor != (RGBA{R: 204, G: 34, B: 110, A: 255}) ||
@@ -612,13 +613,14 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		t.Fatalf("expected error for unknown theme ID")
 	}
 
-	// Step 3: ResetDefaultPalette restores ThemeID to obsidian_gold while preserving ApplyThemeToBase.
+	// Step 3: ResetDefaultPalette restores ThemeID to obsidian_gold and LabelStartTier to tier_divine
+	// while preserving ApplyThemeToBase.
 	resetCfg, err := mgr.ResetDefaultPalette()
 	if err != nil {
 		t.Fatalf("ResetDefaultPalette: %v", err)
 	}
-	if resetCfg.ThemeID != ThemeObsidianGold || !resetCfg.ApplyThemeToBase {
-		t.Fatalf("expected ResetDefaultPalette to restore ThemeID=%q and keep ApplyThemeToBase=true, got %q / %v", ThemeObsidianGold, resetCfg.ThemeID, resetCfg.ApplyThemeToBase)
+	if resetCfg.ThemeID != ThemeObsidianGold || resetCfg.LabelStartTier != TierDivine || !resetCfg.ApplyThemeToBase {
+		t.Fatalf("expected ResetDefaultPalette to restore ThemeID=%q LabelStartTier=%q and keep ApplyThemeToBase=true, got %q / %q / %v", ThemeObsidianGold, TierDivine, resetCfg.ThemeID, resetCfg.LabelStartTier, resetCfg.ApplyThemeToBase)
 	}
 }
 
@@ -706,10 +708,11 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 		t.Fatalf("expected Section 3 untouched when ApplyThemeToBase=false")
 	}
 
-	// Step 2: ApplyThemeToBase=true with Wraeclast Classic+ restyles tagged blocks in-place
-	// while preserving conditions, SetFontSize, PlayAlertSound, Continue, Hide, and untagged blocks.
+	// Step 2: ApplyThemeToBase=true with LabelStartTier=TierLow (full box mode) restyles all tagged
+	// blocks in-place while preserving conditions, SetFontSize, PlayAlertSound, Continue, Hide, and untagged blocks.
 	cfgOn := DefaultConfig()
 	cfgOn.ThemeID = ThemeWraeclastClassic
+	cfgOn.LabelStartTier = TierLow
 	cfgOn.ApplyThemeToBase = true
 	cfgOn.CustomRules = []CustomRule{{
 		ID:       "user-custom",
@@ -801,7 +804,7 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 	if !strings.Contains(outOn[hideEnd:], "    SetBorderColor 235 235 235 235\n    Continue") {
 		t.Errorf("expected !maps_deco1 to use Wraeclast Classic+ white Waystone border")
 	}
-	obsRestyled := RestyleBaseFilter(sampleBase, ThemeObsidianGold)
+	obsRestyled := RestyleBaseFilter(sampleBase, ThemeObsidianGold, TierLow)
 	if !strings.Contains(obsRestyled, "    AlwaysShow True\n    SetFontSize 40\n    SetTextColor 94 242 200 255\n    PlayEffect Cyan Temp") {
 		t.Errorf("expected special->alwaysshow to keep bright cyan text under Obsidian & Gold:\n%s", obsRestyled)
 	}
@@ -828,13 +831,13 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 		{ThemeWraeclastClassic, "SetBackgroundColor 6 6 6 238", "PlayEffect White"},
 		{ThemeVaalArcana, "SetBackgroundColor 43 13 30 245", "PlayEffect Pink"},
 	} {
-		restyled := RestyleBaseFilter(minBase, th.id)
+		restyled := RestyleBaseFilter(minBase, th.id, TierLow)
 		if !strings.Contains(restyled, th.wantWayBg) || !strings.Contains(restyled, th.wantBeam) {
 			t.Errorf("MinimalPoE2BaseFilter restyled for %q missing %q or %q", th.id, th.wantWayBg, th.wantBeam)
 		}
 	}
 
-	// Step 4: Legacy lootfilter.json without themeId / applyThemeToBase loads safely with defaults.
+	// Step 4: Legacy lootfilter.json without themeId / labelStartTier / applyThemeToBase loads safely with defaults.
 	legacyDir := t.TempDir()
 	legacyJSON := `{"enabled":true,"autoSync":true,"baseSource":{"mode":"minimal"}}`
 	if err := os.WriteFile(filepath.Join(legacyDir, ConfigFileName), []byte(legacyJSON), 0o600); err != nil {
@@ -848,7 +851,206 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load legacy config: %v", err)
 	}
-	if loaded.ThemeID != ThemeObsidianGold || loaded.ApplyThemeToBase {
-		t.Fatalf("legacy config expected ThemeID=%q ApplyThemeToBase=false, got %q / %v", ThemeObsidianGold, loaded.ThemeID, loaded.ApplyThemeToBase)
+	if loaded.ThemeID != ThemeObsidianGold || loaded.LabelStartTier != TierDivine || loaded.ApplyThemeToBase {
+		t.Fatalf("legacy config expected ThemeID=%q LabelStartTier=%q ApplyThemeToBase=false, got %q / %q / %v", ThemeObsidianGold, TierDivine, loaded.ThemeID, loaded.LabelStartTier, loaded.ApplyThemeToBase)
+	}
+}
+
+func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
+	snap := sampleLootCatalog()
+	now := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+
+	// Section 2 (Economy Tiers): default LabelStartTier=TierDivine styles ONLY Divine+ with border+bg.
+	// High (Cyan beam) & Valuable (Blue beam) emit beam-matched SetTextColor with NO border/bg.
+	// Standard (no beam) & Low (Hide) emit NO SetTextColor, NO border, and NO bg.
+	cfg := DefaultConfig()
+	if cfg.LabelStartTier != TierDivine {
+		t.Fatalf("expected DefaultConfig().LabelStartTier=%q, got %q", TierDivine, cfg.LabelStartTier)
+	}
+	outDiv, _, err := Compile(cfg, snap, "", now)
+	if err != nil {
+		t.Fatalf("Compile default starting tier: %v", err)
+	}
+
+	sliceBetween := func(src, startMarker, endMarker string) string {
+		s := strings.Index(src, startMarker)
+		if s < 0 {
+			t.Fatalf("missing marker %q", startMarker)
+		}
+		if endMarker == "" {
+			return src[s:]
+		}
+		e := strings.Index(src[s:], endMarker)
+		if e < 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return src[s : s+e]
+	}
+
+	divSec := sliceBetween(outDiv, "# --- Economy Tier: Divine+ (Show) ---", "# --- Economy Tier: High (Show) ---")
+	highSec := sliceBetween(outDiv, "# --- Economy Tier: High (Show) ---", "# --- Economy Tier: Valuable (Show) ---")
+	valSec := sliceBetween(outDiv, "# --- Economy Tier: Valuable (Show) ---", "# --- Economy Tier: Standard (Show) ---")
+	stdSec := sliceBetween(outDiv, "# --- Economy Tier: Standard (Show) ---", "# --- Economy Tier: Low (Hide) ---")
+	lowSec := sliceBetween(outDiv, "# --- Economy Tier: Low (Hide) ---", "")
+
+	// Divine+ keeps full border + background + configured text.
+	for _, want := range []string{"SetBackgroundColor 245 198 66 250", "SetBorderColor 255 250 230 255", "SetTextColor 15 12 10 255"} {
+		if !strings.Contains(divSec, want) {
+			t.Errorf("Divine+ missing %q:\n%s", want, divSec)
+		}
+	}
+	// High (Cyan beam) & Valuable (Blue beam) omit border/bg and match text color to beam.
+	if !strings.Contains(highSec, "SetTextColor 84 224 216 255") || !strings.Contains(highSec, "PlayEffect Cyan") {
+		t.Errorf("High below Starting Tier expected Cyan beam-matched text:\n%s", highSec)
+	}
+	if strings.Contains(highSec, "SetBorderColor") || strings.Contains(highSec, "SetBackgroundColor") {
+		t.Errorf("High below Starting Tier must omit border/bg:\n%s", highSec)
+	}
+	if !strings.Contains(valSec, "SetTextColor 104 178 255 255") || !strings.Contains(valSec, "PlayEffect Blue") {
+		t.Errorf("Valuable below Starting Tier expected Blue beam-matched text:\n%s", valSec)
+	}
+	if strings.Contains(valSec, "SetBorderColor") || strings.Contains(valSec, "SetBackgroundColor") {
+		t.Errorf("Valuable below Starting Tier must omit border/bg:\n%s", valSec)
+	}
+	// Standard (no beam) & Low (Hide) omit SetTextColor, SetBorderColor, SetBackgroundColor completely.
+	for _, sec := range []struct {
+		name string
+		body string
+	}{{"Standard", stdSec}, {"Low", lowSec}} {
+		for _, forbidden := range []string{"SetTextColor", "SetBorderColor", "SetBackgroundColor"} {
+			if strings.Contains(sec.body, forbidden) {
+				t.Errorf("%s below Starting Tier (beamless/hidden) must omit %s:\n%s", sec.name, forbidden, sec.body)
+			}
+		}
+	}
+
+	// Sliding LabelStartTier down to TierHigh gives High its full box while Valuable stays minimal.
+	cfg.LabelStartTier = TierHigh
+	outHigh, _, err := Compile(cfg, snap, "", now)
+	if err != nil {
+		t.Fatalf("Compile TierHigh: %v", err)
+	}
+	highBoxed := sliceBetween(outHigh, "# --- Economy Tier: High (Show) ---", "# --- Economy Tier: Valuable (Show) ---")
+	valMinimal := sliceBetween(outHigh, "# --- Economy Tier: Valuable (Show) ---", "# --- Economy Tier: Standard (Show) ---")
+	if !strings.Contains(highBoxed, "SetBackgroundColor 7 28 26 245") || !strings.Contains(highBoxed, "SetBorderColor 45 212 191 255") {
+		t.Errorf("High at Starting Tier=High expected full box:\n%s", highBoxed)
+	}
+	if strings.Contains(valMinimal, "SetBackgroundColor") || strings.Contains(valMinimal, "SetBorderColor") {
+		t.Errorf("Valuable below Starting Tier=High must stay borderless/bg-less:\n%s", valMinimal)
+	}
+
+	// Section 3 (Base Filter Restyler): verify Apex vs High vs Standard vs beamless vs Continue decorators.
+	baseSample := strings.Join([]string{
+		"Show # $type->currency !apex_mirror",
+		"    BaseType == \"Mirror of Kalandra\"",
+		"    SetFontSize 45",
+		"    SetTextColor 255 0 0 255",
+		"    SetBorderColor 255 0 0 255",
+		"    SetBackgroundColor 255 255 255 255",
+		"    PlayEffect Red",
+		"",
+		"Show # $type->waystones $tier->high !maps_high",
+		"    Class == \"Waystones\"",
+		"    SetFontSize 44",
+		"    SetTextColor 0 0 0 255",
+		"    SetBorderColor 0 0 0 255",
+		"    SetBackgroundColor 235 235 235 255",
+		"    PlayEffect White Temp",
+		"",
+		"Show # $type->ut->rare $tier->regular !gear_rare",
+		"    Rarity Rare",
+		"    SetFontSize 34",
+		"    SetTextColor 255 255 119 255",
+		"    SetBorderColor 200 180 60 200",
+		"    SetBackgroundColor 20 20 20 220",
+		"",
+		"Show # $type->decorators->corrupted !exotics_corrupt",
+		"    Corrupted True",
+		"    SetBorderColor 210 0 0 255",
+		"    Continue",
+		"",
+		"Show # $type->utility->reset !utility_decoremovermagic",
+		"    Rarity Magic",
+		"    SetTextColor 136 136 255 255",
+		"    SetBorderColor 0 0 0 0",
+		"    SetBackgroundColor 20 20 0 240",
+		"    PlayEffect None",
+		"    MinimapIcon -1",
+		"    Continue",
+		"",
+		"Show # $type->gold $tier->stack3 !gold_large",
+		"    BaseType == \"Gold\"",
+		"    SetTextColor 235 200 110 255",
+		"    SetBackgroundColor 20 20 0 220",
+		"    PlayEffect Yellow",
+		"    PlayEffect None",
+		"",
+		"Hide # $type->hidelayer $tier->normal !utility_minimize",
+		"    Rarity Normal",
+		"    SetFontSize 18",
+		"    SetTextColor 100 100 100 200",
+		"    SetBackgroundColor 0 0 0 0",
+		"    PlayEffect Grey",
+		"",
+	}, "\n")
+
+	// With Starting Tier = Divine+: ONLY Apex stays boxed; Waystone High strips bg/border & gets White beam text;
+	// beamless Rare strips bg/border/text; Corrupted Continue decorator strips SetBorderColor (zero border leak);
+	// !utility_decoremovermagic keeps alpha-0 reset while stripping opaque bg & text so Magic items don't inherit boxes;
+	// muted PlayEffect None (last PlayEffect wins) and Hide blocks both strip SetTextColor while Hide keeps alpha-0 bg.
+	resDiv := RestyleBaseFilter(baseSample, ThemeWraeclastClassic, TierDivine)
+	apexBlock := sliceBetween(resDiv, "Show # $type->currency !apex_mirror", "Show # $type->waystones")
+	wayBlock := sliceBetween(resDiv, "Show # $type->waystones", "Show # $type->ut->rare")
+	rareBlock := sliceBetween(resDiv, "Show # $type->ut->rare", "Show # $type->decorators->corrupted")
+	corruptBlock := sliceBetween(resDiv, "Show # $type->decorators->corrupted", "Show # $type->utility->reset")
+	resetBlock := sliceBetween(resDiv, "Show # $type->utility->reset", "Show # $type->gold")
+	mutedGoldBlock := sliceBetween(resDiv, "Show # $type->gold", "Hide # $type->hidelayer")
+	hideBlock := sliceBetween(resDiv, "Hide # $type->hidelayer", "")
+
+	if !strings.Contains(apexBlock, "SetBackgroundColor 255 255 255 255") || !strings.Contains(apexBlock, "SetBorderColor 255 255 255 255") {
+		t.Errorf("Apex block at Starting Tier=Divine+ should keep full box:\n%s", apexBlock)
+	}
+	if strings.Contains(wayBlock, "SetBackgroundColor") || strings.Contains(wayBlock, "SetBorderColor") ||
+		!strings.Contains(wayBlock, "SetTextColor 242 242 242 255") || !strings.Contains(wayBlock, "PlayEffect White Temp") {
+		t.Errorf("Waystone High below Starting Tier=Divine+ expected stripped box + White beam text:\n%s", wayBlock)
+	}
+	for _, forbidden := range []string{"SetBackgroundColor", "SetBorderColor", "SetTextColor"} {
+		if strings.Contains(rareBlock, forbidden) {
+			t.Errorf("Beamless Rare below Starting Tier=Divine+ must omit %s:\n%s", forbidden, rareBlock)
+		}
+	}
+	if strings.Contains(corruptBlock, "SetBorderColor") || !strings.Contains(corruptBlock, "    Continue") {
+		t.Errorf("Corrupted Continue decorator below Starting Tier=Divine+ must strip SetBorderColor:\n%s", corruptBlock)
+	}
+	if !strings.Contains(resetBlock, "    SetBorderColor 0 0 0 0") || !strings.Contains(resetBlock, "    PlayEffect None") ||
+		strings.Contains(resetBlock, "SetBackgroundColor") || strings.Contains(resetBlock, "SetTextColor") {
+		t.Errorf("!utility_decoremovermagic must keep alpha-0 border reset and strip opaque bg/text:\n%s", resetBlock)
+	}
+	if strings.Contains(mutedGoldBlock, "SetTextColor") || strings.Contains(mutedGoldBlock, "SetBackgroundColor") {
+		t.Errorf("Show block muted by final PlayEffect None must strip SetTextColor and SetBackgroundColor:\n%s", mutedGoldBlock)
+	}
+	if strings.Contains(hideBlock, "SetTextColor") || !strings.Contains(hideBlock, "    SetBackgroundColor 0 0 0 0") {
+		t.Errorf("Hide block below Starting Tier must strip SetTextColor while preserving alpha-0 bg:\n%s", hideBlock)
+	}
+
+	// Sliding Starting Tier down to TierHigh restores full box on Waystone High AND border on Corrupted decorator,
+	// while keeping beamless Rare Gear (TierStandard) borderless/bg-less/text-stripped.
+	resHigh := RestyleBaseFilter(baseSample, ThemeWraeclastClassic, TierHigh)
+	wayHighBlock := sliceBetween(resHigh, "Show # $type->waystones", "Show # $type->ut->rare")
+	corruptHighBlock := sliceBetween(resHigh, "Show # $type->decorators->corrupted", "Show # $type->utility->reset")
+	rareStillMinimal := sliceBetween(resHigh, "Show # $type->ut->rare", "Show # $type->decorators->corrupted")
+	if !strings.Contains(wayHighBlock, "SetBackgroundColor 6 6 6 238") || !strings.Contains(wayHighBlock, "SetBorderColor 235 235 235 235") {
+		t.Errorf("Waystone High at Starting Tier=High should regain full box:\n%s", wayHighBlock)
+	}
+	if !strings.Contains(corruptHighBlock, "SetBorderColor 220 48 48 235") {
+		t.Errorf("Corrupted decorator at Starting Tier=High should regain theme border:\n%s", corruptHighBlock)
+	}
+	if strings.Contains(rareStillMinimal, "SetBackgroundColor") || strings.Contains(rareStillMinimal, "SetBorderColor") || strings.Contains(rareStillMinimal, "SetTextColor") {
+		t.Errorf("Rare Gear (Standard) below Starting Tier=High should stay minimal:\n%s", rareStillMinimal)
+	}
+
+	// Invalid LabelStartTier normalizes cleanly to TierDivine.
+	if got := NormalizeLabelStartTier("not_a_tier"); got != TierDivine {
+		t.Errorf("NormalizeLabelStartTier(invalid) = %q, want %q", got, TierDivine)
 	}
 }

@@ -166,6 +166,7 @@ type Config struct {
 	Enabled            bool              `json:"enabled"`
 	AutoSync           bool              `json:"autoSync"`
 	ThemeID            string            `json:"themeId,omitempty"`
+	LabelStartTier     string            `json:"labelStartTier,omitempty"`
 	ApplyThemeToBase   bool              `json:"applyThemeToBase"`
 	BaseSource         BaseSourceConfig  `json:"baseSource"`
 	Tiers              []EconomyTier     `json:"tiers"`
@@ -193,6 +194,7 @@ func (c Config) IsCategoryGroupEnabled(group string) bool {
 type BasePreviewSwatch struct {
 	Label       string `json:"label"`
 	Category    string `json:"category"`
+	TierID      string `json:"tierId"`
 	BgColor     RGBA   `json:"bgColor"`
 	TextColor   RGBA   `json:"textColor"`
 	BorderColor RGBA   `json:"borderColor"`
@@ -473,6 +475,67 @@ func NormalizeThemeID(raw string) string {
 	}
 }
 
+// NormalizeLabelStartTier maps a raw Starting Tier identifier onto one of the 5 canonical
+// Economy Tier IDs, defaulting to TierDivine (minimalist stock-plate look on lower tiers).
+func NormalizeLabelStartTier(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case TierLow:
+		return TierLow
+	case TierStandard:
+		return TierStandard
+	case TierValuable:
+		return TierValuable
+	case TierHigh:
+		return TierHigh
+	default:
+		return TierDivine
+	}
+}
+
+// TierRank returns the ascending priority rank [0..4] for canonical Economy Tiers
+// (Low=0, Standard=1, Valuable=2, High=3, Divine+=4). Unknown custom IDs return 4 so
+// user-invented tier IDs retain full styling rather than losing configured boxes silently.
+func TierRank(tierID string) int {
+	switch strings.ToLower(strings.TrimSpace(tierID)) {
+	case TierLow:
+		return 0
+	case TierStandard:
+		return 1
+	case TierValuable:
+		return 2
+	case TierHigh:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// beamTextColors maps all 11 canonical PoE2 PlayEffect color tokens to crisp, high-contrast
+// ground-label text RGB values for stock-plate tiers below LabelStartTier.
+var beamTextColors = map[string]RGBA{
+	"Red":    {R: 232, G: 76, B: 76, A: 255},
+	"Green":  {R: 82, G: 218, B: 118, A: 255},
+	"Blue":   {R: 104, G: 178, B: 255, A: 255},
+	"Brown":  {R: 214, G: 158, B: 98, A: 255},
+	"White":  {R: 242, G: 242, B: 242, A: 255},
+	"Yellow": {R: 242, G: 198, B: 72, A: 255},
+	"Cyan":   {R: 84, G: 224, B: 216, A: 255},
+	"Grey":   {R: 176, G: 184, B: 196, A: 255},
+	"Orange": {R: 245, G: 152, B: 66, A: 255},
+	"Pink":   {R: 244, G: 114, B: 182, A: 255},
+	"Purple": {R: 196, G: 132, B: 252, A: 255},
+}
+
+// BeamTextColor resolves a PoE2 PlayEffect beam color token to its matching text RGBA.
+func BeamTextColor(beamColor string) (RGBA, bool) {
+	tok := canonicalColor(beamColor)
+	if tok == "" {
+		return RGBA{}, false
+	}
+	c, ok := beamTextColors[tok]
+	return c, ok
+}
+
 // ApplyThemeStyles copies only visual and audio styling (colors, font size, beam, minimap icon,
 // alert sound) from the named Filter Theme onto matching tier IDs, preserving each tier's
 // thresholds, Name, and Show/Hide visibility untouched.
@@ -522,6 +585,7 @@ func DefaultConfig() Config {
 		Enabled:          false,
 		AutoSync:         true,
 		ThemeID:          ThemeObsidianGold,
+		LabelStartTier:   TierDivine,
 		ApplyThemeToBase: false,
 		BaseSource: BaseSourceConfig{
 			Mode:            BaseModeMinimal,
@@ -537,8 +601,9 @@ func DefaultConfig() Config {
 // Normalize clamps all numeric fields, validates PoE2 color/shape tokens to prevent
 // invalid directive injection, and drops dangling Tier Overrides.
 func (c Config) Normalize() Config {
-	// Step 0: Canonicalize active Filter Theme ID (preserving ApplyThemeToBase as-is).
+	// Step 0: Canonicalize active Filter Theme ID and Starting Tier (preserving ApplyThemeToBase as-is).
 	c.ThemeID = NormalizeThemeID(c.ThemeID)
+	c.LabelStartTier = NormalizeLabelStartTier(c.LabelStartTier)
 
 	// Step 1: Validate base filter source configuration.
 	switch strings.ToLower(strings.TrimSpace(c.BaseSource.Mode)) {

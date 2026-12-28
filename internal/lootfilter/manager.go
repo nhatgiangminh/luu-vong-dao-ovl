@@ -119,14 +119,15 @@ func (m *Manager) SaveConfig(cfg Config) (Config, error) {
 	return m.saveConfigLocked(cfg)
 }
 
-// ResetDefaultPalette resets only the 5 Economy Tiers back to "Lưu Vong Đạo — Obsidian & Gold"
-// (and ThemeID back to obsidian_gold) while preserving Enabled/AutoSync, ApplyThemeToBase,
-// BaseSource, DisabledCategories, Tier Overrides, and Custom Rules.
+// ResetDefaultPalette resets the 5 Economy Tiers back to "Lưu Vong Đạo — Obsidian & Gold"
+// (along with ThemeID and LabelStartTier defaults) while preserving Enabled/AutoSync,
+// ApplyThemeToBase, BaseSource, DisabledCategories, Tier Overrides, and Custom Rules.
 func (m *Manager) ResetDefaultPalette() (Config, error) {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 	cfg := m.Config()
 	cfg.ThemeID = ThemeObsidianGold
+	cfg.LabelStartTier = TierDivine
 	cfg.Tiers = DefaultPalette()
 	return m.saveConfigLocked(cfg)
 }
