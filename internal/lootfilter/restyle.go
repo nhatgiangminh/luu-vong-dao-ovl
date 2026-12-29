@@ -30,6 +30,7 @@ const (
 	roleMechanicAbyss   baseStyleRole = "mechanic_abyss"
 	roleEconomyHigh     baseStyleRole = "economy_high"
 	roleEconomyMid      baseStyleRole = "economy_mid"
+	roleEconomyC        baseStyleRole = "economy_c"
 	roleEconomyLow      baseStyleRole = "economy_low"
 	roleDecoCorrupt     baseStyleRole = "deco_corrupt"
 	roleDecoILvl82      baseStyleRole = "deco_ilvl82"
@@ -143,22 +144,24 @@ func RestyleBaseFilter(baseContent string, themeID string, labelStartTier string
 }
 
 // roleTierID maps every Base Filter semantic role (including Continue decorators) onto
-// the same 5-tier priority scale as Economy Tiers so the Starting Tier slider governs both.
+// the same 6-tier S-E priority scale as NeverSink & Economy Tiers.
 func roleTierID(role baseStyleRole) string {
 	switch role {
 	case roleApex:
-		return TierDivine
+		return TierS
 	case roleWaystoneHigh, roleUniqueHigh, roleRareHigh, roleCraftingHigh,
 		roleMechanicBreach, roleMechanicRitual, roleMechanicAbyss, roleEconomyHigh,
 		roleDecoCorrupt, roleDecoILvl82, roleDecoWaystoneUp:
-		return TierHigh
+		return TierA
 	case roleWaystoneRegular, roleGem, roleJewel, roleUniqueRegular, roleEconomyMid,
 		roleDecoHighlight, roleDecoSalvage:
-		return TierValuable
-	case roleRareRegular, roleCraftingRegular, roleGoldLarge, roleFlaskCharm, roleEconomyLow:
-		return TierStandard
+		return TierB
+	case roleRareRegular, roleCraftingRegular, roleGoldLarge, roleEconomyC:
+		return TierC
+	case roleFlaskCharm, roleEconomyLow:
+		return TierD
 	default:
-		return TierLow
+		return TierE
 	}
 }
 
@@ -259,8 +262,9 @@ func classifyBaseBlockHeader(headerLine string) (baseStyleRole, bool) {
 		return roleApex, true
 	}
 
-	// Step 3: Classify Hide layers and minimized utility rules.
-	if typeTag == "hidelayer" || bangTag == "!utility_minimize" {
+	// Step 3: Classify Hide layers, minimized utility rules, and E-tier/supply economy drops.
+	if typeTag == "hidelayer" || bangTag == "!utility_minimize" ||
+		bangTag == "!currency_e" || strings.HasPrefix(bangTag, "!currency_supply") {
 		return roleHideMuted, true
 	}
 
@@ -306,15 +310,26 @@ func classifyBaseBlockHeader(headerLine string) (baseStyleRole, bool) {
 	if strings.Contains(typeTag, "abyss") || strings.Contains(tierTag, "abyss") {
 		return roleMechanicAbyss, true
 	}
-	if bangTag == "!currency_a" || bangTag == "!fragments_a" || strings.HasPrefix(bangTag, "!xeno_") || typeTag == "xenotiering" {
+	if bangTag == "!currency_a" || bangTag == "!fragments_a" || bangTag == "!xeno_a" {
 		return roleEconomyHigh, true
 	}
-	if bangTag == "!currency_b" || bangTag == "!fragments_b" || bangTag == "!fragments_c" ||
-		strings.HasPrefix(typeTag, "currency->emotions") || strings.HasPrefix(typeTag, "currency->essence") ||
+	if bangTag == "!currency_b" || bangTag == "!fragments_b" || bangTag == "!xeno_b" {
+		return roleEconomyMid, true
+	}
+	if bangTag == "!currency_c" || bangTag == "!fragments_c" || bangTag == "!xeno_c" {
+		return roleEconomyC, true
+	}
+	if bangTag == "!currency_d" || bangTag == "!fragments_d" || bangTag == "!xeno_d" {
+		return roleEconomyLow, true
+	}
+	if typeTag == "xenotiering" {
+		return roleEconomyHigh, true
+	}
+	if strings.HasPrefix(typeTag, "currency->emotions") || strings.HasPrefix(typeTag, "currency->essence") ||
 		strings.HasPrefix(typeTag, "fragments") || strings.HasPrefix(typeTag, "sockets") ||
 		typeTag == "verisium" || typeTag == "artifact" ||
 		strings.HasPrefix(typeTag, "miscmap") || strings.HasPrefix(typeTag, "specialcurrency") {
-		return roleEconomyMid, true
+		return roleEconomyC, true
 	}
 	if strings.HasPrefix(typeTag, "currency") || strings.HasPrefix(bangTag, "!currency_") ||
 		strings.HasPrefix(bangTag, "!fragments_") || bangTag == "!utility_unknownitem" ||
@@ -498,7 +513,8 @@ func obsidianGoldBasePalette() map[baseStyleRole]baseRoleStyle {
 		roleMechanicAbyss:   {BgColor: RGBA{10, 30, 18, 240}, TextColor: RGBA{134, 239, 172, 255}, BorderColor: RGBA{34, 197, 94, 235}, BeamColor: "Green", IconColor: "Green"},
 		roleEconomyHigh:     {BgColor: RGBA{7, 28, 26, 245}, TextColor: RGBA{94, 242, 200, 255}, BorderColor: RGBA{45, 212, 191, 255}, BeamColor: "Cyan", IconColor: "Cyan"},
 		roleEconomyMid:      {BgColor: RGBA{12, 20, 38, 240}, TextColor: RGBA{125, 211, 252, 255}, BorderColor: RGBA{56, 189, 248, 255}, BeamColor: "Blue", IconColor: "Blue"},
-		roleEconomyLow:      {BgColor: RGBA{18, 20, 26, 225}, TextColor: RGBA{226, 232, 240, 255}, BorderColor: RGBA{180, 154, 114, 215}, BeamColor: "White", IconColor: "White"},
+		roleEconomyC:        {BgColor: RGBA{18, 20, 26, 225}, TextColor: RGBA{226, 232, 240, 255}, BorderColor: RGBA{180, 154, 114, 215}, BeamColor: "White", IconColor: "White"},
+		roleEconomyLow:      {BgColor: RGBA{15, 17, 22, 205}, TextColor: RGBA{186, 196, 210, 245}, BorderColor: RGBA{110, 122, 138, 185}, BeamColor: "Grey", IconColor: "Grey"},
 		roleDecoCorrupt:     {BgColor: RGBA{28, 10, 12, 235}, TextColor: RGBA{252, 165, 165, 255}, BorderColor: RGBA{220, 38, 38, 245}},
 		roleDecoILvl82:      {BgColor: RGBA{24, 20, 12, 235}, TextColor: RGBA{250, 204, 21, 255}, BorderColor: RGBA{212, 175, 55, 230}},
 		roleDecoWaystoneUp:  {BgColor: RGBA{24, 20, 12, 240}, TextColor: RGBA{245, 198, 66, 255}, BorderColor: RGBA{245, 198, 66, 250}},
@@ -534,7 +550,8 @@ func wraeclastClassicBasePalette() map[baseStyleRole]baseRoleStyle {
 		roleMechanicAbyss:   {BgColor: RGBA{4, 8, 4, 234}, TextColor: RGBA{100, 216, 56, 255}, BorderColor: RGBA{68, 168, 42, 205}, BeamColor: "Green", IconColor: "Green"},
 		roleEconomyHigh:     {BgColor: RGBA{12, 6, 8, 238}, TextColor: RGBA{224, 72, 72, 255}, BorderColor: RGBA{176, 36, 48, 230}, BeamColor: "Red", IconColor: "Red"},
 		roleEconomyMid:      {BgColor: RGBA{8, 8, 8, 230}, TextColor: RGBA{240, 196, 68, 255}, BorderColor: RGBA{168, 132, 42, 190}, BeamColor: "Yellow", IconColor: "Yellow"},
-		roleEconomyLow:      {BgColor: RGBA{6, 8, 10, 220}, TextColor: RGBA{142, 214, 222, 255}, BorderColor: RGBA{0, 0, 0, 0}, BeamColor: "Cyan", IconColor: "Cyan"},
+		roleEconomyC:        {BgColor: RGBA{6, 8, 10, 220}, TextColor: RGBA{142, 214, 222, 255}, BorderColor: RGBA{0, 0, 0, 0}, BeamColor: "Cyan", IconColor: "Cyan"},
+		roleEconomyLow:      {BgColor: RGBA{4, 4, 6, 205}, TextColor: RGBA{205, 192, 160, 245}, BorderColor: RGBA{0, 0, 0, 0}, BeamColor: "Grey", IconColor: "Grey"},
 		roleDecoCorrupt:     {BgColor: RGBA{10, 4, 4, 230}, TextColor: RGBA{224, 72, 72, 255}, BorderColor: RGBA{220, 48, 48, 235}},
 		roleDecoILvl82:      {BgColor: RGBA{8, 8, 6, 230}, TextColor: RGBA{248, 206, 72, 255}, BorderColor: RGBA{205, 165, 52, 210}},
 		roleDecoWaystoneUp:  {BgColor: RGBA{6, 6, 6, 238}, TextColor: RGBA{255, 255, 255, 255}, BorderColor: RGBA{232, 122, 53, 240}},
@@ -568,7 +585,8 @@ func vaalArcanaBasePalette() map[baseStyleRole]baseRoleStyle {
 		roleMechanicAbyss:   {BgColor: RGBA{14, 30, 26, 240}, TextColor: RGBA{94, 242, 200, 255}, BorderColor: RGBA{45, 212, 191, 235}, BeamColor: "Green", IconColor: "Green"},
 		roleEconomyHigh:     {BgColor: RGBA{36, 11, 54, 245}, TextColor: RGBA{244, 114, 182, 255}, BorderColor: RGBA{236, 72, 153, 255}, BeamColor: "Pink", IconColor: "Pink"},
 		roleEconomyMid:      {BgColor: RGBA{23, 16, 54, 240}, TextColor: RGBA{192, 132, 252, 255}, BorderColor: RGBA{168, 85, 247, 255}, BeamColor: "Purple", IconColor: "Purple"},
-		roleEconomyLow:      {BgColor: RGBA{22, 20, 32, 225}, TextColor: RGBA{226, 232, 240, 255}, BorderColor: RGBA{100, 116, 139, 220}, BeamColor: "White", IconColor: "White"},
+		roleEconomyC:        {BgColor: RGBA{22, 20, 32, 225}, TextColor: RGBA{226, 232, 240, 255}, BorderColor: RGBA{100, 116, 139, 220}, BeamColor: "White", IconColor: "White"},
+		roleEconomyLow:      {BgColor: RGBA{18, 16, 26, 200}, TextColor: RGBA{182, 176, 202, 240}, BorderColor: RGBA{84, 80, 108, 185}, BeamColor: "Grey", IconColor: "Grey"},
 		roleDecoCorrupt:     {BgColor: RGBA{44, 10, 18, 240}, TextColor: RGBA{252, 165, 165, 255}, BorderColor: RGBA{239, 68, 68, 250}},
 		roleDecoILvl82:      {BgColor: RGBA{30, 16, 44, 235}, TextColor: RGBA{253, 224, 71, 255}, BorderColor: RGBA{236, 72, 153, 235}},
 		roleDecoWaystoneUp:  {BgColor: RGBA{43, 13, 30, 245}, TextColor: RGBA{253, 224, 71, 255}, BorderColor: RGBA{244, 63, 94, 250}},

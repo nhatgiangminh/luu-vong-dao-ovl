@@ -21,12 +21,13 @@ const (
 	MinAlertVolume = 0
 	MaxAlertVolume = 300
 
-	// Canonical Economy Tier identifiers (ordered highest -> lowest priority).
-	TierDivine   = "tier_divine"
-	TierHigh     = "tier_high"
-	TierValuable = "tier_valuable"
-	TierStandard = "tier_standard"
-	TierLow      = "tier_low"
+	// Canonical Economy Tier identifiers (6-tier S-E scale aligned 1-to-1 with NeverSink PoE2).
+	TierS = "tier_s"
+	TierA = "tier_a"
+	TierB = "tier_b"
+	TierC = "tier_c"
+	TierD = "tier_d"
+	TierE = "tier_e"
 
 	// Supported read-only Base Filter source modes (ADR 0005).
 	BaseModeDetected  = "detected"
@@ -211,13 +212,13 @@ type FilterTheme struct {
 	BasePreview []BasePreviewSwatch `json:"basePreview,omitempty"`
 }
 
-// DefaultPalette returns the signature "Lưu Vong Đạo — Obsidian & Gold" 5-tier palette
+// DefaultPalette returns the signature "Lưu Vong Đạo — Obsidian & Gold" 6-tier (S-E) palette
 // designed for WCAG AAA contrast across dark, fiery, and bright PoE2 map biomes.
 func DefaultPalette() []EconomyTier {
 	return []EconomyTier{
 		{
-			ID:                 TierDivine,
-			Name:               "Divine+",
+			ID:                 TierS,
+			Name:               "S-Tier",
 			MinExalted:         100,
 			UseDivineThreshold: true,
 			MinDivines:         1,
@@ -231,8 +232,8 @@ func DefaultPalette() []EconomyTier {
 			AlertSound:         AlertSound{Enabled: true, ID: 6, Volume: 300},
 		},
 		{
-			ID:          TierHigh,
-			Name:        "High",
+			ID:          TierA,
+			Name:        "A-Tier",
 			MinExalted:  20,
 			Visible:     true,
 			FontSize:    41,
@@ -244,8 +245,8 @@ func DefaultPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 1, Volume: 260},
 		},
 		{
-			ID:          TierValuable,
-			Name:        "Valuable",
+			ID:          TierB,
+			Name:        "B-Tier",
 			MinExalted:  5,
 			Visible:     true,
 			FontSize:    37,
@@ -257,8 +258,8 @@ func DefaultPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 2, Volume: 200},
 		},
 		{
-			ID:          TierStandard,
-			Name:        "Standard",
+			ID:          TierC,
+			Name:        "C-Tier",
 			MinExalted:  1,
 			Visible:     true,
 			FontSize:    33,
@@ -270,11 +271,24 @@ func DefaultPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 150},
 		},
 		{
-			ID:          TierLow,
-			Name:        "Low",
+			ID:          TierD,
+			Name:        "D-Tier",
+			MinExalted:  0.2,
+			Visible:     false, // Default Hide (0.2-1 ex); easy 1-click toggle to Show early league.
+			FontSize:    30,
+			BgColor:     RGBA{R: 15, G: 17, B: 22, A: 205},
+			TextColor:   RGBA{R: 186, G: 196, B: 210, A: 245},
+			BorderColor: RGBA{R: 110, G: 122, B: 138, A: 185},
+			BeamColor:   "",
+			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
+		},
+		{
+			ID:          TierE,
+			Name:        "E-Tier",
 			MinExalted:  0,
-			Visible:     false, // Default Hide (< 1 ex); still readable when holding Alt.
-			FontSize:    28,
+			Visible:     false, // Default Hide (< 0.2 ex); still readable when holding Alt.
+			FontSize:    26,
 			BgColor:     RGBA{R: 12, G: 14, B: 18, A: 180},
 			TextColor:   RGBA{R: 148, G: 163, B: 184, A: 235},
 			BorderColor: RGBA{R: 71, G: 85, B: 105, A: 160},
@@ -285,15 +299,14 @@ func DefaultPalette() []EconomyTier {
 	}
 }
 
-// WraeclastClassicPalette returns the stock-authentic Path of Exile 2 classic theme:
-// pure white + vivid crimson-magenta plate strictly for Divine+ / Apex drops, and near-black
-// translucent plates with bright category-colored text & matching PlayEffect beams for T2-T5
-// (letting PoE2's native hover highlight shine cleanly without heavy colored borders on everyday loot).
+// WraeclastClassicPalette returns the stock-authentic Path of Exile 2 classic 6-tier (S-E) theme:
+// pure white + vivid crimson-magenta plate strictly for S-Tier / Apex drops, and near-black
+// translucent plates with bright category-colored text & matching PlayEffect beams for A-E.
 func WraeclastClassicPalette() []EconomyTier {
 	return []EconomyTier{
 		{
-			ID:                 TierDivine,
-			Name:               "Divine+",
+			ID:                 TierS,
+			Name:               "S-Tier",
 			MinExalted:         100,
 			UseDivineThreshold: true,
 			MinDivines:         1,
@@ -307,8 +320,8 @@ func WraeclastClassicPalette() []EconomyTier {
 			AlertSound:         AlertSound{Enabled: true, ID: 6, Volume: 300},
 		},
 		{
-			ID:          TierHigh,
-			Name:        "High",
+			ID:          TierA,
+			Name:        "A-Tier",
 			MinExalted:  20,
 			Visible:     true,
 			FontSize:    41,
@@ -320,8 +333,8 @@ func WraeclastClassicPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 1, Volume: 260},
 		},
 		{
-			ID:          TierValuable,
-			Name:        "Valuable",
+			ID:          TierB,
+			Name:        "B-Tier",
 			MinExalted:  5,
 			Visible:     true,
 			FontSize:    37,
@@ -333,8 +346,8 @@ func WraeclastClassicPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 2, Volume: 200},
 		},
 		{
-			ID:          TierStandard,
-			Name:        "Standard",
+			ID:          TierC,
+			Name:        "C-Tier",
 			MinExalted:  1,
 			Visible:     true,
 			FontSize:    33,
@@ -346,11 +359,24 @@ func WraeclastClassicPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 150},
 		},
 		{
-			ID:          TierLow,
-			Name:        "Low",
+			ID:          TierD,
+			Name:        "D-Tier",
+			MinExalted:  0.2,
+			Visible:     false,
+			FontSize:    30,
+			BgColor:     RGBA{R: 4, G: 4, B: 6, A: 205},
+			TextColor:   RGBA{R: 205, G: 192, B: 160, A: 245},
+			BorderColor: RGBA{R: 0, G: 0, B: 0, A: 0},
+			BeamColor:   "",
+			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
+		},
+		{
+			ID:          TierE,
+			Name:        "E-Tier",
 			MinExalted:  0,
 			Visible:     false,
-			FontSize:    28,
+			FontSize:    26,
 			BgColor:     RGBA{R: 0, G: 0, B: 0, A: 190},
 			TextColor:   RGBA{R: 170, G: 158, B: 130, A: 235},
 			BorderColor: RGBA{R: 0, G: 0, B: 0, A: 0},
@@ -361,13 +387,13 @@ func WraeclastClassicPalette() []EconomyTier {
 	}
 }
 
-// VaalArcanaPalette returns a high-contrast crimson, magenta, and deep violet endgame palette
+// VaalArcanaPalette returns a high-contrast crimson, magenta, and deep violet 6-tier (S-E) palette
 // distinct from both Obsidian & Gold and Wraeclast Classic+.
 func VaalArcanaPalette() []EconomyTier {
 	return []EconomyTier{
 		{
-			ID:                 TierDivine,
-			Name:               "Divine+",
+			ID:                 TierS,
+			Name:               "S-Tier",
 			MinExalted:         100,
 			UseDivineThreshold: true,
 			MinDivines:         1,
@@ -381,8 +407,8 @@ func VaalArcanaPalette() []EconomyTier {
 			AlertSound:         AlertSound{Enabled: true, ID: 6, Volume: 300},
 		},
 		{
-			ID:          TierHigh,
-			Name:        "High",
+			ID:          TierA,
+			Name:        "A-Tier",
 			MinExalted:  20,
 			Visible:     true,
 			FontSize:    41,
@@ -394,8 +420,8 @@ func VaalArcanaPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 1, Volume: 260},
 		},
 		{
-			ID:          TierValuable,
-			Name:        "Valuable",
+			ID:          TierB,
+			Name:        "B-Tier",
 			MinExalted:  5,
 			Visible:     true,
 			FontSize:    37,
@@ -407,8 +433,8 @@ func VaalArcanaPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: true, ID: 2, Volume: 200},
 		},
 		{
-			ID:          TierStandard,
-			Name:        "Standard",
+			ID:          TierC,
+			Name:        "C-Tier",
 			MinExalted:  1,
 			Visible:     true,
 			FontSize:    33,
@@ -420,11 +446,24 @@ func VaalArcanaPalette() []EconomyTier {
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 150},
 		},
 		{
-			ID:          TierLow,
-			Name:        "Low",
+			ID:          TierD,
+			Name:        "D-Tier",
+			MinExalted:  0.2,
+			Visible:     false,
+			FontSize:    30,
+			BgColor:     RGBA{R: 18, G: 16, B: 26, A: 200},
+			TextColor:   RGBA{R: 182, G: 176, B: 202, A: 240},
+			BorderColor: RGBA{R: 84, G: 80, B: 108, A: 185},
+			BeamColor:   "",
+			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
+			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
+		},
+		{
+			ID:          TierE,
+			Name:        "E-Tier",
 			MinExalted:  0,
 			Visible:     false,
-			FontSize:    28,
+			FontSize:    26,
 			BgColor:     RGBA{R: 15, G: 14, B: 20, A: 175},
 			TextColor:   RGBA{R: 139, G: 135, B: 158, A: 230},
 			BorderColor: RGBA{R: 68, G: 64, B: 88, A: 165},
@@ -432,6 +471,18 @@ func VaalArcanaPalette() []EconomyTier {
 			MinimapIcon: MinimapIcon{Enabled: false, Size: 2, Color: "Grey", Shape: "Circle"},
 			AlertSound:  AlertSound{Enabled: false, ID: 1, Volume: 100},
 		},
+	}
+}
+
+// PaletteForTheme returns the canonical 6-tier Economy Tier palette for themeID.
+func PaletteForTheme(themeID string) []EconomyTier {
+	switch NormalizeThemeID(themeID) {
+	case ThemeWraeclastClassic:
+		return WraeclastClassicPalette()
+	case ThemeVaalArcana:
+		return VaalArcanaPalette()
+	default:
+		return DefaultPalette()
 	}
 }
 
@@ -475,38 +526,61 @@ func NormalizeThemeID(raw string) string {
 	}
 }
 
-// NormalizeLabelStartTier maps a raw Starting Tier identifier onto one of the 5 canonical
-// Economy Tier IDs, defaulting to TierDivine (minimalist stock-plate look on lower tiers).
+// legacyTierIDAliases migrates pre-v1.7 5-tier IDs onto the canonical 6-tier S-E scale.
+var legacyTierIDAliases = map[string]string{
+	"tier_divine":   TierS,
+	"tier_high":     TierA,
+	"tier_valuable": TierB,
+	"tier_standard": TierC,
+	"tier_low":      TierE,
+}
+
+func migrateTierID(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if mapped, ok := legacyTierIDAliases[strings.ToLower(trimmed)]; ok {
+		return mapped, true
+	}
+	return trimmed, false
+}
+
+// NormalizeLabelStartTier maps a raw Starting Tier identifier (including legacy v1.6 IDs)
+// onto one of the 6 canonical Economy Tier IDs, defaulting to TierS.
 func NormalizeLabelStartTier(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case TierLow:
-		return TierLow
-	case TierStandard:
-		return TierStandard
-	case TierValuable:
-		return TierValuable
-	case TierHigh:
-		return TierHigh
+	migrated, _ := migrateTierID(raw)
+	switch strings.ToLower(migrated) {
+	case TierE:
+		return TierE
+	case TierD:
+		return TierD
+	case TierC:
+		return TierC
+	case TierB:
+		return TierB
+	case TierA:
+		return TierA
 	default:
-		return TierDivine
+		return TierS
 	}
 }
 
-// TierRank returns the ascending priority rank [0..4] for canonical Economy Tiers
-// (Low=0, Standard=1, Valuable=2, High=3, Divine+=4). Unknown custom IDs return 4 so
-// user-invented tier IDs retain full styling rather than losing configured boxes silently.
+// TierRank returns the ascending priority rank [0..5] for canonical Economy Tiers
+// (E=0, D=1, C=2, B=3, A=4, S=5). Unknown custom IDs return 5 so user-invented tier IDs
+// retain full styling rather than losing configured boxes silently.
 func TierRank(tierID string) int {
-	switch strings.ToLower(strings.TrimSpace(tierID)) {
-	case TierLow:
+	migrated, _ := migrateTierID(tierID)
+	switch strings.ToLower(migrated) {
+	case TierE:
 		return 0
-	case TierStandard:
+	case TierD:
 		return 1
-	case TierValuable:
+	case TierC:
 		return 2
-	case TierHigh:
+	case TierB:
 		return 3
-	default:
+	case TierA:
 		return 4
+	default:
+		return 5
 	}
 }
 
@@ -579,13 +653,13 @@ func ApplyThemeStyles(tiers []EconomyTier, themeID string) ([]EconomyTier, bool)
 	return out, true
 }
 
-// DefaultConfig returns a safe initial configuration using the Obsidian & Gold palette.
+// DefaultConfig returns a safe initial configuration using the Obsidian & Gold 6-tier S-E palette.
 func DefaultConfig() Config {
 	return Config{
 		Enabled:          false,
 		AutoSync:         true,
 		ThemeID:          ThemeObsidianGold,
-		LabelStartTier:   TierDivine,
+		LabelStartTier:   TierS,
 		ApplyThemeToBase: false,
 		BaseSource: BaseSourceConfig{
 			Mode:            BaseModeMinimal,
@@ -599,7 +673,8 @@ func DefaultConfig() Config {
 }
 
 // Normalize clamps all numeric fields, validates PoE2 color/shape tokens to prevent
-// invalid directive injection, and drops dangling Tier Overrides.
+// invalid directive injection, migrates legacy v1.2-v1.6 5-tier configs cleanly onto
+// the 6-tier S-E palette for the active theme, and drops dangling Tier Overrides.
 func (c Config) Normalize() Config {
 	// Step 0: Canonicalize active Filter Theme ID and Starting Tier (preserving ApplyThemeToBase as-is).
 	c.ThemeID = NormalizeThemeID(c.ThemeID)
@@ -618,9 +693,18 @@ func (c Config) Normalize() Config {
 		c.BaseSource.NeverSinkPreset = DefaultNeverSinkPreset
 	}
 
-	// Step 2: Normalize Economy Tiers (falling back to the 5 default tiers if empty).
-	if len(c.Tiers) == 0 {
-		c.Tiers = DefaultPalette()
+	// Step 2: Normalize Economy Tiers. Empty configs or legacy 5-tier configs (tier_divine..tier_low)
+	// reset cleanly to the active theme's canonical 6-tier S-E palette while Overrides, LabelStartTier,
+	// BaseSource, DisabledCategories, and CustomRules are preserved below.
+	hasLegacyTiers := false
+	for _, t := range c.Tiers {
+		if _, legacy := migrateTierID(t.ID); legacy {
+			hasLegacyTiers = true
+			break
+		}
+	}
+	if len(c.Tiers) == 0 || hasLegacyTiers {
+		c.Tiers = PaletteForTheme(c.ThemeID)
 	} else {
 		cleaned := make([]EconomyTier, 0, len(c.Tiers))
 		seenIDs := make(map[string]struct{}, len(c.Tiers))
@@ -636,7 +720,7 @@ func (c Config) Normalize() Config {
 			cleaned = append(cleaned, t)
 		}
 		if len(cleaned) == 0 {
-			c.Tiers = DefaultPalette()
+			c.Tiers = PaletteForTheme(c.ThemeID)
 		} else {
 			c.Tiers = cleaned
 		}
@@ -647,11 +731,11 @@ func (c Config) Normalize() Config {
 		validTierIDs[t.ID] = struct{}{}
 	}
 
-	// Step 3: Normalize Fixed-Pin Tier Overrides (keys lowercased, dangling tier IDs dropped).
+	// Step 3: Normalize Fixed-Pin Tier Overrides (keys lowercased, legacy tier IDs remapped, dangling IDs dropped).
 	normOverrides := make(map[string]string, len(c.Overrides))
 	for rawKey, rawTierID := range c.Overrides {
 		key := NormalizeItemKey(rawKey)
-		tid := strings.TrimSpace(rawTierID)
+		tid, _ := migrateTierID(rawTierID)
 		if key == "" {
 			continue
 		}

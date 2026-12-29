@@ -62,34 +62,37 @@ func TestStore_DefaultsNormalizationAndNoSliceBleed(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	// First launch creates lootfilter.json with the 5-tier Obsidian & Gold palette.
+	// First launch creates lootfilter.json with the 6-tier S-E Obsidian & Gold palette.
 	cfg, err := store.Load()
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
-	if len(cfg.Tiers) != 5 {
-		t.Fatalf("expected 5 default Obsidian & Gold tiers, got %d", len(cfg.Tiers))
+	if len(cfg.Tiers) != 6 {
+		t.Fatalf("expected 6 default S-E Obsidian & Gold tiers, got %d", len(cfg.Tiers))
 	}
-	if cfg.Tiers[0].ID != TierDivine || cfg.Tiers[0].BgColor != (RGBA{R: 245, G: 198, B: 66, A: 250}) || cfg.Tiers[0].FontSize != 45 {
-		t.Fatalf("unexpected Divine+ default tier: %+v", cfg.Tiers[0])
+	if cfg.Tiers[0].ID != TierS || cfg.Tiers[0].Name != "S-Tier" || cfg.Tiers[0].BgColor != (RGBA{R: 245, G: 198, B: 66, A: 250}) || cfg.Tiers[0].FontSize != 45 {
+		t.Fatalf("unexpected S-Tier default: %+v", cfg.Tiers[0])
 	}
-	if cfg.Tiers[1].ID != TierHigh || cfg.Tiers[1].TextColor != (RGBA{R: 94, G: 242, B: 200, A: 255}) {
-		t.Fatalf("unexpected High default tier: %+v", cfg.Tiers[1])
+	if cfg.Tiers[1].ID != TierA || cfg.Tiers[1].TextColor != (RGBA{R: 94, G: 242, B: 200, A: 255}) {
+		t.Fatalf("unexpected A-Tier default: %+v", cfg.Tiers[1])
 	}
-	if cfg.Tiers[4].ID != TierLow || cfg.Tiers[4].Visible {
-		t.Fatalf("expected Low tier to default to Hide (Visible=false), got %+v", cfg.Tiers[4])
+	if cfg.Tiers[4].ID != TierD || cfg.Tiers[4].Visible || cfg.Tiers[4].MinExalted != 0.2 || cfg.Tiers[4].FontSize != 30 {
+		t.Fatalf("expected D-Tier default >= 0.2 ex Hide (30px), got %+v", cfg.Tiers[4])
+	}
+	if cfg.Tiers[5].ID != TierE || cfg.Tiers[5].Visible || cfg.Tiers[5].FontSize != 26 {
+		t.Fatalf("expected E-Tier default Hide (26px), got %+v", cfg.Tiers[5])
 	}
 
 	// Mutate with out-of-range values, invalid directive tokens, valid/dangling overrides, and custom rule.
 	cfg.Enabled = true
 	cfg.Tiers[0].FontSize = 99
-	cfg.Tiers[4].FontSize = 5
+	cfg.Tiers[5].FontSize = 5
 	cfg.Tiers[1].BgColor = RGBA{R: -10, G: 300, B: 26, A: 999}
 	cfg.Tiers[1].BeamColor = "Yellow\nShow" // injection attempt must be stripped
 	cfg.Tiers[1].MinimapIcon.Size = 9
 	cfg.Tiers[1].MinimapIcon.Shape = "NotAShape"
 	cfg.Tiers[1].AlertSound.Volume = 900
-	cfg.Overrides["  Orb of Alchemy "] = TierHigh
+	cfg.Overrides["  Orb of Alchemy "] = TierA
 	cfg.Overrides["dangling item"] = "tier_does_not_exist"
 	cfg.CustomRules = []CustomRule{
 		{ID: "r1", Name: "Always Show Mirrors", Enabled: true, RawBlock: "Show\n    BaseType == \"Mirror of Kalandra\""},
@@ -106,8 +109,8 @@ func TestStore_DefaultsNormalizationAndNoSliceBleed(t *testing.T) {
 	if !reloaded.Enabled {
 		t.Fatalf("expected Enabled=true to persist")
 	}
-	if reloaded.Tiers[0].FontSize != MaxFontSize || reloaded.Tiers[4].FontSize != MinFontSize {
-		t.Fatalf("expected font sizes clamped to [%d, %d], got %d / %d", MinFontSize, MaxFontSize, reloaded.Tiers[0].FontSize, reloaded.Tiers[4].FontSize)
+	if reloaded.Tiers[0].FontSize != MaxFontSize || reloaded.Tiers[5].FontSize != MinFontSize {
+		t.Fatalf("expected font sizes clamped to [%d, %d], got %d / %d", MinFontSize, MaxFontSize, reloaded.Tiers[0].FontSize, reloaded.Tiers[5].FontSize)
 	}
 	if reloaded.Tiers[1].BgColor != (RGBA{R: 0, G: 255, B: 26, A: 255}) {
 		t.Fatalf("expected RGBA clamped to [0, 255], got %+v", reloaded.Tiers[1].BgColor)
@@ -121,7 +124,7 @@ func TestStore_DefaultsNormalizationAndNoSliceBleed(t *testing.T) {
 	if reloaded.Tiers[1].AlertSound.Volume != MaxAlertVolume {
 		t.Fatalf("expected AlertSound.Volume clamped to %d, got %d", MaxAlertVolume, reloaded.Tiers[1].AlertSound.Volume)
 	}
-	if reloaded.Overrides["orb of alchemy"] != TierHigh {
+	if reloaded.Overrides["orb of alchemy"] != TierA {
 		t.Fatalf("expected normalized Tier Override for orb of alchemy, got %v", reloaded.Overrides)
 	}
 	if _, exists := reloaded.Overrides["dangling item"]; exists {
@@ -144,11 +147,11 @@ func TestStore_DefaultsNormalizationAndNoSliceBleed(t *testing.T) {
 
 func TestClassify_ThresholdsFixedPinOverridesUniqueBaseSafetyAndTierCounts(t *testing.T) {
 	cfg := DefaultConfig()
-	// Pin cheap Orb of Alchemy (0.25 ex) up to High; pin Cheap Ring B (0.2 ex on Gold Ring) up to Valuable.
-	// Also pin Standard "Breach Precursor Tablet" (0.3 ex) to Low: MUST NOT downgrade/hide Unique "Grand Breach Tablet"!
-	cfg.Overrides["orb of alchemy"] = TierHigh
-	cfg.Overrides["cheap ring b"] = TierValuable
-	cfg.Overrides["breach precursor tablet"] = TierLow
+	// Pin cheap Orb of Alchemy (0.25 ex) up to A-Tier; pin Cheap Ring B (0.2 ex on Gold Ring) up to B-Tier.
+	// Also pin Standard "Breach Precursor Tablet" (0.3 ex) to E-Tier: MUST NOT downgrade/hide Unique "Grand Breach Tablet"!
+	cfg.Overrides["orb of alchemy"] = TierA
+	cfg.Overrides["cheap ring b"] = TierB
+	cfg.Overrides["breach precursor tablet"] = TierE
 
 	snap := sampleLootCatalog()
 	res := Classify(cfg, snap)
@@ -158,17 +161,17 @@ func TestClassify_ThresholdsFixedPinOverridesUniqueBaseSafetyAndTierCounts(t *te
 		bucketByID[b.Tier.ID] = b
 	}
 
-	// Standard currency thresholds + fixed-pin override preservation.
-	assertContains(t, bucketByID[TierDivine].StandardBases, "Divine Orb")
-	assertContains(t, bucketByID[TierDivine].StandardBases, "Mirror of Kalandra")
-	assertContains(t, bucketByID[TierHigh].StandardBases, "Greater Jeweller's Orb")
-	assertContains(t, bucketByID[TierHigh].StandardBases, "Orb of Alchemy")
-	assertContains(t, bucketByID[TierValuable].StandardBases, "Chaos Orb")
-	assertContains(t, bucketByID[TierStandard].StandardBases, "Exalted Orb")
-	assertContains(t, bucketByID[TierLow].StandardBases, "Orb of Transmutation")
+	// Standard currency thresholds + fixed-pin override preservation (6-tier S..E).
+	assertContains(t, bucketByID[TierS].StandardBases, "Divine Orb")
+	assertContains(t, bucketByID[TierS].StandardBases, "Mirror of Kalandra")
+	assertContains(t, bucketByID[TierA].StandardBases, "Greater Jeweller's Orb")
+	assertContains(t, bucketByID[TierA].StandardBases, "Orb of Alchemy")
+	assertContains(t, bucketByID[TierB].StandardBases, "Chaos Orb")
+	assertContains(t, bucketByID[TierC].StandardBases, "Exalted Orb")
+	assertContains(t, bucketByID[TierE].StandardBases, "Orb of Transmutation")
 	// Non-Unique Precursor Tablets route to NormalBases (emitted under "Rarity Normal" to protect Magic/Rare tablets).
-	assertContains(t, bucketByID[TierLow].NormalBases, "Breach Precursor Tablet")
-	assertNotContains(t, bucketByID[TierLow].StandardBases, "Breach Precursor Tablet")
+	assertContains(t, bucketByID[TierE].NormalBases, "Breach Precursor Tablet")
+	assertNotContains(t, bucketByID[TierE].StandardBases, "Breach Precursor Tablet")
 
 	// Synthetic level-suffixed Uncut Gem and NaN/Inf/Neg items must NOT appear in any bucket.
 	for _, b := range res.Buckets {
@@ -180,23 +183,26 @@ func TestClassify_ThresholdsFixedPinOverridesUniqueBaseSafetyAndTierCounts(t *te
 	}
 
 	// Unique BaseType safety:
-	// 1. Heavy Belt (Headhunter 4800 ex + Meginord's 0.3 ex, mixed casing) -> Divine+ with canonical "Heavy Belt".
-	assertContains(t, bucketByID[TierDivine].UniqueBases, "Heavy Belt")
-	assertNotContains(t, bucketByID[TierLow].UniqueBases, "Heavy Belt")
-	// 2. Pinning Standard "Breach Precursor Tablet" to Low must NOT hide Unique "Grand Breach Tablet" (400 ex -> Divine+).
-	assertContains(t, bucketByID[TierDivine].UniqueBases, "Breach Precursor Tablet")
-	assertNotContains(t, bucketByID[TierLow].UniqueBases, "Breach Precursor Tablet")
-	// 2b. Multi-base Unique ("Grand Spectrum" on Ruby, Emerald, Sapphire) must protect ALL three bases in Divine+
-	// and never let Trash Ruby Jewel downgrade "Ruby" to Low.
+	// 1. Heavy Belt (Headhunter 4800 ex + Meginord's 0.3 ex, mixed casing) -> S-Tier with canonical "Heavy Belt".
+	assertContains(t, bucketByID[TierS].UniqueBases, "Heavy Belt")
+	assertNotContains(t, bucketByID[TierD].UniqueBases, "Heavy Belt")
+	assertNotContains(t, bucketByID[TierE].UniqueBases, "Heavy Belt")
+	// 2. Pinning Standard "Breach Precursor Tablet" to E-Tier must NOT hide Unique "Grand Breach Tablet" (400 ex -> S-Tier).
+	assertContains(t, bucketByID[TierS].UniqueBases, "Breach Precursor Tablet")
+	assertNotContains(t, bucketByID[TierE].UniqueBases, "Breach Precursor Tablet")
+	// 2b. Multi-base Unique ("Grand Spectrum" on Ruby, Emerald, Sapphire) must protect ALL three bases in S-Tier
+	// and never let Trash Ruby Jewel downgrade "Ruby" to D-Tier or E-Tier.
 	for _, jewelBase := range []string{"Ruby", "Emerald", "Sapphire"} {
-		assertContains(t, bucketByID[TierDivine].UniqueBases, jewelBase)
-		assertNotContains(t, bucketByID[TierLow].UniqueBases, jewelBase)
+		assertContains(t, bucketByID[TierS].UniqueBases, jewelBase)
+		assertNotContains(t, bucketByID[TierD].UniqueBases, jewelBase)
+		assertNotContains(t, bucketByID[TierE].UniqueBases, jewelBase)
 	}
-	// 3. Pinning Cheap Ring B up to Valuable promotes shared base "Gold Ring" to Valuable.
-	assertContains(t, bucketByID[TierValuable].UniqueBases, "Gold Ring")
-	assertNotContains(t, bucketByID[TierLow].UniqueBases, "Gold Ring")
-	// 4. Unpinned single cheap Unique "Rough Greaves" goes to Low (Hide).
-	assertContains(t, bucketByID[TierLow].UniqueBases, "Rough Greaves")
+	// 3. Pinning Cheap Ring B up to B-Tier promotes shared base "Gold Ring" to B-Tier.
+	assertContains(t, bucketByID[TierB].UniqueBases, "Gold Ring")
+	assertNotContains(t, bucketByID[TierD].UniqueBases, "Gold Ring")
+	assertNotContains(t, bucketByID[TierE].UniqueBases, "Gold Ring")
+	// 4. Unpinned single cheap Unique "Rough Greaves" (0.2 ex) lands in D-Tier (>= 0.2 ex, Hide by default).
+	assertContains(t, bucketByID[TierD].UniqueBases, "Rough Greaves")
 
 	// Verify TierCounts tallies classified Items accurately across all tiers.
 	counted := make(map[string]int)
@@ -236,8 +242,8 @@ func TestClassify_ThresholdsFixedPinOverridesUniqueBaseSafetyAndTierCounts(t *te
 	}
 	delete(cfg.Overrides, "orb of alchemy")
 	res3 := Classify(cfg, snap2)
-	if len(res3.Buckets[4].StandardBases) != 1 || res3.Buckets[4].StandardBases[0] != "Orb of Alchemy" {
-		t.Fatalf("expected reset-to-Auto to return Orb of Alchemy to Low, got %+v", res3.Buckets[4].StandardBases)
+	if len(res3.Buckets[5].StandardBases) != 1 || res3.Buckets[5].StandardBases[0] != "Orb of Alchemy" {
+		t.Fatalf("expected reset-to-Auto to return Orb of Alchemy (0.01 ex) to E-Tier, got %+v", res3.Buckets[5].StandardBases)
 	}
 }
 
@@ -266,14 +272,15 @@ func TestCompileAndWriteAtomic_PoE2SyntaxHideSafetyBOMValidationAndPathGuards(t 
 		t.Fatalf("compiled .filter still contains UTF-8 BOM or raw CR")
 	}
 
-	// Verify strict top-to-bottom priority: Custom Rules -> Divine+ -> High (Hide) -> ... -> Base Filter.
+	// Verify strict top-to-bottom priority: Custom Rules -> S-Tier -> A-Tier (Hide) -> ... -> D-Tier -> E-Tier -> Base Filter.
 	idxCustom := strings.Index(out, "# Section 1: User Custom Rules")
-	idxDivine := strings.Index(out, "# --- Economy Tier: Divine+ (Show) ---")
-	idxHigh := strings.Index(out, "# --- Economy Tier: High (Hide) ---")
-	idxLow := strings.Index(out, "# --- Economy Tier: Low (Hide) ---")
+	idxS := strings.Index(out, "# --- Economy Tier: S-Tier (Show) ---")
+	idxA := strings.Index(out, "# --- Economy Tier: A-Tier (Hide) ---")
+	idxD := strings.Index(out, "# --- Economy Tier: D-Tier (Hide) ---")
+	idxE := strings.Index(out, "# --- Economy Tier: E-Tier (Hide) ---")
 	idxBase := strings.Index(out, "# Section 3: Base Filter (Read-Only Fallback)")
-	if !(idxCustom > 0 && idxCustom < idxDivine && idxDivine < idxHigh && idxHigh < idxLow && idxLow < idxBase) {
-		t.Fatalf("incorrect section priority ordering: custom=%d divine=%d high=%d low=%d base=%d", idxCustom, idxDivine, idxHigh, idxLow, idxBase)
+	if !(idxCustom > 0 && idxCustom < idxS && idxS < idxA && idxA < idxD && idxD < idxE && idxE < idxBase) {
+		t.Fatalf("incorrect section priority ordering: custom=%d s=%d a=%d d=%d e=%d base=%d", idxCustom, idxS, idxA, idxD, idxE, idxBase)
 	}
 	if strings.Contains(out, "Disabled Rule") {
 		t.Fatalf("disabled custom rule must not be emitted")
@@ -296,12 +303,12 @@ func TestCompileAndWriteAtomic_PoE2SyntaxHideSafetyBOMValidationAndPathGuards(t 
 		}
 	}
 
-	// High tier was set to Hide: verify PlayEffect, MinimapIcon, and PlayAlertSound are NOT emitted in that section.
-	idxValuable := strings.Index(out, "# --- Economy Tier: Valuable (Show) ---")
-	highSection := out[idxHigh:idxValuable]
+	// A-Tier was set to Hide: verify PlayEffect, MinimapIcon, and PlayAlertSound are NOT emitted in that section.
+	idxB := strings.Index(out, "# --- Economy Tier: B-Tier (Show) ---")
+	aSection := out[idxA:idxB]
 	for _, forbidden := range []string{"PlayEffect", "MinimapIcon", "PlayAlertSound", "CustomAlertSound"} {
-		if strings.Contains(highSection, forbidden) {
-			t.Errorf("Hide tier must not emit %s, got:\n%s", forbidden, highSection)
+		if strings.Contains(aSection, forbidden) {
+			t.Errorf("Hide tier must not emit %s, got:\n%s", forbidden, aSection)
 		}
 	}
 
@@ -517,8 +524,8 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 	snap := sampleLootCatalog()
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
 	for _, th := range themes {
-		if len(th.Tiers) != 5 {
-			t.Fatalf("theme %q expected 5 tiers, got %d", th.ID, len(th.Tiers))
+		if len(th.Tiers) != 6 {
+			t.Fatalf("theme %q expected 6 S-E tiers, got %d", th.ID, len(th.Tiers))
 		}
 		if len(th.BasePreview) != 6 {
 			t.Fatalf("theme %q expected 6 BasePreview swatches, got %d", th.ID, len(th.BasePreview))
@@ -561,13 +568,13 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 
 	custom := DefaultConfig()
 	custom.Enabled = true
-	custom.LabelStartTier = TierHigh
+	custom.LabelStartTier = TierA
 	custom.ApplyThemeToBase = true
 	custom.BaseSource = BaseSourceConfig{Mode: BaseModeNeverSink, NeverSinkPreset: "4-VERY-STRICT"}
 	custom.Tiers[0].MinDivines = 2.5
 	custom.Tiers[1].MinExalted = 35
-	custom.Tiers[4].Visible = true // user flipped Low -> Show
-	custom.Overrides["exalted orb"] = TierValuable
+	custom.Tiers[5].Visible = true // user flipped E-Tier -> Show
+	custom.Overrides["exalted orb"] = TierB
 	custom.DisabledCategories = []string{catalog.GroupUniques}
 	custom.CustomRules = []CustomRule{{ID: "r1", Name: "Keep Maps", Enabled: true, RawBlock: "Show\n    Class == \"Waystones\""}}
 	if _, err := mgr.SaveConfig(custom); err != nil {
@@ -579,22 +586,22 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		t.Fatalf("ApplyTheme Wraeclast Classic+ failed: %v", err)
 	}
 	// Visual style switched to stock-authentic Wraeclast Classic+ while preserving LabelStartTier and ApplyThemeToBase.
-	if applied.ThemeID != ThemeWraeclastClassic || applied.LabelStartTier != TierHigh || !applied.ApplyThemeToBase {
-		t.Fatalf("expected ThemeID=%q LabelStartTier=%q ApplyThemeToBase=true, got %q / %q / %v", ThemeWraeclastClassic, TierHigh, applied.ThemeID, applied.LabelStartTier, applied.ApplyThemeToBase)
+	if applied.ThemeID != ThemeWraeclastClassic || applied.LabelStartTier != TierA || !applied.ApplyThemeToBase {
+		t.Fatalf("expected ThemeID=%q LabelStartTier=%q ApplyThemeToBase=true, got %q / %q / %v", ThemeWraeclastClassic, TierA, applied.ThemeID, applied.LabelStartTier, applied.ApplyThemeToBase)
 	}
 	if applied.Tiers[0].BgColor != (RGBA{R: 255, G: 255, B: 255, A: 255}) ||
 		applied.Tiers[0].TextColor != (RGBA{R: 204, G: 34, B: 110, A: 255}) ||
 		applied.Tiers[0].BeamColor != "Pink" {
-		t.Fatalf("expected stock-authentic Wraeclast Classic+ Divine+ style, got %+v", applied.Tiers[0])
+		t.Fatalf("expected stock-authentic Wraeclast Classic+ S-Tier style, got %+v", applied.Tiers[0])
 	}
-	if applied.Tiers[3].BorderColor.A != 0 || applied.Tiers[4].BorderColor.A != 0 {
-		t.Fatalf("expected Wraeclast Classic+ Standard/Low tiers to use borderless A=0, got T3=%+v T4=%+v", applied.Tiers[3].BorderColor, applied.Tiers[4].BorderColor)
+	if applied.Tiers[3].BorderColor.A != 0 || applied.Tiers[4].BorderColor.A != 0 || applied.Tiers[5].BorderColor.A != 0 {
+		t.Fatalf("expected Wraeclast Classic+ C/D/E tiers to use borderless A=0, got C=%+v D=%+v E=%+v", applied.Tiers[3].BorderColor, applied.Tiers[4].BorderColor, applied.Tiers[5].BorderColor)
 	}
 	// Thresholds, visibility, overrides, disabled categories, base source, and custom rules MUST stay intact!
-	if applied.Tiers[0].MinDivines != 2.5 || applied.Tiers[1].MinExalted != 35 || !applied.Tiers[4].Visible {
-		t.Fatalf("ApplyTheme clobbered user thresholds or visibility: T0=%+v T1=%+v T4=%+v", applied.Tiers[0], applied.Tiers[1], applied.Tiers[4])
+	if applied.Tiers[0].MinDivines != 2.5 || applied.Tiers[1].MinExalted != 35 || !applied.Tiers[5].Visible {
+		t.Fatalf("ApplyTheme clobbered user thresholds or visibility: S=%+v A=%+v E=%+v", applied.Tiers[0], applied.Tiers[1], applied.Tiers[5])
 	}
-	if applied.Overrides["exalted orb"] != TierValuable ||
+	if applied.Overrides["exalted orb"] != TierB ||
 		len(applied.DisabledCategories) != 1 || applied.DisabledCategories[0] != catalog.GroupUniques ||
 		applied.BaseSource.NeverSinkPreset != "4-VERY-STRICT" ||
 		len(applied.CustomRules) != 1 {
@@ -607,20 +614,20 @@ func TestBuiltInFilterThemes_ValidSyntaxAndNonDestructiveApply(t *testing.T) {
 		t.Fatalf("ApplyTheme Vaal Arcana failed: %v", err)
 	}
 	if vaal.ThemeID != ThemeVaalArcana || vaal.Tiers[0].BgColor != (RGBA{R: 220, G: 38, B: 38, A: 252}) || vaal.Tiers[1].BeamColor != "Pink" || vaal.Tiers[2].BeamColor != "Purple" {
-		t.Fatalf("unexpected Vaal Arcana palette: ThemeID=%q T0=%+v T1=%+v T2=%+v", vaal.ThemeID, vaal.Tiers[0], vaal.Tiers[1], vaal.Tiers[2])
+		t.Fatalf("unexpected Vaal Arcana palette: ThemeID=%q S=%+v A=%+v B=%+v", vaal.ThemeID, vaal.Tiers[0], vaal.Tiers[1], vaal.Tiers[2])
 	}
 	if _, err := mgr.ApplyTheme("nonexistent_theme"); err == nil {
 		t.Fatalf("expected error for unknown theme ID")
 	}
 
-	// Step 3: ResetDefaultPalette restores ThemeID to obsidian_gold and LabelStartTier to tier_divine
+	// Step 3: ResetDefaultPalette restores ThemeID to obsidian_gold and LabelStartTier to tier_s
 	// while preserving ApplyThemeToBase.
 	resetCfg, err := mgr.ResetDefaultPalette()
 	if err != nil {
 		t.Fatalf("ResetDefaultPalette: %v", err)
 	}
-	if resetCfg.ThemeID != ThemeObsidianGold || resetCfg.LabelStartTier != TierDivine || !resetCfg.ApplyThemeToBase {
-		t.Fatalf("expected ResetDefaultPalette to restore ThemeID=%q LabelStartTier=%q and keep ApplyThemeToBase=true, got %q / %q / %v", ThemeObsidianGold, TierDivine, resetCfg.ThemeID, resetCfg.LabelStartTier, resetCfg.ApplyThemeToBase)
+	if resetCfg.ThemeID != ThemeObsidianGold || resetCfg.LabelStartTier != TierS || !resetCfg.ApplyThemeToBase {
+		t.Fatalf("expected ResetDefaultPalette to restore ThemeID=%q LabelStartTier=%q and keep ApplyThemeToBase=true, got %q / %q / %v", ThemeObsidianGold, TierS, resetCfg.ThemeID, resetCfg.LabelStartTier, resetCfg.ApplyThemeToBase)
 	}
 }
 
@@ -708,11 +715,11 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 		t.Fatalf("expected Section 3 untouched when ApplyThemeToBase=false")
 	}
 
-	// Step 2: ApplyThemeToBase=true with LabelStartTier=TierLow (full box mode) restyles all tagged
+	// Step 2: ApplyThemeToBase=true with LabelStartTier=TierE (full box mode) restyles all tagged
 	// blocks in-place while preserving conditions, SetFontSize, PlayAlertSound, Continue, Hide, and untagged blocks.
 	cfgOn := DefaultConfig()
 	cfgOn.ThemeID = ThemeWraeclastClassic
-	cfgOn.LabelStartTier = TierLow
+	cfgOn.LabelStartTier = TierE
 	cfgOn.ApplyThemeToBase = true
 	cfgOn.CustomRules = []CustomRule{{
 		ID:       "user-custom",
@@ -804,7 +811,7 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 	if !strings.Contains(outOn[hideEnd:], "    SetBorderColor 235 235 235 235\n    Continue") {
 		t.Errorf("expected !maps_deco1 to use Wraeclast Classic+ white Waystone border")
 	}
-	obsRestyled := RestyleBaseFilter(sampleBase, ThemeObsidianGold, TierLow)
+	obsRestyled := RestyleBaseFilter(sampleBase, ThemeObsidianGold, TierE)
 	if !strings.Contains(obsRestyled, "    AlwaysShow True\n    SetFontSize 40\n    SetTextColor 94 242 200 255\n    PlayEffect Cyan Temp") {
 		t.Errorf("expected special->alwaysshow to keep bright cyan text under Obsidian & Gold:\n%s", obsRestyled)
 	}
@@ -831,15 +838,38 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 		{ThemeWraeclastClassic, "SetBackgroundColor 6 6 6 238", "PlayEffect White"},
 		{ThemeVaalArcana, "SetBackgroundColor 43 13 30 245", "PlayEffect Pink"},
 	} {
-		restyled := RestyleBaseFilter(minBase, th.id, TierLow)
+		restyled := RestyleBaseFilter(minBase, th.id, TierE)
 		if !strings.Contains(restyled, th.wantWayBg) || !strings.Contains(restyled, th.wantBeam) {
 			t.Errorf("MinimalPoE2BaseFilter restyled for %q missing %q or %q", th.id, th.wantWayBg, th.wantBeam)
 		}
 	}
 
-	// Step 4: Legacy lootfilter.json without themeId / labelStartTier / applyThemeToBase loads safely with defaults.
+	// Step 4: Legacy v1.2-v1.6 lootfilter.json (5-tier IDs tier_divine..tier_low) migrates cleanly:
+	// resets Tiers to the active ThemeID's 6-tier S-E palette, remaps Overrides & LabelStartTier,
+	// and preserves Enabled, AutoSync, ThemeID, ApplyThemeToBase, BaseSource, DisabledCategories, and CustomRules.
 	legacyDir := t.TempDir()
-	legacyJSON := `{"enabled":true,"autoSync":true,"baseSource":{"mode":"minimal"}}`
+	legacyJSON := `{
+		"enabled": true,
+		"autoSync": true,
+		"themeId": "wraeclast_classic",
+		"labelStartTier": "tier_high",
+		"applyThemeToBase": true,
+		"baseSource": {"mode": "neversink", "neversinkPreset": "3-STRICT"},
+		"tiers": [
+			{"id": "tier_divine", "name": "Divine+", "minExalted": 100, "visible": true, "fontSize": 45},
+			{"id": "tier_high", "name": "High", "minExalted": 20, "visible": true, "fontSize": 41},
+			{"id": "tier_valuable", "name": "Valuable", "minExalted": 5, "visible": true, "fontSize": 37},
+			{"id": "tier_standard", "name": "Standard", "minExalted": 1, "visible": true, "fontSize": 33},
+			{"id": "tier_low", "name": "Low", "minExalted": 0, "visible": false, "fontSize": 28}
+		],
+		"overrides": {
+			"Orb of Alchemy": "tier_high",
+			"Chaos Orb": "tier_valuable",
+			"Scroll of Wisdom": "tier_low"
+		},
+		"disabledCategories": ["Uniques"],
+		"customRules": [{"id": "c1", "name": "Keep Maps", "enabled": true, "rawBlock": "Show\n    Class == \"Waystones\""}]
+	}`
 	if err := os.WriteFile(filepath.Join(legacyDir, ConfigFileName), []byte(legacyJSON), 0o600); err != nil {
 		t.Fatalf("write legacy config: %v", err)
 	}
@@ -851,8 +881,37 @@ func TestRestyleBaseFilter_NonDestructiveSemanticsAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load legacy config: %v", err)
 	}
-	if loaded.ThemeID != ThemeObsidianGold || loaded.LabelStartTier != TierDivine || loaded.ApplyThemeToBase {
-		t.Fatalf("legacy config expected ThemeID=%q LabelStartTier=%q ApplyThemeToBase=false, got %q / %q / %v", ThemeObsidianGold, TierDivine, loaded.ThemeID, loaded.LabelStartTier, loaded.ApplyThemeToBase)
+	if loaded.ThemeID != ThemeWraeclastClassic || loaded.LabelStartTier != TierA || !loaded.ApplyThemeToBase {
+		t.Fatalf("legacy migration theme/startTier mismatch: theme=%q start=%q applyBase=%v", loaded.ThemeID, loaded.LabelStartTier, loaded.ApplyThemeToBase)
+	}
+	if len(loaded.Tiers) != 6 || loaded.Tiers[0].ID != TierS || loaded.Tiers[4].ID != TierD || loaded.Tiers[5].ID != TierE {
+		t.Fatalf("legacy migration expected 6 S-E tiers, got %d (%+v)", len(loaded.Tiers), loaded.Tiers)
+	}
+	if loaded.Tiers[0].BgColor != (RGBA{R: 255, G: 255, B: 255, A: 255}) {
+		t.Fatalf("legacy migration should use active ThemeID (Wraeclast Classic+) 6-tier palette, got S-Tier=%+v", loaded.Tiers[0])
+	}
+	if loaded.Overrides["orb of alchemy"] != TierA || loaded.Overrides["chaos orb"] != TierB || loaded.Overrides["scroll of wisdom"] != TierE {
+		t.Fatalf("legacy migration failed to remap Overrides cleanly: %+v", loaded.Overrides)
+	}
+	if loaded.BaseSource.NeverSinkPreset != "3-STRICT" || len(loaded.DisabledCategories) != 1 || len(loaded.CustomRules) != 1 {
+		t.Fatalf("legacy migration clobbered BaseSource/DisabledCategories/CustomRules: %+v", loaded)
+	}
+
+	// Minimal legacy config omitting themeId, labelStartTier, and tiers defaults to obsidian_gold + tier_s + false.
+	minimalDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(minimalDir, ConfigFileName), []byte(`{"enabled":true,"autoSync":true,"baseSource":{"mode":"minimal"}}`), 0o600); err != nil {
+		t.Fatalf("write minimal legacy config: %v", err)
+	}
+	minStore, err := NewStore(minimalDir)
+	if err != nil {
+		t.Fatalf("NewStore minimal: %v", err)
+	}
+	minLoaded, err := minStore.Load()
+	if err != nil {
+		t.Fatalf("Load minimal legacy: %v", err)
+	}
+	if minLoaded.ThemeID != ThemeObsidianGold || minLoaded.LabelStartTier != TierS || minLoaded.ApplyThemeToBase || len(minLoaded.Tiers) != 6 {
+		t.Fatalf("minimal legacy defaults mismatch: %+v", minLoaded)
 	}
 }
 
@@ -860,14 +919,14 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 	snap := sampleLootCatalog()
 	now := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
 
-	// Section 2 (Economy Tiers): default LabelStartTier=TierDivine styles ONLY Divine+ with border+bg.
-	// High (Cyan beam) & Valuable (Blue beam) emit beam-matched SetTextColor with NO border/bg.
-	// Standard (no beam) & Low (Hide) emit NO SetTextColor, NO border, and NO bg.
+	// Section 2 (Economy Tiers): default LabelStartTier=TierS styles ONLY S-Tier with border+bg.
+	// A-Tier (Cyan beam) & B-Tier (Blue beam) emit beam-matched SetTextColor with NO border/bg.
+	// C-Tier (no beam), D-Tier (Hide), & E-Tier (Hide) emit NO SetTextColor, NO border, and NO bg.
 	cfg := DefaultConfig()
-	if cfg.LabelStartTier != TierDivine {
-		t.Fatalf("expected DefaultConfig().LabelStartTier=%q, got %q", TierDivine, cfg.LabelStartTier)
+	if cfg.LabelStartTier != TierS {
+		t.Fatalf("expected DefaultConfig().LabelStartTier=%q, got %q", TierS, cfg.LabelStartTier)
 	}
-	outDiv, _, err := Compile(cfg, snap, "", now)
+	outS, _, err := Compile(cfg, snap, "", now)
 	if err != nil {
 		t.Fatalf("Compile default starting tier: %v", err)
 	}
@@ -887,36 +946,37 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 		return src[s : s+e]
 	}
 
-	divSec := sliceBetween(outDiv, "# --- Economy Tier: Divine+ (Show) ---", "# --- Economy Tier: High (Show) ---")
-	highSec := sliceBetween(outDiv, "# --- Economy Tier: High (Show) ---", "# --- Economy Tier: Valuable (Show) ---")
-	valSec := sliceBetween(outDiv, "# --- Economy Tier: Valuable (Show) ---", "# --- Economy Tier: Standard (Show) ---")
-	stdSec := sliceBetween(outDiv, "# --- Economy Tier: Standard (Show) ---", "# --- Economy Tier: Low (Hide) ---")
-	lowSec := sliceBetween(outDiv, "# --- Economy Tier: Low (Hide) ---", "")
+	sSec := sliceBetween(outS, "# --- Economy Tier: S-Tier (Show) ---", "# --- Economy Tier: A-Tier (Show) ---")
+	aSec := sliceBetween(outS, "# --- Economy Tier: A-Tier (Show) ---", "# --- Economy Tier: B-Tier (Show) ---")
+	bSec := sliceBetween(outS, "# --- Economy Tier: B-Tier (Show) ---", "# --- Economy Tier: C-Tier (Show) ---")
+	cSec := sliceBetween(outS, "# --- Economy Tier: C-Tier (Show) ---", "# --- Economy Tier: D-Tier (Hide) ---")
+	dSec := sliceBetween(outS, "# --- Economy Tier: D-Tier (Hide) ---", "# --- Economy Tier: E-Tier (Hide) ---")
+	eSec := sliceBetween(outS, "# --- Economy Tier: E-Tier (Hide) ---", "")
 
-	// Divine+ keeps full border + background + configured text.
+	// S-Tier keeps full border + background + configured text.
 	for _, want := range []string{"SetBackgroundColor 245 198 66 250", "SetBorderColor 255 250 230 255", "SetTextColor 15 12 10 255"} {
-		if !strings.Contains(divSec, want) {
-			t.Errorf("Divine+ missing %q:\n%s", want, divSec)
+		if !strings.Contains(sSec, want) {
+			t.Errorf("S-Tier missing %q:\n%s", want, sSec)
 		}
 	}
-	// High (Cyan beam) & Valuable (Blue beam) omit border/bg and match text color to beam.
-	if !strings.Contains(highSec, "SetTextColor 84 224 216 255") || !strings.Contains(highSec, "PlayEffect Cyan") {
-		t.Errorf("High below Starting Tier expected Cyan beam-matched text:\n%s", highSec)
+	// A-Tier (Cyan beam) & B-Tier (Blue beam) omit border/bg and match text color to beam.
+	if !strings.Contains(aSec, "SetTextColor 84 224 216 255") || !strings.Contains(aSec, "PlayEffect Cyan") {
+		t.Errorf("A-Tier below Starting Tier expected Cyan beam-matched text:\n%s", aSec)
 	}
-	if strings.Contains(highSec, "SetBorderColor") || strings.Contains(highSec, "SetBackgroundColor") {
-		t.Errorf("High below Starting Tier must omit border/bg:\n%s", highSec)
+	if strings.Contains(aSec, "SetBorderColor") || strings.Contains(aSec, "SetBackgroundColor") {
+		t.Errorf("A-Tier below Starting Tier must omit border/bg:\n%s", aSec)
 	}
-	if !strings.Contains(valSec, "SetTextColor 104 178 255 255") || !strings.Contains(valSec, "PlayEffect Blue") {
-		t.Errorf("Valuable below Starting Tier expected Blue beam-matched text:\n%s", valSec)
+	if !strings.Contains(bSec, "SetTextColor 104 178 255 255") || !strings.Contains(bSec, "PlayEffect Blue") {
+		t.Errorf("B-Tier below Starting Tier expected Blue beam-matched text:\n%s", bSec)
 	}
-	if strings.Contains(valSec, "SetBorderColor") || strings.Contains(valSec, "SetBackgroundColor") {
-		t.Errorf("Valuable below Starting Tier must omit border/bg:\n%s", valSec)
+	if strings.Contains(bSec, "SetBorderColor") || strings.Contains(bSec, "SetBackgroundColor") {
+		t.Errorf("B-Tier below Starting Tier must omit border/bg:\n%s", bSec)
 	}
-	// Standard (no beam) & Low (Hide) omit SetTextColor, SetBorderColor, SetBackgroundColor completely.
+	// C-Tier (no beam), D-Tier (Hide), & E-Tier (Hide) omit SetTextColor, SetBorderColor, SetBackgroundColor completely.
 	for _, sec := range []struct {
 		name string
 		body string
-	}{{"Standard", stdSec}, {"Low", lowSec}} {
+	}{{"C-Tier", cSec}, {"D-Tier", dSec}, {"E-Tier", eSec}} {
 		for _, forbidden := range []string{"SetTextColor", "SetBorderColor", "SetBackgroundColor"} {
 			if strings.Contains(sec.body, forbidden) {
 				t.Errorf("%s below Starting Tier (beamless/hidden) must omit %s:\n%s", sec.name, forbidden, sec.body)
@@ -924,22 +984,23 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 		}
 	}
 
-	// Sliding LabelStartTier down to TierHigh gives High its full box while Valuable stays minimal.
-	cfg.LabelStartTier = TierHigh
-	outHigh, _, err := Compile(cfg, snap, "", now)
+	// Sliding LabelStartTier down to TierA gives A-Tier its full box while B-Tier stays minimal.
+	cfg.LabelStartTier = TierA
+	outA, _, err := Compile(cfg, snap, "", now)
 	if err != nil {
-		t.Fatalf("Compile TierHigh: %v", err)
+		t.Fatalf("Compile TierA: %v", err)
 	}
-	highBoxed := sliceBetween(outHigh, "# --- Economy Tier: High (Show) ---", "# --- Economy Tier: Valuable (Show) ---")
-	valMinimal := sliceBetween(outHigh, "# --- Economy Tier: Valuable (Show) ---", "# --- Economy Tier: Standard (Show) ---")
-	if !strings.Contains(highBoxed, "SetBackgroundColor 7 28 26 245") || !strings.Contains(highBoxed, "SetBorderColor 45 212 191 255") {
-		t.Errorf("High at Starting Tier=High expected full box:\n%s", highBoxed)
+	aBoxed := sliceBetween(outA, "# --- Economy Tier: A-Tier (Show) ---", "# --- Economy Tier: B-Tier (Show) ---")
+	bMinimal := sliceBetween(outA, "# --- Economy Tier: B-Tier (Show) ---", "# --- Economy Tier: C-Tier (Show) ---")
+	if !strings.Contains(aBoxed, "SetBackgroundColor 7 28 26 245") || !strings.Contains(aBoxed, "SetBorderColor 45 212 191 255") {
+		t.Errorf("A-Tier at Starting Tier=A expected full box:\n%s", aBoxed)
 	}
-	if strings.Contains(valMinimal, "SetBackgroundColor") || strings.Contains(valMinimal, "SetBorderColor") {
-		t.Errorf("Valuable below Starting Tier=High must stay borderless/bg-less:\n%s", valMinimal)
+	if strings.Contains(bMinimal, "SetBackgroundColor") || strings.Contains(bMinimal, "SetBorderColor") {
+		t.Errorf("B-Tier below Starting Tier=A must stay borderless/bg-less:\n%s", bMinimal)
 	}
 
-	// Section 3 (Base Filter Restyler): verify Apex vs High vs Standard vs beamless vs Continue decorators.
+	// Section 3 (Base Filter Restyler): verify S / A / C / D / E tiers, Continue decorators,
+	// !utility_decoremovermagic alpha-0 retention, trailing PlayEffect None, and Hide blocks.
 	baseSample := strings.Join([]string{
 		"Show # $type->currency !apex_mirror",
 		"    BaseType == \"Mirror of Kalandra\"",
@@ -957,12 +1018,18 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 		"    SetBackgroundColor 235 235 235 255",
 		"    PlayEffect White Temp",
 		"",
-		"Show # $type->ut->rare $tier->regular !gear_rare",
-		"    Rarity Rare",
+		"Show # $type->currency $tier->c !currency_c",
+		"    BaseType == \"Exalted Orb\"",
 		"    SetFontSize 34",
-		"    SetTextColor 255 255 119 255",
-		"    SetBorderColor 200 180 60 200",
+		"    SetTextColor 200 200 200 255",
+		"    SetBorderColor 150 150 150 200",
 		"    SetBackgroundColor 20 20 20 220",
+		"",
+		"Show # $type->currency $tier->d !currency_d",
+		"    BaseType == \"Orb of Alchemy\"",
+		"    SetFontSize 30",
+		"    SetTextColor 180 180 180 255",
+		"    SetBackgroundColor 20 20 20 200",
 		"",
 		"Show # $type->decorators->corrupted !exotics_corrupt",
 		"    Corrupted True",
@@ -994,33 +1061,35 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 		"",
 	}, "\n")
 
-	// With Starting Tier = Divine+: ONLY Apex stays boxed; Waystone High strips bg/border & gets White beam text;
-	// beamless Rare strips bg/border/text; Corrupted Continue decorator strips SetBorderColor (zero border leak);
-	// !utility_decoremovermagic keeps alpha-0 reset while stripping opaque bg & text so Magic items don't inherit boxes;
-	// muted PlayEffect None (last PlayEffect wins) and Hide blocks both strip SetTextColor while Hide keeps alpha-0 bg.
-	resDiv := RestyleBaseFilter(baseSample, ThemeWraeclastClassic, TierDivine)
-	apexBlock := sliceBetween(resDiv, "Show # $type->currency !apex_mirror", "Show # $type->waystones")
-	wayBlock := sliceBetween(resDiv, "Show # $type->waystones", "Show # $type->ut->rare")
-	rareBlock := sliceBetween(resDiv, "Show # $type->ut->rare", "Show # $type->decorators->corrupted")
-	corruptBlock := sliceBetween(resDiv, "Show # $type->decorators->corrupted", "Show # $type->utility->reset")
-	resetBlock := sliceBetween(resDiv, "Show # $type->utility->reset", "Show # $type->gold")
-	mutedGoldBlock := sliceBetween(resDiv, "Show # $type->gold", "Hide # $type->hidelayer")
-	hideBlock := sliceBetween(resDiv, "Hide # $type->hidelayer", "")
+	// Starting Tier = S-Tier: ONLY Apex stays boxed; A-Tier Waystone strips bg/border & gets White beam text;
+	// beamless C/D blocks strip bg/border/text; Corrupted Continue strips SetBorderColor;
+	// !utility_decoremovermagic keeps alpha-0 border & strips opaque bg/text; trailing PlayEffect None & Hide strip SetTextColor.
+	resS := RestyleBaseFilter(baseSample, ThemeWraeclastClassic, TierS)
+	apexBlock := sliceBetween(resS, "Show # $type->currency !apex_mirror", "Show # $type->waystones")
+	wayBlock := sliceBetween(resS, "Show # $type->waystones", "Show # $type->currency $tier->c")
+	curCBlock := sliceBetween(resS, "Show # $type->currency $tier->c", "Show # $type->currency $tier->d")
+	curDBlock := sliceBetween(resS, "Show # $type->currency $tier->d", "Show # $type->decorators->corrupted")
+	corruptBlock := sliceBetween(resS, "Show # $type->decorators->corrupted", "Show # $type->utility->reset")
+	resetBlock := sliceBetween(resS, "Show # $type->utility->reset", "Show # $type->gold")
+	mutedGoldBlock := sliceBetween(resS, "Show # $type->gold", "Hide # $type->hidelayer")
+	hideBlock := sliceBetween(resS, "Hide # $type->hidelayer", "")
 
 	if !strings.Contains(apexBlock, "SetBackgroundColor 255 255 255 255") || !strings.Contains(apexBlock, "SetBorderColor 255 255 255 255") {
-		t.Errorf("Apex block at Starting Tier=Divine+ should keep full box:\n%s", apexBlock)
+		t.Errorf("Apex block at Starting Tier=S should keep full box:\n%s", apexBlock)
 	}
 	if strings.Contains(wayBlock, "SetBackgroundColor") || strings.Contains(wayBlock, "SetBorderColor") ||
 		!strings.Contains(wayBlock, "SetTextColor 242 242 242 255") || !strings.Contains(wayBlock, "PlayEffect White Temp") {
-		t.Errorf("Waystone High below Starting Tier=Divine+ expected stripped box + White beam text:\n%s", wayBlock)
+		t.Errorf("Waystone High below Starting Tier=S expected stripped box + White beam text:\n%s", wayBlock)
 	}
-	for _, forbidden := range []string{"SetBackgroundColor", "SetBorderColor", "SetTextColor"} {
-		if strings.Contains(rareBlock, forbidden) {
-			t.Errorf("Beamless Rare below Starting Tier=Divine+ must omit %s:\n%s", forbidden, rareBlock)
+	for _, blk := range []string{curCBlock, curDBlock} {
+		for _, forbidden := range []string{"SetBackgroundColor", "SetBorderColor", "SetTextColor"} {
+			if strings.Contains(blk, forbidden) {
+				t.Errorf("Beamless C/D currency below Starting Tier=S must omit %s:\n%s", forbidden, blk)
+			}
 		}
 	}
 	if strings.Contains(corruptBlock, "SetBorderColor") || !strings.Contains(corruptBlock, "    Continue") {
-		t.Errorf("Corrupted Continue decorator below Starting Tier=Divine+ must strip SetBorderColor:\n%s", corruptBlock)
+		t.Errorf("Corrupted Continue decorator below Starting Tier=S must strip SetBorderColor:\n%s", corruptBlock)
 	}
 	if !strings.Contains(resetBlock, "    SetBorderColor 0 0 0 0") || !strings.Contains(resetBlock, "    PlayEffect None") ||
 		strings.Contains(resetBlock, "SetBackgroundColor") || strings.Contains(resetBlock, "SetTextColor") {
@@ -1033,24 +1102,59 @@ func TestStartingTier_EconomyAndBaseFilterMinimalStyling(t *testing.T) {
 		t.Errorf("Hide block below Starting Tier must strip SetTextColor while preserving alpha-0 bg:\n%s", hideBlock)
 	}
 
-	// Sliding Starting Tier down to TierHigh restores full box on Waystone High AND border on Corrupted decorator,
-	// while keeping beamless Rare Gear (TierStandard) borderless/bg-less/text-stripped.
-	resHigh := RestyleBaseFilter(baseSample, ThemeWraeclastClassic, TierHigh)
-	wayHighBlock := sliceBetween(resHigh, "Show # $type->waystones", "Show # $type->ut->rare")
-	corruptHighBlock := sliceBetween(resHigh, "Show # $type->decorators->corrupted", "Show # $type->utility->reset")
-	rareStillMinimal := sliceBetween(resHigh, "Show # $type->ut->rare", "Show # $type->decorators->corrupted")
-	if !strings.Contains(wayHighBlock, "SetBackgroundColor 6 6 6 238") || !strings.Contains(wayHighBlock, "SetBorderColor 235 235 235 235") {
-		t.Errorf("Waystone High at Starting Tier=High should regain full box:\n%s", wayHighBlock)
+	// Sliding Starting Tier down to TierC boxes !currency_c (TierC) while keeping !currency_d (TierD) minimal!
+	resC := RestyleBaseFilter(baseSample, ThemeObsidianGold, TierC)
+	curCBoxed := sliceBetween(resC, "Show # $type->currency $tier->c", "Show # $type->currency $tier->d")
+	curDMinimal := sliceBetween(resC, "Show # $type->currency $tier->d", "Show # $type->decorators->corrupted")
+	if !strings.Contains(curCBoxed, "SetBackgroundColor 18 20 26 225") || !strings.Contains(curCBoxed, "SetBorderColor 180 154 114 215") {
+		t.Errorf("!currency_c at Starting Tier=C should be boxed:\n%s", curCBoxed)
 	}
-	if !strings.Contains(corruptHighBlock, "SetBorderColor 220 48 48 235") {
-		t.Errorf("Corrupted decorator at Starting Tier=High should regain theme border:\n%s", corruptHighBlock)
-	}
-	if strings.Contains(rareStillMinimal, "SetBackgroundColor") || strings.Contains(rareStillMinimal, "SetBorderColor") || strings.Contains(rareStillMinimal, "SetTextColor") {
-		t.Errorf("Rare Gear (Standard) below Starting Tier=High should stay minimal:\n%s", rareStillMinimal)
+	if strings.Contains(curDMinimal, "SetBackgroundColor") || strings.Contains(curDMinimal, "SetTextColor") {
+		t.Errorf("!currency_d below Starting Tier=C must stay minimal:\n%s", curDMinimal)
 	}
 
-	// Invalid LabelStartTier normalizes cleanly to TierDivine.
-	if got := NormalizeLabelStartTier("not_a_tier"); got != TierDivine {
-		t.Errorf("NormalizeLabelStartTier(invalid) = %q, want %q", got, TierDivine)
+	// Invalid LabelStartTier normalizes cleanly to TierS; legacy IDs remap to S..E.
+	if got := NormalizeLabelStartTier("not_a_tier"); got != TierS {
+		t.Errorf("NormalizeLabelStartTier(invalid) = %q, want %q", got, TierS)
+	}
+	if got := NormalizeLabelStartTier("tier_low"); got != TierE {
+		t.Errorf("NormalizeLabelStartTier(tier_low) = %q, want %q", got, TierE)
+	}
+}
+
+func TestClassifyBaseBlockHeader_SixTierEconomyTags(t *testing.T) {
+	cases := []struct {
+		header   string
+		wantRole baseStyleRole
+		wantTier string
+	}{
+		{"Show # $type->xenotiering $tier->s !apex_stier", roleApex, TierS},
+		{"Show # $type->currency $tier->a !currency_a", roleEconomyHigh, TierA},
+		{"Show # $type->currency $tier->b !currency_b", roleEconomyMid, TierB},
+		{"Show # $type->currency $tier->c !currency_c", roleEconomyC, TierC},
+		{"Show # $type->currency $tier->d !currency_d", roleEconomyLow, TierD},
+		{"Show # $type->currency $tier->e !currency_e", roleHideMuted, TierE},
+		{"Show # $type->currency $tier->supplymagic !currency_supply2", roleHideMuted, TierE},
+		{"Show # $type->fragments $tier->a !fragments_a", roleEconomyHigh, TierA},
+		{"Show # $type->fragments $tier->b !fragments_b", roleEconomyMid, TierB},
+		{"Show # $type->fragments $tier->c !fragments_c", roleEconomyC, TierC},
+		{"Show # $type->fragments $tier->d !fragments_d", roleEconomyLow, TierD},
+		{"Show # $type->xenotiering $tier->a !xeno_a", roleEconomyHigh, TierA},
+		{"Show # $type->xenotiering $tier->b !xeno_b", roleEconomyMid, TierB},
+		{"Show # $type->xenotiering $tier->c !xeno_c", roleEconomyC, TierC},
+		{"Show # $type->xenotiering $tier->d !xeno_d", roleEconomyLow, TierD},
+		{"Show # $type->xenotiering $tier->special", roleEconomyHigh, TierA},
+	}
+
+	for _, tc := range cases {
+		role, ok := classifyBaseBlockHeader(tc.header)
+		if !ok {
+			t.Errorf("classifyBaseBlockHeader(%q) returned ok=false", tc.header)
+			continue
+		}
+		if role != tc.wantRole || roleTierID(role) != tc.wantTier {
+			t.Errorf("classifyBaseBlockHeader(%q) = (%q, tier %q), want (%q, tier %q)",
+				tc.header, role, roleTierID(role), tc.wantRole, tc.wantTier)
+		}
 	}
 }
