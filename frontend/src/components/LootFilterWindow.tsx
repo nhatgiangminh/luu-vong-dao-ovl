@@ -69,11 +69,12 @@ const POE2_SHAPES = [
 ] as const;
 
 const PREVIEW_SAMPLES: Record<string, string> = {
-  tier_divine: "DIVINE ORB",
-  tier_high: "GREATER JEWELLER'S ORB",
-  tier_valuable: "CHAOS ORB",
-  tier_standard: "EXALTED ORB",
-  tier_low: "ORB OF TRANSMUTATION",
+  tier_s: "DIVINE ORB",
+  tier_a: "GREATER JEWELLER'S ORB",
+  tier_b: "CHAOS ORB",
+  tier_c: "EXALTED ORB",
+  tier_d: "ORB OF ALCHEMY",
+  tier_e: "ORB OF TRANSMUTATION",
 };
 
 // Maps canonical PoE2 PlayEffect color tokens to crisp preview beam indicator colors.
@@ -107,28 +108,39 @@ const BEAM_TEXT_RGB: Record<string, LootFilterRGBA> = {
 };
 
 const STARTING_TIER_STOPS = [
-  { id: "tier_low", label: "Low" },
-  { id: "tier_standard", label: "Standard" },
-  { id: "tier_valuable", label: "Valuable" },
-  { id: "tier_high", label: "High" },
-  { id: "tier_divine", label: "Divine+" },
+  { id: "tier_e", short: "E", label: "E-Tier" },
+  { id: "tier_d", short: "D", label: "D-Tier" },
+  { id: "tier_c", short: "C", label: "C-Tier" },
+  { id: "tier_b", short: "B", label: "B-Tier" },
+  { id: "tier_a", short: "A", label: "A-Tier" },
+  { id: "tier_s", short: "S", label: "S-Tier" },
 ] as const;
+
+const LEGACY_TIER_ID_ALIASES: Record<string, string> = {
+  tier_divine: "tier_s",
+  tier_high: "tier_a",
+  tier_valuable: "tier_b",
+  tier_standard: "tier_c",
+  tier_low: "tier_e",
+};
 
 const STOCK_PLATE_BG = "rgba(8, 8, 10, 0.86)";
 const STOCK_PLATE_BORDER = "1.5px solid rgba(255, 255, 255, 0.08)";
 const STOCK_ITEM_TEXT = "rgb(216, 200, 162)";
 
 function normalizeLabelStartTier(raw?: string): string {
-  const key = (raw ?? "").trim().toLowerCase();
+  const rawKey = (raw ?? "").trim().toLowerCase();
+  const key = LEGACY_TIER_ID_ALIASES[rawKey] ?? rawKey;
   const match = STARTING_TIER_STOPS.find((s) => s.id === key);
-  return match ? match.id : "tier_divine";
+  return match ? match.id : "tier_s";
 }
 
 function tierRank(tierId?: string): number {
-  const key = (tierId ?? "").trim().toLowerCase();
+  const rawKey = (tierId ?? "").trim().toLowerCase();
+  const key = LEGACY_TIER_ID_ALIASES[rawKey] ?? rawKey;
   const idx = STARTING_TIER_STOPS.findIndex((s) => s.id === key);
-  // Unknown custom tier IDs stay fully styled (rank 4), mirroring Go's TierRank.
-  return idx >= 0 ? idx : 4;
+  // Unknown custom tier IDs stay fully styled (rank 5), mirroring Go's TierRank.
+  return idx >= 0 ? idx : 5;
 }
 
 function resolvePreviewPlateStyle(
@@ -1076,7 +1088,7 @@ function EconomyTiersTab({
   );
   const startRank = tierRank(labelStartTier);
   const activeStopLabel =
-    STARTING_TIER_STOPS[startRank]?.label ?? "Divine+";
+    STARTING_TIER_STOPS[startRank]?.label ?? "S-Tier";
 
   return (
     <section className="space-y-3">
@@ -1096,7 +1108,7 @@ function EconomyTiersTab({
           </button>
         </div>
 
-        {/* Starting Tier 5-Stop Slider (Low -> Standard -> Valuable -> High -> Divine+) */}
+        {/* Starting Tier 6-Stop Slider (E -> D -> C -> B -> A -> S) */}
         <div className="mb-3 rounded border border-zinc-800/90 bg-zinc-950/75 px-3 py-2">
           <div className="flex items-center justify-between gap-2">
             <label
@@ -1131,6 +1143,7 @@ function EconomyTiersTab({
               <button
                 key={stop.id}
                 type="button"
+                aria-label={stop.label}
                 disabled={disabled}
                 onClick={() => onChangeLabelStartTier(stop.id)}
                 className={
@@ -1139,7 +1152,7 @@ function EconomyTiersTab({
                     : "text-zinc-500 hover:text-zinc-300 disabled:opacity-50"
                 }
               >
-                {stop.label}
+                {stop.short}
               </button>
             ))}
           </div>
@@ -1295,7 +1308,7 @@ function EconomyTiersTab({
                         const beamHex = swatch.beamColor
                           ? BEAM_PREVIEW_HEX[swatch.beamColor]
                           : undefined;
-                        const swatchRank = tierRank(swatch.tierId ?? "tier_high");
+                        const swatchRank = tierRank(swatch.tierId ?? "tier_a");
                         const swatchStyle = resolvePreviewPlateStyle(
                           swatchRank >= startRank,
                           swatch,
