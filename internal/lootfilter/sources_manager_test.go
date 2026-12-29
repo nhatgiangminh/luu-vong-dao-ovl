@@ -276,7 +276,7 @@ func TestManager_AllFourSourcesAndAutoSyncPreservesOverrides(t *testing.T) {
 	cfg.Enabled = true
 	cfg.AutoSync = true
 	cfg.BaseSource.Mode = BaseModeMinimal
-	cfg.Overrides["orb of alchemy"] = TierHigh
+	cfg.Overrides["orb of alchemy"] = TierA
 	cfg.CustomRules = []CustomRule{
 		{ID: "c1", Name: "Show Scrolls", Enabled: true, RawBlock: "Show\n    BaseType == \"Scroll of Wisdom\""},
 	}
@@ -376,7 +376,7 @@ func TestManager_AllFourSourcesAndAutoSyncPreservesOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResetDefaultPalette: %v", err)
 	}
-	if resetCfg.Tiers[0].FontSize != 45 || !resetCfg.Enabled || resetCfg.Overrides["orb of alchemy"] != TierHigh || len(resetCfg.CustomRules) != 1 {
+	if resetCfg.Tiers[0].FontSize != 45 || !resetCfg.Enabled || resetCfg.Overrides["orb of alchemy"] != TierA || len(resetCfg.CustomRules) != 1 {
 		t.Fatalf("ResetDefaultPalette did not preserve settings/overrides/rules cleanly: %+v", resetCfg)
 	}
 }
